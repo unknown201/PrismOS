@@ -2216,6 +2216,80 @@ installed there as a package. Run after the change: `python tools/test_linux_loa
 (35 cases, all OK, the probe started from the volume) and xtask's ramdisk plan tests.
 Not run: `test_vlan.py`, `test_net_start.py`, `test_recorder.py`, `bench_smp.py`.
 
+## Fourth round: the child-process tests and four libuv tests (2026-12-07)
+
+Node's child-process group is 121 tests: 57 pass, 47 fail, 12 time out, 5 are skipped
+(run on 2026-12-05 with the first fixes below; the counts are the third round's, since
+what was fixed moved one test). Every failure was gone through by its first error line
+and by what the test starts:
+
+| why | tests | which |
+|---|---|---|
+| needs a shell or a Unix command (`/bin/sh` for `exec`, `execSync` and `shell: true`; `cat`, `echo`, `pwd`, `sleep`, `grep`, `wc`, `sed`, `/usr/bin/env`, `python3`) | 41 | bad-stdio, cwd, default-options, destroy, env, double-pipe, the exec-* and execfile* and execsync* tests, flush-stdio, kill, pipe-dataflow, promisified, set-blocking, spawn-args, spawn-event, spawn-shell, spawn-windows-batch-file, spawnsync, spawnsync-args, spawnsync-input, spawnsync-shell, stdin, stdio, stdio-inherit, the two stdio-…-cat tests, sequential emfile and execsync |
+| passes a socket or server to a child over the IPC channel (`SCM_RIGHTS`), which the port has not got | 11 time-outs | fork-net, fork-net-server, fork-net-socket, fork-dgram, fork-getconnections, fork-closed-channel-segfault, http-socket-leak, recv-handle, send-boundsocket, send-keep-open, send-returns-boolean |
+| `detached: true`, refused (ENOTSUP) by design: no child can leave its tree (section "A tree ends with its first process") | 4 | detached, fork-detached, kill-spawn-error, spawnsync-validation-errors |
+| starts a copy of `node` from a path in its work folder; a program is an installed one, named, never a file a program wrote | 1 | fork-exec-path |
+| 80 Node children at once inside a 1 GiB budget: `spawn ENOMEM` (the test would take EAGAIN); it also passes handles | 1 time-out | sequential pass-fd |
+| **a fault of the port, fixed** | 1 | uid-gid |
+
+The fault: `spawn` with `uid` or `gid` answered ENOTSUP where a user who may not switch
+gets EPERM, and `getgroups` was not there (`process.getgroups()` threw ENOSYS). libuv's
+PrismOS spawn now answers EPERM for the two options, and `getgroups` answers that there
+are no further groups. `test-child-process-uid-gid` passes (run alone, 2026-12-07).
+
+What would turn the rest: a shell and a handful of commands as installed native programs
+(41 tests; a port of its own, and a decision about what a shell may start), and passing
+a socket to a child after it has started (11 or 12 tests; netd has holders of a socket
+across `posix_spawn` already, so the missing part is the `SCM_RIGHTS` message on the
+channel and a request that adds a holder later). Neither was started.
+
+**libuv's four.** `fs_copyfile` and `fs_event_watch_file_twice` read `test/fixtures/…`
+by a path relative to where they run, and the runner's folder in the store had no such
+files: a fault of how the suite was set up, not of the port. The runner now writes the
+four fixture files into its folder at start (`test/runner-unix.c` in
+`ports/libuv/prismos.patch`). `fs_symlink_dir` and `fs_event_watch_dir` had failed in
+the full suite of the third round; run alone on 2026-12-07 all four pass. Why those two
+failed in the full run and pass alone was not found before the full suite was run again
+(results in the last section of this round).
+
+## Fourth round: the areas of Node not tried before (2026-12-07)
+
+`run node-areas` (`ports/node/apps/areas/main.js`, packed by `tools/build_node_app.py`
+with Node's test keys, npm from Node's source tree and two small packages) checks one
+area after another and prints a line for each. On 2026-12-07:
+
+| area | result |
+|---|---|
+| worker_threads | works: four workers compute, share memory through a SharedArrayBuffer with Atomics, answer a 100 KiB message and leave with their own exit codes; a spinning worker is terminated |
+| TLS, client and server | works: TLS 1.3 (TLS_AES_256_GCM_SHA384) on the loopback, the server's certificate checked against its authority; without the authority the client refuses (UNABLE_TO_VERIFY_LEAF_SIGNATURE) |
+| https, client and server | works: GET, a POST of 300,000 bytes, a kept-alive connection used again |
+| fetch | **failed, fixed**: see below. GET and POST to a local server; a closed port fails as it should |
+| dns | works: `lookup` of localhost, of an address, of a name that does not exist (ENOTFOUND), of a real name through QEMU's resolver; `resolve4` through c-ares with the server from the lease (10.0.2.3) |
+| Intl | absent: Node is configured `--without-intl` (ICU is large and was not asked for). No `Intl` object; `toLocaleString` prints the plain form, `normalize` does nothing |
+| inspector | absent: configured `--without-inspector`; `require('inspector')` says ERR_INSPECTOR_NOT_AVAILABLE |
+| `--jitless` on the snapshot build | works: a child Node with `--jitless` computes the same sum and hash as one without, and has no WebAssembly. The snapshot was made with the JIT on; V8 takes it either way |
+| npm from a folder of tarballs, no network | works: npm 11.20.0 (`/app/npm/bin/npm-cli.js`, run by Node; the port builds Node `--without-npm`) installs two packages, one needing the other, from `file:` tarballs with `--offline` in 1.9 s, writes `package-lock.json`, and the installed module loads and answers |
+
+**fetch.** undici sets TCP_NODELAY and keep-alive on its socket before it connects, and
+libuv applies them when the socket is made. The C library took TCP_NODELAY only on a
+connected socket (EINVAL otherwise) and had no SO_KEEPALIVE (ENOPROTOOPT), so every
+`fetch` failed with `connect EINVAL`. Now:
+
+- a TCP socket's options are kept with its descriptor (`fs::TcpOptions`): set before
+  the connect, they go to netd when the connection is made; a listener's keep-alive is
+  given to what it accepts, as on Linux;
+- SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT are real: netd has a request
+  for it (`net::TCP_KEEPALIVE`, number 56: probe after so long a silence, give the
+  connection up after so long without the peer), which sets smoltcp's keep-alive and
+  timeout on the caller's own connection. One difference from Linux: smoltcp has one
+  interval, so probes repeat at the idle time, not at TCP_KEEPINTVL; the time after which
+  a dead peer is given up is Linux's (idle + interval × count). Until a connection is up,
+  the connect's own 30 s timeout stands.
+
+No kernel change. netd's request acts only on a connection of the caller's network, as
+TCP_NODELAY does. Keep-alive against a peer that goes silent was not tested (it needs a
+peer that can be made to stop answering; QEMU's user network answers for the host).
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

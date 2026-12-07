@@ -94,6 +94,34 @@ def bench_files():
     return files
 
 
+def package(name, version, files):
+    """An npm package as `npm pack` writes it: a gzipped tar with everything under package/."""
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w:gz', format=tarfile.USTAR_FORMAT) as archive:
+        add(archive, 'package/package.json', ('{"name": "%s", "version": "%s", "main": "index.js"%s}' % (name, version, files.pop('more', ''))).encode())
+        for rel, text in sorted(files.items()):
+            add(archive, 'package/' + rel, text.encode())
+    return data.getvalue()
+
+
+def areas_files():
+    """What ports/node/apps/areas reads beside its script: Node's test keys, npm as it is in
+    the Node source tree (the port builds Node without it; it is JavaScript only), and two
+    packages for it to install, one needing the other."""
+    node = OUT / 'node-work'
+    files = {f'keys/{n}.pem': (node / 'test/fixtures/keys' / f'{n}.pem').read_bytes() for n in ('agent1-key', 'agent1-cert', 'ca1-cert')}
+    npm = node / 'deps/npm'
+    for p in sorted(npm.rglob('*')):
+        rel = p.relative_to(npm).as_posix()
+        if p.is_file() and not rel.startswith(('docs/', 'man/')):
+            files['npm/' + rel] = p.read_bytes()
+    files['pkgs/leaf-local-2.1.0.tgz'] = package('leaf-local', '2.1.0', {'index.js': "module.exports = '2.1.0';\n"})
+    files['pkgs/hello-local-1.0.0.tgz'] = package('hello-local', '1.0.0', {
+        'more': ', "dependencies": {"leaf-local": "file:/app/pkgs/leaf-local-2.1.0.tgz"}',
+        'index.js': "module.exports = who => `hello, ${who} (leaf ${require('leaf-local')})`;\n"})
+    return files
+
+
 def add(archive, name, data, mode=0o644):
     member = tarfile.TarInfo(name)
     member.size, member.mode = len(data), mode
@@ -119,7 +147,10 @@ def main():
         return
     # The small apps of the port's own checks: ports/node/apps/<name> is /app of `node-<name>`.
     for folder in sorted((ROOT / 'ports/node/apps').iterdir()):
-        pack({p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob('*')) if p.is_file()}, 'node-' + folder.name)
+        files = {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob('*')) if p.is_file()}
+        if folder.name == 'areas':
+            files.update(areas_files())
+        pack(files, 'node-' + folder.name)
     files = bench_files()
     pack(files, 'node-files')
     (OUT / 'sdk-programs' / 'node-files.manifest.toml').write_text(NATIVE_MANIFEST, newline='\n')

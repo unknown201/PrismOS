@@ -1125,6 +1125,11 @@ pub mod net {
     pub const TCP_HOLD: u64 = 54;
     /// From procd only: process data[0] ended; what it held it holds no more.
     pub const HOLDER_GONE: u64 = 55;
+    /// SO_KEEPALIVE of a connection: data[0] = handle, data[1] = milliseconds of silence
+    /// after which a probe is sent, and one again each time that long has passed (0: no
+    /// probes), data[2] = milliseconds without a word from the peer after which the
+    /// connection is reset (0: never). Remembered for a connection still being made.
+    pub const TCP_KEEPALIVE: u64 = 56;
     pub const WATCH_PAIRS: usize = (super::IPC_DATA_WORDS - 1) / 2;
     /// Watch sets a network may have (a program that dies without closing its set leaves
     /// it until the network goes).

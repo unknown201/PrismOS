@@ -89,6 +89,9 @@ struct TcpConn {
     backlog_limit: u16,
     /// A listener's TCP_NODELAY, given to the connections it accepts.
     nodelay: bool,
+    /// Keep-alive (`net::TCP_KEEPALIVE`): (probe after this many ms of silence, reset after
+    /// this many ms without the peer); zeros: none.
+    keep: (u64, u64),
     /// Closed gracefully; freed once the socket is no longer open.
     closing: bool,
     /// The person who made it (0: the machine), for the per-person limit.
@@ -157,7 +160,7 @@ fn mark(c: &mut TcpConn, idx: usize, sets: &mut [Option<WatchSet>], signal: bool
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, set: None, listed: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
+        TcpConn { handle, subscriber: None, set: None, listed: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, keep: (0, 0), closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
     }
 
     /// A holder closes it (`pid`: which, 0 or unknown: the process that made it). True
@@ -1194,9 +1197,11 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     // went round on every poll for as long as it lived: 500 idle connections cost a
     // dispatch and this look each, a poll.)
     if c.listening_port.is_none() && c.listener_of.is_none() {
+        // (With keep-alive the connection has a timeout of its own from then on.)
         let s = sockets.get::<tcp::Socket>(c.handle);
-        if s.timeout().is_some() && s.state() == tcp::State::Established {
-            sockets.get_mut::<tcp::Socket>(c.handle).set_timeout(None);
+        let want = (c.keep.1 != 0).then(|| smoltcp::time::Duration::from_millis(c.keep.1));
+        if s.timeout() != want && s.state() == tcp::State::Established {
+            sockets.get_mut::<tcp::Socket>(c.handle).set_timeout(want);
         }
     }
     if let Some(c) = tcp[i].as_mut()
@@ -2711,6 +2716,30 @@ fn serve(ep: CapSlot) -> ! {
                         }
                         drop(st);
                         // What Nagle's algorithm was holding back goes out now.
+                        kick();
+                        ipc::Message::new(0)
+                    }
+                    _ => ipc::Message::new(1),
+                }
+            }
+            net::TCP_KEEPALIVE => {
+                let (h, idle, timeout) = (msg.word(0) as usize, msg.word(1).min(u32::MAX as u64), msg.word(2).min(u32::MAX as u64));
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                match net_of(node, vifs, my_net) {
+                    // A connection, made or being made; not a listener (the C library
+                    // gives a listener's setting to what it accepts).
+                    Some(Net { tcp, sockets, .. }) if tcp.get(h).is_some_and(|c| c.as_ref().is_some_and(|c| c.listening_port.is_none())) => {
+                        let c = tcp[h].as_mut().unwrap();
+                        c.keep = if idle != 0 { (idle, timeout) } else { (0, 0) };
+                        let s = sockets.get_mut::<tcp::Socket>(c.handle);
+                        s.set_keep_alive((idle != 0).then(|| smoltcp::time::Duration::from_millis(idle)));
+                        // (Before it is up the connect's own timeout stands; `continue_tcp`
+                        // puts this one in its place.)
+                        if s.state() == tcp::State::Established {
+                            s.set_timeout((c.keep.1 != 0).then(|| smoltcp::time::Duration::from_millis(c.keep.1)));
+                        }
+                        drop(st);
                         kick();
                         ipc::Message::new(0)
                     }

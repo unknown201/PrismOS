@@ -425,8 +425,35 @@ fn nonblocking(desc: &Arc<Mutex<Desc>>) -> bool {
 /// A new descriptor for `sock`: `access` is its O_ access mode, `flags` may hold
 /// O_NONBLOCK and O_CLOEXEC (the SOCK_ and EFD_ flags have the same values).
 fn install(sock: Sock, access: i64, flags: i64) -> R {
-    let desc = Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: access | (flags & O_NONBLOCK), epoll: None, timeouts: [0; 2] }));
+    let desc = Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: access | (flags & O_NONBLOCK), epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }));
     with(|st| st.files.install(desc, flags & O_CLOEXEC != 0, 0))
+}
+
+/// SO_KEEPALIVE as set on a descriptor, for netd's connection `handle`: a probe after
+/// `idle` seconds of silence (and each `idle` seconds again: netd has one interval), the
+/// connection given up when the peer has been silent for the idle time and `count`
+/// probes `interval` apart, as on Linux.
+fn keepalive(handle: u64, options: &crate::fs::TcpOptions) -> R {
+    let (idle, limit) = if options.keepalive {
+        (options.idle as u64 * 1000, (options.idle as u64 + options.interval as u64 * options.count as u64) * 1000)
+    } else {
+        (0, 0)
+    };
+    match call(ipc::Message::new(n::TCP_KEEPALIVE).word(handle).word(idle).word(limit))?.label() {
+        0 => Ok(0),
+        _ => Err(EINVAL),
+    }
+}
+
+/// A connection was made for a descriptor (connect, accept): what was set on the
+/// descriptor before goes to netd now. (Nothing is said for the defaults.)
+fn tcp_options(handle: u64, options: &crate::fs::TcpOptions) {
+    if options.nodelay {
+        let _ = call(ipc::Message::new(n::TCP_NODELAY).word(handle).word(1));
+    }
+    if options.keepalive {
+        let _ = keepalive(handle, options);
+    }
 }
 
 /// Two descriptors at once (a pipe, a socket pair), written to the C library's `int[2]`.
@@ -1533,7 +1560,14 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     0 => {
                         let (stream, addr, port) = (r.word(0), r.word(1) as u32, r.word(2) as u16);
                         put_sockaddr(a[1], a[2], addr, port)?;
-                        return install(Sock::Stream { handle: stream }, O_RDWR, if num == nr::ACCEPT4 { a[3] } else { 0 });
+                        // The listener's keep-alive is the connection's, as on Linux
+                        // (its TCP_NODELAY netd has given it already).
+                        let inherited = desc.lock().tcp;
+                        let fd = install(Sock::Stream { handle: stream }, O_RDWR, if num == nr::ACCEPT4 { a[3] } else { 0 })?;
+                        if inherited.keepalive {
+                            let _ = keepalive(stream, &inherited);
+                        }
+                        return Ok(fd);
                     }
                     2 if nonblocking(desc) => return Err(EAGAIN),
                     2 => wait_for(desc, Source::Tcp(handle), EPOLLIN)?,
@@ -1569,6 +1603,7 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                 }
                 let handle = r.word(0);
                 d.kind = Kind::Net(Sock::Stream { handle });
+                tcp_options(handle, &d.tcp);
                 handle
             };
             if nonblocking(desc) {
@@ -1633,14 +1668,23 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             const SO_REUSEADDR: i64 = 2;
             const SO_RCVTIMEO: i64 = 20;
             const SO_SNDTIMEO: i64 = 21;
+            const SO_KEEPALIVE: i64 = 9;
             const IPPROTO_TCP: i64 = 6;
             const TCP_NODELAY: i64 = 1;
+            const TCP_KEEPIDLE: i64 = 4;
+            const TCP_KEEPINTVL: i64 = 5;
+            const TCP_KEEPCNT: i64 = 6;
             // SAFETY: the C library's option value.
-            let on = a[4] >= 4 && i32::from_le_bytes(unsafe { bytes(a[3], 4)? }.try_into().unwrap()) != 0;
+            let value = if a[4] >= 4 { i32::from_le_bytes(unsafe { bytes(a[3], 4)? }.try_into().unwrap()) } else { 0 };
+            let on = value != 0;
             let tcp = match &desc.lock().kind {
                 Kind::Net(Sock::Stream { handle }) | Kind::Net(Sock::Listener { handle, .. }) => Some(*handle),
                 _ => None,
             };
+            // A TCP socket not connected yet takes these too: they are kept with the
+            // descriptor and given to netd when the connection is made (`tcp_options`).
+            let fresh = matches!(desc.lock().kind, Kind::Net(Sock::Fresh { .. }));
+            let connected = matches!(desc.lock().kind, Kind::Net(Sock::Stream { .. }));
             match (a[1], a[2]) {
                 // netd holds no port back after a listener is closed: what the option asks
                 // for is how it behaves anyway.
@@ -1661,9 +1705,36 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     Ok(0)
                 }
                 (IPPROTO_TCP, TCP_NODELAY) => match tcp {
-                    Some(h) => call(ipc::Message::new(n::TCP_NODELAY).word(h).word(on as u64)).map(|_| 0),
+                    Some(h) => {
+                        desc.lock().tcp.nodelay = on;
+                        call(ipc::Message::new(n::TCP_NODELAY).word(h).word(on as u64)).map(|_| 0)
+                    }
+                    None if fresh => {
+                        desc.lock().tcp.nodelay = on;
+                        Ok(0)
+                    }
                     None => Err(EINVAL),
                 },
+                (SOL_SOCKET, SO_KEEPALIVE) | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) if fresh || tcp.is_some() => {
+                    let options = {
+                        let mut d = desc.lock();
+                        match a[2] {
+                            SO_KEEPALIVE if a[1] == SOL_SOCKET => d.tcp.keepalive = on,
+                            // (Linux's bounds.)
+                            TCP_KEEPIDLE | TCP_KEEPINTVL if !(1..=32767).contains(&value) => return Err(EINVAL),
+                            TCP_KEEPCNT if !(1..=127).contains(&value) => return Err(EINVAL),
+                            TCP_KEEPIDLE => d.tcp.idle = value as u32,
+                            TCP_KEEPINTVL => d.tcp.interval = value as u32,
+                            _ => d.tcp.count = value as u32,
+                        }
+                        d.tcp
+                    };
+                    // (A listener's are given to the connections it accepts, at `accept`.)
+                    match tcp {
+                        Some(h) if connected => keepalive(h, &options),
+                        _ => Ok(0),
+                    }
+                }
                 _ => Err(ENOPROTOOPT),
             }
         }

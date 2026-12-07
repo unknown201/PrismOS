@@ -144,7 +144,7 @@ index 80fe41f..e70e259 100644
  #endif
  
 diff --git a/deps/uv/src/unix/process.c b/deps/uv/src/unix/process.c
-index 539e7d9..eff1054 100644
+index 539e7d9..55c5031 100644
 --- a/deps/uv/src/unix/process.c
 +++ b/deps/uv/src/unix/process.c
 @@ -55,6 +55,10 @@
@@ -166,8 +166,8 @@ index 539e7d9..eff1054 100644
 +/* PrismOS starts a program with posix_spawn; there is no fork. The child's C library
 + * carries the file actions out before main and then closes what is close-on-exec, so
 + * the parent needs no pipe to learn that the program has started: posix_spawn returns
-+ * when it has, or with the reason it could not. No users, groups or sessions exist to
-+ * switch to: those options are refused. */
++ * when it has, or with the reason it could not. No users or groups exist to switch to (EPERM, as to a
++ * user who may not) and no child can leave its tree (detached: ENOTSUP). */
 +static int uv__spawn_prismos(const uv_process_options_t* options,
 +                             int stdio_count,
 +                             int (*pipes)[2],
@@ -182,7 +182,7 @@ index 539e7d9..eff1054 100644
 +  int fd;
 +
 +  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID | UV_PROCESS_DETACHED))
-+    return UV_ENOTSUP;
++    return (options->flags & UV_PROCESS_DETACHED) ? UV_ENOTSUP : UV_EPERM;
 +
 +  err = posix_spawnattr_init(&attrs);
 +  if (err != 0)
