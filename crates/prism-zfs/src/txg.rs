@@ -588,13 +588,24 @@ impl Set {
         let per_block = (self.meta.dnode.block_size / DNODE_BYTES) as u64;
         let run = per_block << self.meta.dnode.fanout_shift();
         let mut id = self.next_free.max(1);
-        let mut asked = u64::MAX;
+        let (mut asked, mut block) = (u64::MAX, u64::MAX);
         while id < 1 << 47 {
             if self.meta.dnode.levels > 1 && id / run != asked && id / per_block <= self.meta.dnode.max_block {
                 asked = id / run;
                 let pointer = self.meta.dnode.pointer(disks, 1, asked)?;
                 if !pointer.is_hole() && pointer.fill >= run {
                     id = (asked + 1) * run;
+                    continue;
+                }
+            }
+            // The same of one block of the table: a full one is passed by its pointer
+            // (in the indirect block just read), not read. A dataset whose every run has
+            // a free number or two somewhere is otherwise read block by block.
+            if id / per_block != block && id / per_block <= self.meta.dnode.max_block {
+                block = id / per_block;
+                let pointer = self.meta.dnode.pointer(disks, 0, block)?;
+                if !pointer.is_hole() && pointer.fill >= per_block {
+                    id = (block + 1) * per_block;
                     continue;
                 }
             }
