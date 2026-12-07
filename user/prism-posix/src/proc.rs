@@ -459,7 +459,7 @@ fn parse(block: &'static [u8]) -> Parsed {
                 let held = *held.get_or_insert_with(|| ask(ipc::Message::new(link::NET_HELD)).is_ok_and(|r| r.word(0) == 1));
                 held.then(|| {
                     let sock = crate::net::inherited(a as u64, (b != 0).then_some((c as u16, e)));
-                    Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: flags as i64, epoll: None, timeouts: [0; 2] }))
+                    Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: flags as i64, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }))
                 })
             }
             None => Some({
@@ -471,7 +471,7 @@ fn parse(block: &'static [u8]) -> Parsed {
                         None => fail("a descriptor of an unknown kind", EINVAL),
                     },
                 };
-                Arc::new(Mutex::new(Desc { kind, flags: flags as i64, epoll: None, timeouts: [0; 2] }))
+                Arc::new(Mutex::new(Desc { kind, flags: flags as i64, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }))
             }),
         };
         descs.push(desc.clone());

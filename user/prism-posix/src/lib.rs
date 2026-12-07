@@ -188,6 +188,7 @@ pub mod nr {
     pub const GETTIMEOFDAY: i64 = 96;
     pub const GETUID: i64 = 102;
     pub const GETGID: i64 = 104;
+    pub const GETGROUPS: i64 = 115;
     pub const GETEUID: i64 = 107;
     pub const GETEGID: i64 = 108;
     pub const GETTID: i64 = 186;
@@ -595,6 +596,8 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         // The program is its principal; a C program asking for a user id gets the one
         // unprivileged answer there is. (Who it is to the system is its badge, not this.)
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(1000),
+        // (No further groups: a program is its one user and group.)
+        nr::GETGROUPS => Ok(0),
         nr::GETRANDOM => getrandom(a, b),
         // `exit` ends the calling thread (the first thread's is the program's end too:
         // the C library calls `exit_group` for that); `exit_group` ends the program.

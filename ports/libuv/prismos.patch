@@ -94,7 +94,7 @@ index 80fe41f..e70e259 100644
  #endif
  
 diff --git a/src/unix/process.c b/src/unix/process.c
-index 539e7d9..eff1054 100644
+index 539e7d9..0f9ec0c 100644
 --- a/src/unix/process.c
 +++ b/src/unix/process.c
 @@ -55,6 +55,10 @@
@@ -116,8 +116,8 @@ index 539e7d9..eff1054 100644
 +/* PrismOS starts a program with posix_spawn; there is no fork. The child's C library
 + * carries the file actions out before main and then closes what is close-on-exec, so
 + * the parent needs no pipe to learn that the program has started: posix_spawn returns
-+ * when it has, or with the reason it could not. No users, groups or sessions exist to
-+ * switch to: those options are refused. */
++ * when it has, or with the reason it could not. No users or groups exist to switch to (EPERM, as to a
++ * user who may not) and no child can leave its tree (detached: ENOTSUP). */
 +static int uv__spawn_prismos(const uv_process_options_t* options,
 +                             int stdio_count,
 +                             int (*pipes)[2],
@@ -132,7 +132,7 @@ index 539e7d9..eff1054 100644
 +  int fd;
 +
 +  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID | UV_PROCESS_DETACHED))
-+    return UV_ENOTSUP;
++    return (options->flags & UV_PROCESS_DETACHED) ? UV_ENOTSUP : UV_EPERM;
 +
 +  err = posix_spawnattr_init(&attrs);
 +  if (err != 0)
@@ -255,7 +255,7 @@ index 0a41391..4cb9ef4 100644
      return UV__ERR(errno);
  #else
 diff --git a/test/runner-unix.c b/test/runner-unix.c
-index 3d14cb6..e6f6ec1 100644
+index 3d14cb6..49b64b8 100644
 --- a/test/runner-unix.c
 +++ b/test/runner-unix.c
 @@ -36,6 +36,10 @@
@@ -269,7 +269,47 @@ index 3d14cb6..e6f6ec1 100644
  #include <sys/select.h>
  #include <sys/time.h>
  #include <pthread.h>
-@@ -79,7 +83,6 @@ void platform_init(int argc, char **argv) {
+@@ -70,16 +74,46 @@ void notify_parent_process(void) {
+ }
+ 
+ 
++#if defined(__prismos__)
++/* The tests read a few files of test/fixtures by a path relative to where they run,
++ * which on PrismOS is the runner's own folder of the store: the runner puts them there. */
++static void prismos_fixture(const char* path, const char* text) {
++  struct stat st;
++  FILE* f;
++
++  if (stat(path, &st) == 0)
++    return;
++  f = fopen(path, "w");
++  if (f == NULL)
++    return;
++  fputs(text, f);
++  fclose(f);
++}
++
++static void prismos_fixtures(void) {
++  mkdir("test", 0755);
++  mkdir("test/fixtures", 0755);
++  mkdir("test/fixtures/one_file", 0755);
++  prismos_fixture("test/fixtures/empty_file", "");
++  prismos_fixture("test/fixtures/load_error.node", "foobar\n");
++  prismos_fixture("test/fixtures/one_file/one_file", "");
++  prismos_fixture("test/fixtures/lorem_ipsum.txt",
++      "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.\n");
++}
++#endif
++
+ /* Do platform-specific initialization. */
+ void platform_init(int argc, char **argv) {
+   /* Disable stdio output buffering. */
+   setvbuf(stdout, NULL, _IONBF, 0);
+   setvbuf(stderr, NULL, _IONBF, 0);
+   signal(SIGPIPE, SIG_IGN);
++#if defined(__prismos__)
++  prismos_fixtures();
++#endif
    snprintf(executable_path, sizeof(executable_path), "%s", argv[0]);
  }
  
@@ -277,7 +317,7 @@ index 3d14cb6..e6f6ec1 100644
  /* Invoke "argv[0] test-name [test-part]". Store process info in *p. Make sure
   * that all stdio output of the processes is buffered up. */
  int process_start(char* name, char* part, process_info_t* p, int is_helper) {
-@@ -113,11 +116,11 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
+@@ -113,11 +147,11 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
    args[n++] = NULL;
  
    stdout_file = tmpfile();
@@ -290,7 +330,7 @@ index 3d14cb6..e6f6ec1 100644
  
    if (is_helper) {
      if (pipe(pipefd)) {
-@@ -137,6 +140,24 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
+@@ -137,6 +171,24 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
  
  #if defined(__APPLE__) && (TARGET_OS_TV || TARGET_OS_WATCH)
    pid = -1;
