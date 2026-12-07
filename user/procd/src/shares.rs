@@ -302,7 +302,8 @@ pub fn register(badge: u64, services: &[String]) -> Result<(), String> {
             .filter_map(|m| m.split_once('='))
             .filter_map(|(label, target)| target.split_whitespace().next().and_then(|t| t.strip_prefix(prefix.as_str())).map(|p| alloc::format!("{label}={p}")))
             .collect();
-        let text = alloc::format!("{}\0{}\0{}\0{}\0{}", r.name, r.target, r.folders.join(","), r.credential, mounts.join(";"));
+        let node = crate::NODE_NAME.lock().clone();
+        let text = alloc::format!("{}\0{}\0{}\0{}\0{}\0{}", r.name, r.target, r.folders.join(","), r.credential, mounts.join(";"), node);
         // For the badge its sharefsd capability carries (never 0: the system's own programs
         // have auth::SYSTEM_PROGRAM, so no program has the bare capability's power).
         let reply = prism_rt::ipc::Message::new(share::GRANT).word(prism_abi::auth::program_badge(badge)).word((rw && r.rw) as u64).bytes(text.as_bytes()).call(crate::SHAREFS);

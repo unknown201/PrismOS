@@ -39,7 +39,21 @@ pub struct UsbDisk {
     pub port: String,
     /// Being brought back after it stopped answering (no second attempt inside the first).
     reviving: bool,
+    /// It stopped answering and is looked for until then (uptime, ms; 0: it is here).
+    away: u64,
+    /// Whether a command waits here for a disk that stopped answering (PrismOS's own
+    /// disk: there is nothing else to do), or fails at once with `AWAY` and finds the
+    /// disk looked for again at the next command (a foreign disk: the one who asked
+    /// waits and asks again, and the block service answers everyone else meanwhile).
+    pub patient: bool,
+    /// It was away and is back: what is there now answers to the same ids, model and
+    /// size, which another disk of the same make does too. Whoever knows the disk by
+    /// what is written on it looks again before it is written (main.rs `same_disk`).
+    pub returned: bool,
 }
+
+/// What a command fails with when its disk is away and nobody is to be kept waiting.
+pub const AWAY: &str = "away";
 
 /// The mass-storage interface of a configuration, bulk-only: (configuration value,
 /// interface number, bulk IN endpoint, bulk OUT endpoint), each endpoint as (address, max
@@ -103,7 +117,7 @@ impl UsbDisk {
             };
             let (inp, out) = (eps.pop().unwrap(), eps.pop().unwrap());
             let Some(buf) = DmaBuf::new(1) else { continue };
-            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port: at.clone(), reviving: false };
+            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port: at.clone(), reviving: false, away: 0, patient: true, returned: false };
             match disk.identify(x) {
                 Ok(()) => disks.push(disk),
                 Err(e) => dprintln!("usb: port {at}: a mass-storage device that is not a usable disk ({e})"),
@@ -180,6 +194,10 @@ impl UsbDisk {
     /// answering (an enclosure that resets, a cable pulled and put back) is waited for and
     /// the command given again: reads and writes name their sectors, so twice is once.
     fn scsi(&mut self, x: &mut Xhci, cdb: &[u8], pa: u64, bytes: usize, write: bool, ms: u64) -> Result<usize, String> {
+        // Away since an earlier command that did not wait for it: looked for first.
+        if self.away != 0 && !self.reviving {
+            self.back(x, cdb[0])?;
+        }
         let mut tries = 0;
         loop {
             tries += 1;
@@ -198,59 +216,79 @@ impl UsbDisk {
                         return Err(alloc::format!("usb disk on port {}: command {:#04x}: {e}", self.port, cdb[0]));
                     }
                     dprintln!("usb: disk on port {} stopped answering (command {:#04x}: {e}); waiting {} s for it", self.port, cdb[0], REVIVE_MS / 1000);
-                    self.reviving = true;
-                    let back = self.revive(x);
-                    self.reviving = false;
-                    match back {
-                        Ok(()) => dprintln!("usb: disk on port {} is back; the command is given again", self.port),
-                        Err(why) => return Err(alloc::format!("usb disk on port {}: command {:#04x}: {e}; and the disk did not come back ({why})", self.port, cdb[0])),
-                    }
+                    x.release(&self.dev);
+                    self.away = prism_rt::sys::uptime_ms() + REVIVE_MS;
+                    self.back(x, cdb[0])?;
                 }
                 ok => return ok,
             }
         }
     }
 
-    /// The disk again after it stopped answering: its slot is given up, and for `REVIVE_MS`
-    /// its port is looked at for a device, which is taken only when it is the same disk
-    /// (ids, model and size).
-    fn revive(&mut self, x: &mut Xhci) -> Result<(), String> {
-        x.release(&self.dev);
+    /// The disk that went away (its slot was given up then), looked for until its time
+    /// is up: here, when the command is to wait for it; else once, and `AWAY` says that
+    /// it is not back yet. Ok: it is back, and the command can be given (again).
+    fn back(&mut self, x: &mut Xhci, command: u8) -> Result<(), String> {
+        self.reviving = true;
+        let found = loop {
+            match self.look(x) {
+                Ok(()) => break Ok(()),
+                Err((true, why)) => break Err(why),
+                Err((false, why)) if prism_rt::sys::uptime_ms() > self.away => break Err(why),
+                Err(_) if !self.patient => {
+                    self.reviving = false;
+                    return Err(String::from(AWAY));
+                }
+                Err(_) => {
+                    let wait = prism_rt::sys::uptime_ms() + 500;
+                    while prism_rt::sys::uptime_ms() < wait {
+                        prism_rt::sys::yield_now();
+                    }
+                }
+            }
+        };
+        self.reviving = false;
+        self.away = 0;
+        match found {
+            Ok(()) => {
+                dprintln!("usb: disk on port {} is back; the command is given again", self.port);
+                self.returned = true;
+                // (Not given again here when nobody waited: the one who asked asks again,
+                // and the disk is looked at first.)
+                if self.patient { Ok(()) } else { Err(String::from(AWAY)) }
+            }
+            Err(why) => Err(alloc::format!("usb disk on port {}: command {command:#04x}: the disk stopped answering and did not come back ({why})", self.port)),
+        }
+    }
+
+    /// One look at the port of the disk that went away: a device there is taken only
+    /// when it is the same disk (ids, model and size). Err: (no use looking again, why).
+    fn look(&mut self, x: &mut Xhci) -> Result<(), (bool, String)> {
         let (port, route) = (self.dev.port, self.dev.route);
-        let until = prism_rt::sys::uptime_ms() + REVIVE_MS;
-        let mut last = String::from("nothing connected there");
-        loop {
-            match crate::usbhub::again(x, port, route) {
-                Ok(Some(mut dev)) => match self.take(x, &mut dev) {
-                    Ok((out, inp, interface)) => {
-                        let (sectors, model) = (self.sectors, core::mem::take(&mut self.model));
-                        // The old device's memory is the controller's no longer (release).
-                        self.dev = dev;
-                        (self.out, self.inp, self.interface) = (out, inp, interface);
-                        match self.identify(x) {
-                            Ok(()) if self.sectors == sectors && self.model == model => return Ok(()),
-                            Ok(()) => return Err(alloc::format!("another disk is there now: {:?}, {} sectors", self.model, self.sectors)),
-                            Err(e) => last = e,
-                        }
-                        self.sectors = sectors;
-                        self.model = model;
-                        x.release(&self.dev);
-                    }
-                    Err(e) => {
-                        last = e;
-                        x.release(&dev);
-                    }
-                },
-                Ok(None) => {}
-                Err(e) => last = e,
-            }
-            if prism_rt::sys::uptime_ms() > until {
-                return Err(last);
-            }
-            let wait = prism_rt::sys::uptime_ms() + 500;
-            while prism_rt::sys::uptime_ms() < wait {
-                prism_rt::sys::yield_now();
-            }
+        match crate::usbhub::again(x, port, route) {
+            Ok(Some(mut dev)) => match self.take(x, &mut dev) {
+                Ok((out, inp, interface)) => {
+                    let (sectors, model) = (self.sectors, core::mem::take(&mut self.model));
+                    // The old device's memory is the controller's no longer (release).
+                    self.dev = dev;
+                    (self.out, self.inp, self.interface) = (out, inp, interface);
+                    let last = match self.identify(x) {
+                        Ok(()) if self.sectors == sectors && self.model == model => return Ok(()),
+                        Ok(()) => return Err((true, alloc::format!("another disk is there now: {:?}, {} sectors", self.model, self.sectors))),
+                        Err(e) => e,
+                    };
+                    self.sectors = sectors;
+                    self.model = model;
+                    x.release(&self.dev);
+                    Err((false, last))
+                }
+                Err(e) => {
+                    x.release(&dev);
+                    Err((false, e))
+                }
+            },
+            Ok(None) => Err((false, String::from("nothing connected there"))),
+            Err(e) => Err((false, e)),
         }
     }
 

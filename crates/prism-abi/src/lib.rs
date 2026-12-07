@@ -1375,6 +1375,12 @@ pub mod blk {
     pub const FOREIGN_WRITE_FRAME: u64 = 13;
     /// Make what was written to such a disk durable: data[0] = index. Same conditions.
     pub const FOREIGN_FLUSH: u64 = 14;
+    /// A reply's label to FOREIGN_READ_FRAME, FOREIGN_WRITE_FRAME and FOREIGN_FLUSH: the
+    /// disk stopped answering (a USB enclosure that resets, a cable pulled) and is being
+    /// waited for; nothing was done. Ask again in a moment: the block service does not
+    /// keep every other disk's requests waiting for this one. When the disk's time is up
+    /// the answer is a failure (1).
+    pub const AWAY: u64 = 2;
     /// Init only (an unbadged capability), on the owner's word: put a foreign disk on the
     /// write list. data[0] = index, data[1] = the GUID of the ZFS pool the disk must
     /// belong to (its label is read and checked: a disk is never listed by position
@@ -2180,9 +2186,10 @@ pub mod share {
     pub const STATFS: u64 = 17;
     /// From procd (badge 0) before it starts a program that declares a share: data[0] =
     /// the program's badge, data[1] = 1 when it may write, bytes "name\0server/share\0
-    /// folder,folder\0credential\0mounts" (from the share record; credential may be
+    /// folder,folder\0credential\0mounts\0node" (from the share record; credential may be
     /// empty; mounts: the component's `label=path` mounts inside this share, `;`
-    /// separated, for MOUNT). The program then CONNECTs to `@name` and sees only those
+    /// separated, for MOUNT; node: this node's name, in which the share service holds a
+    /// ZFS pool it writes). The program then CONNECTs to `@name` and sees only those
     /// folders. Reply 0.
     pub const GRANT: u64 = 18;
     /// A native program's mount by its label (the manifest's `mounts = ["spool=share:

@@ -64,6 +64,32 @@ struct BlkDisks {
 
 const FRAME_PAGES: u64 = 256;
 
+/// A request for a foreign disk, asked again every quarter of a second for as long as the
+/// block service says the disk is away (`blk::AWAY`: a USB disk that stopped answering
+/// and is being waited for; the block service gives up after its own time, with a
+/// failure). The request changes nothing until it is done, so asking again is asking once.
+fn ask(request: impl Fn() -> ipc::Message<'static>) -> Result<ipc::Reply, prism_abi::Error> {
+    static TIMER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    loop {
+        match request().call(BLK) {
+            Ok(r) if r.label() == blk::AWAY => {
+                let mut ntf = TIMER.load(core::sync::atomic::Ordering::Relaxed);
+                if ntf == 0 {
+                    ntf = ipc::notification_create().unwrap_or(0);
+                    TIMER.store(ntf, core::sync::atomic::Ordering::Relaxed);
+                }
+                if ntf == 0 || ipc::timer_set(ntf, 250, 1).is_err() || ipc::wait(ntf).is_err() {
+                    let until = prism_rt::sys::uptime_ms() + 250;
+                    while prism_rt::sys::uptime_ms() < until {
+                        prism_rt::sys::yield_now();
+                    }
+                }
+            }
+            r => return r,
+        }
+    }
+}
+
 fn read_foreign(frame: CapSlot, va: u64, index: u64, offset: u64, buf: &mut [u8]) -> prism_zfs::Result<()> {
     if offset % 512 != 0 || buf.len() % 512 != 0 {
         return Err(Error::Io(String::from("an unaligned read")));
@@ -72,7 +98,7 @@ fn read_foreign(frame: CapSlot, va: u64, index: u64, offset: u64, buf: &mut [u8]
     while done < buf.len() {
         let n = (buf.len() - done).min(FRAME_PAGES as usize * 4096);
         // The message carries a copy of the frame's capability; the block service drops its own.
-        let r = ipc::Message::new(blk::FOREIGN_READ_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(frame).call(BLK);
+        let r = ask(|| ipc::Message::new(blk::FOREIGN_READ_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(frame));
         match r {
             Ok(r) if r.label() == 0 => {}
             Ok(r) => {
@@ -104,7 +130,8 @@ impl DisksMut for BlkDisks {
             let n = (data.len() - done).min(FRAME_PAGES as usize * 4096);
             // SAFETY: FRAME_PAGES pages are mapped at va for this process's lifetime.
             unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, n) }.copy_from_slice(&data[done..done + n]);
-            let r = ipc::Message::new(blk::FOREIGN_WRITE_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(self.frame).call(BLK);
+            let frame = self.frame;
+            let r = ask(|| ipc::Message::new(blk::FOREIGN_WRITE_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(frame));
             match r {
                 Ok(r) if r.label() == 0 => {}
                 Ok(r) => {
@@ -123,7 +150,7 @@ impl DisksMut for BlkDisks {
     }
     fn flush(&mut self) -> prism_zfs::Result<()> {
         for index in &self.vdevs {
-            match ipc::Message::new(blk::FOREIGN_FLUSH).word(*index).call(BLK) {
+            match ask(|| ipc::Message::new(blk::FOREIGN_FLUSH).word(*index)) {
                 Ok(r) if r.label() == 0 => {}
                 _ => return Err(Error::Io(alloc::format!("disk {index}: flush failed"))),
             }
@@ -240,13 +267,13 @@ fn errno(e: Error) -> u64 {
 
 impl Mount {
     /// Find the pool `target` names among the machine's foreign disks and open its dataset.
-    pub fn open(target: &str, writable: bool) -> R<Mount> {
+    pub fn open(target: &str, writable: bool, node: &str) -> R<Mount> {
         let spec = target.strip_prefix("zfs/").ok_or(22u64)?;
         let (pool_name, dataset) = spec.split_once(':').unwrap_or((spec, ""));
         let dataset = dataset.replace(':', "/");
         let (frame, va) = mem::alloc_mapped(FRAME_PAGES).map_err(|_| 12u64)?;
         // Every foreign disk's label: the ones of this pool, by their place in it.
-        let mut members: Vec<(u64, u64, u64, u64)> = Vec::new(); // (vdev id, disk index, vdev count, bytes)
+        let mut named: Vec<(u64, (u64, u64, u64, u64))> = Vec::new(); // (pool GUID, (vdev id, disk index, vdev count, bytes))
         let mut label = alloc::vec![0u8; LABEL_BYTES];
         let mut index = 0;
         loop {
@@ -255,26 +282,43 @@ impl Mount {
                 _ => break,
             };
             match read_foreign(frame, va, index, 0, &mut label).and_then(|_| Label::parse_checked(&label, 0)) {
-                Ok(l) if l.pool == pool_name => members.push((l.vdev_id, index, l.vdev_children, bytes)),
+                Ok(l) if l.pool == pool_name => named.push((l.pool_guid, (l.vdev_id, index, l.vdev_children, bytes))),
                 Ok(_) => {}
                 // Not a ZFS disk, or one this reader does not handle: said once per mount.
                 Err(e) => dprintln!("sharefsd: zfs: foreign disk {index}: no usable ZFS label ({e:?})"),
             }
             index += 1;
         }
-        let count = members.first().map_or(0, |m| m.2);
-        members.sort();
-        if count == 0 || members.len() as u64 != count || members.iter().enumerate().any(|(i, m)| m.0 != i as u64) {
-            dprintln!("sharefsd: zfs: pool {pool_name:?}: {} of its {count} disk(s) found among {index} foreign disk(s)", members.len());
+        // A pool is its GUID: disks of another pool of the same name (an older one, a
+        // disk somebody plugged in) are no members of this one (review 3, L11). Among
+        // several pools of the name, the one that is whole is meant; two whole ones are
+        // not chosen between.
+        let whole = |members: &[(u64, u64, u64, u64)]| members.first().is_some_and(|m| m.2 != 0 && members.len() as u64 == m.2) && members.iter().enumerate().all(|(i, m)| m.0 == i as u64);
+        let mut guids: Vec<u64> = named.iter().map(|n| n.0).collect();
+        guids.sort();
+        guids.dedup();
+        let mut pools: Vec<Vec<(u64, u64, u64, u64)>> = guids.iter().map(|g| named.iter().filter(|n| n.0 == *g).map(|n| n.1).collect()).collect();
+        pools.iter_mut().for_each(|p| p.sort());
+        pools.retain(|p| whole(p));
+        if pools.len() != 1 {
+            match pools.len() {
+                0 => dprintln!("sharefsd: zfs: pool {pool_name:?}: {} disk(s) of {} pool(s) of that name found among {index} foreign disk(s), none of them whole", named.len(), guids.len()),
+                n => dprintln!("sharefsd: zfs: {n} whole pools are named {pool_name:?}: neither is mounted (take one's disks away, or rename it on another system)"),
+            }
             return Err(2);
         }
+        let members = pools.remove(0);
+        let count = members.len() as u64;
         let mut disks = BlkDisks { vdevs: members.iter().map(|m| m.1).collect(), sizes: members.iter().map(|m| m.3).collect(), frame, va, cache: BTreeMap::new(), cached: 0 };
         let pool = Pool::open(&mut disks).map_err(errno)?;
         let fs = pool.filesystem(&mut disks, &dataset).map_err(errno)?;
         // Writable, if asked for and everything allows it; otherwise read-only, saying why.
         let rw = if writable {
-            // (Held in this machine's own name: another PrismOS machine's pool is not ours.)
-            match Writer::open_by(&mut disks, prism_zfs::txg::Host::of_node(prism_abi::ProgramInfo::current().node())) {
+            // Held in this machine's own name (the node's, as procd says it with a grant):
+            // another PrismOS machine's pool is not ours.
+            let host = prism_zfs::txg::Host::of_node(node);
+            dprintln!("sharefsd: zfs: pool {pool_name:?} is held as host {:?} (id {:08x})", host.name, host.id);
+            match Writer::open_by(&mut disks, host) {
                 Ok(mut writer) => match writer.open_fs(&mut disks, &dataset) {
                     Ok(handle) => Some((writer, handle)),
                     Err(e) => {

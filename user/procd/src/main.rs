@@ -422,6 +422,10 @@ struct Table {
     pools: Vec<(u32, u64, CapSlot)>,
 }
 
+/// This node's name, as fabricd gives it (empty until then, and on a machine without one).
+/// The share service is told it with every grant: it holds ZFS pools in this name.
+pub static NODE_NAME: Mutex<String> = Mutex::new(String::new());
+
 static TABLE: Mutex<Table> = Mutex::new(Table {
     node: String::new(),
     next_pid: 1,
@@ -1988,6 +1992,7 @@ fn main(_arg: u64) {
             String::from(core::str::from_utf8(&b[..n]).unwrap_or("").split('\0').next().unwrap_or(""))
         })
         .unwrap_or_default();
+    *NODE_NAME.lock() = node.clone();
     let exit_ntf = ipc::notification_create().expect("exit notification");
     {
         let mut t = TABLE.lock();

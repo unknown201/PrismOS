@@ -57,9 +57,9 @@ def reader(disks, *command):
 
 
 def main(mode):
-    metal = mode == 'metal'
+    metal = mode in ('metal', 'swap')
     clean = mode in ('off', 'metal')
-    how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write', 'metal': 'as on the metal'}[mode]
+    how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write', 'metal': 'as on the metal', 'swap': 'a pool disk swapped for another'}[mode]
     extra = []
     disks = [OUT / 'zfs-mount-rw0.img', OUT / 'zfs-mount-rw1.img']
     for n, disk in enumerate(disks):
@@ -91,6 +91,11 @@ def main(mode):
             # (A -blockdev stays when its USB disk is unplugged.)
             args += ['-blockdev', f'driver=raw,node-name=pool{i},file.driver=file,file.filename={d}',
                      '-device', f'usb-storage,drive=pool{i},bus=xhci.0,id=pooldisk{i},port={["1", "2.3"][i]}']
+        # Another disk of the same make and size, with a label of the same pool: the
+        # pool's other disk as it once was (mode swap puts it where disk 0 was).
+        other = OUT / 'zfs-mount-rw-other.img'
+        shutil.copyfile(VM / 'base1.img', other)
+        args += ['-blockdev', f'driver=raw,node-name=other0,file.driver=file,file.filename={other}']
     else:
         args += ['-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0', '-no-reboot',
                  # The owner's word: this pool, and no other disk, may be written.
@@ -239,7 +244,30 @@ def main(mode):
                 time.sleep(8)
                 extra = ['cd /tank/skydrive && [ $(ls photos/many-copy | wc -l) -eq 3000 ] && diff -r many photos/many-copy',
                          'cd /tank/skydrive && { [ ! -e photos/cut.bin ] || { [ $(stat -c %s photos/cut.bin) -le 125829120 ] && cat photos/cut.bin > /dev/null; }; }; ls -la photos | grep -c cut.bin; true']
-            if metal:
+            if mode == 'swap':
+                # A pool disk goes off the bus in the middle of a write, and what comes
+                # back in its place is another disk of the same make and size (two alike
+                # in one enclosure, put back the other way round). The USB layer cannot
+                # tell them apart; the block service reads the label before anything is
+                # written, takes the disk off the write list, and the write fails. Not
+                # one byte reaches the other disk.
+                time.sleep(8)
+                before = hashlib.sha256(other.read_bytes()).hexdigest()
+                serial.sendall(b'run zfs-write dd if=/dev/urandom of=/pool/photos/ours-swapped.bin bs=1048576 count=24' + bytes([13]))
+                until(rb'started zfs-write', 60)
+                time.sleep(1)
+                monitor('device_del', id='pooldisk0')
+                text = until(rb'stopped answering', 120)
+                time.sleep(3)
+                monitor('device_add', driver='usb-storage', drive='other0', bus='xhci.0', id='pooldisk0', port='1')
+                text += until(rb'came back as another disk.*it is off the write list', 180)
+                # (The mount goes on failing its commits; the machine is then stopped dead.)
+                until(rb'no such marker', 20, need=False)
+                process.kill()
+                process.wait()
+                assert hashlib.sha256(other.read_bytes()).hexdigest() == before, 'the disk that took the pool disk\'s place was written'
+                print('zfs-mount-rw (a pool disk swapped for another): the disk that came back in a pool disk\'s place was told apart by its label and not written; the write failed', flush=True)
+            if mode == 'metal':
                 def same(when):
                     for path, digest in sums.items():
                         assert checksum(path) == digest, f'{when}, {path} reads differently'
@@ -261,20 +289,30 @@ def main(mode):
                 until(rb'started zfs-write', 60)
                 time.sleep(1)
                 monitor('device_del', id='pooldisk0')
-                time.sleep(9)
-                monitor('device_add', driver='usb-storage', drive='pool0', bus='xhci.0', id='pooldisk0', port='1')
-                text = until(rb'procd: \S+ zfs-write exited', 900)
+                gone = time.monotonic()
                 # (The program may be done before its bytes are committed: the commit is
                 # what meets the gap.)
+                text = until(rb'stopped answering', 120, need=False)
+                assert 'stopped answering' in text, 'no write met the missing disk:\n' + text[-2000:]
+                # While the pool's disk is waited for, the block service answers for the
+                # machine's own disk: a rule is written to the store (it used to wait with
+                # everything else until the disk was back, or a minute).
+                serial.sendall(b'policy allow use share:zback to svc:zfs-check' + bytes([13]))
+                text += until(rb'rule added', 30)
+                served = time.monotonic() - gone
+                assert 'is back' not in text, text[-2000:]
+                time.sleep(max(0, 9 - served))
+                monitor('device_add', driver='usb-storage', drive='pool0', bus='xhci.0', id='pooldisk0', port='1')
+                if not re.search(r'procd: \S+ zfs-write exited', text):
+                    text += until(rb'procd: \S+ zfs-write exited', 900)
                 if 'is back' not in text:
                     text += until(rb'is back; the command is given again', 120)
-                assert 'stopped answering' in text, 'no write met the missing disk:\n' + text[-2000:]
                 time.sleep(8)
                 assert not re.search(r'rror|cannot', text.split('started zfs-write', 1)[-1].rsplit('procd:', 1)[0]), text[-2000:]
                 shell('')
                 assert int(run('stat -c %s /pool/photos/ours-dropout.bin').split('prism> ')[-1].split()[0]) == 24 << 20
                 sums['photos/ours-dropout.bin'] = checksum('photos/ours-dropout.bin')
-                print('zfs-mount-rw (as on the metal): a pool disk was gone from the bus for 9 s in the middle of a write; the write waited and completed', flush=True)
+                print(f'zfs-mount-rw (as on the metal): a pool disk was gone from the bus for 9 s in the middle of a write; the write waited and completed, and the store was written meanwhile ({served:.0f} s after the disk went)', flush=True)
                 # A restart: the pool is handed back first, and taken again.
                 serial.sendall(b'svc reboot' + bytes([13]))
                 until(rb'ZFS pool\(s\) handed back', 120)
@@ -309,10 +347,17 @@ def main(mode):
     expect = ' && '.join(f"echo '{digest}  /tank/skydrive/{path}' | sha256sum -c >/dev/null" for path, digest in sums.items())
     zdb = ("t=0; while [ $t -lt 6 ]; do zdb -e -p /dev/loop0 -p /dev/loop1 -bcc tank > /tmp/zdb.txt 2>&1; [ $? -lt 128 ] && break; t=$((t+1)); done; grep -q 'No leaks' /tmp/zdb.txt && "
            "! grep -i 'mismatch\\|leaked space\\|assert\\|checksum error\\|unreachable' /tmp/zdb.txt || { tail -30 /tmp/zdb.txt; false; }")
+    # The machine held the pool in its node's own name, with an id made from it (FNV-1a).
+    held = re.search(r'is held as host "(prism-[0-9a-f]+)" [(]id ([0-9a-f]{8})[)]', (OUT / 'zfs-mount-rw-serial.log').read_text(errors='replace'))
+    assert held, 'the share service did not say in whose name it holds the pool'
+    node, hostid = held[1], 0x811c9dc5
+    for byte in node.encode():
+        hostid = ((hostid ^ byte) * 0x01000193) & 0xffffffff
+    assert hostid == int(held[2], 16) and hostid != 0x50726973, held[0]
     # After a power cut the pool is still marked as PrismOS's: refused, then forced. Turned
     # off, it was handed back: OpenZFS imports it as any exported pool.
     importing = ['zpool import -d /dev/loop0 -d /dev/loop1 tank'] if clean else [
-        "! zpool import -d /dev/loop0 -d /dev/loop1 tank 2>/tmp/refused; grep -q 'another system' /tmp/refused && grep -q hostid=50726973 /tmp/refused",
+        f"! zpool import -d /dev/loop0 -d /dev/loop1 tank 2>/tmp/refused; grep -q 'another system' /tmp/refused && grep -q hostid={hostid:x} /tmp/refused; r=$?; cat /tmp/refused; [ $r = 0 ]",
         'zpool import -f -d /dev/loop0 -d /dev/loop1 tank']
     commands = ['zgenhostid -f 0a0b0c0d', zdb, *importing, expect, *extra,
                 'cd /tank/skydrive && [ ! -e photos/small.bin ] && [ ! -e photos/ours-gone ] && [ ! -e many/file-with-a-long-enough-name-7.txt ] && [ $(ls many | wc -l) -eq 3000 ] && [ $(stat -c %s code/ours-cut.log) -eq 300000 ]',
