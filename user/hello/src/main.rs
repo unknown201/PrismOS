@@ -37,6 +37,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--wx-cache") {
+        say(&match wx_cache() {
+            Ok(s) => alloc::format!("\r\nwx-cache: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nwx-cache: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--ro-frames") {
         say(&match ro_frames() {
             Ok(s) => alloc::format!("\r\nro-frames: OK {s}\r\n"),
@@ -339,6 +346,76 @@ fn watch_evict(home: &str) -> Result<alloc::string::String, alloc::string::Strin
         Ok((n, _)) => return Err(alloc::format!("the live watch kept but not told of f: {n:?}")),
         Err(e) => return Err(alloc::format!("the live watch was dropped ({}): the oldest went, not the one read longest ago", e.msg)),
     }
+    Ok(out)
+}
+
+// W^X across mappings (`--wx-cache`, the `wx-cache` workload, a `jit = true` program: it
+// may map memory executable in itself, never writable and executable at once). The
+// kernel checks a writable map against a cache of the space's executable frame ranges
+// (`exec_ranges`, e193da6) and an executable map against every record: each way the
+// executable records change (map, split by a partial unmap, protect, a view of the
+// frame, a lazy unmap whose shootdown is still to come) must leave a writable map of the
+// same pages refused while any executable mapping of them may still be used.
+fn wx_cache() -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::Error;
+    const N: u64 = 4;
+    let rx = Rights::READ | Rights::EXEC;
+    let rw = Rights::READ | Rights::WRITE;
+    let f = mem::alloc_frames(N).map_err(|e| alloc::format!("frame: {e:?}"))?;
+    let mut out = alloc::string::String::new();
+    fn step_in(out: &mut alloc::string::String, what: &str, got: prism_abi::Result<()>, want: Option<Error>) -> Result<(), alloc::string::String> {
+        match (got, want) {
+            (Ok(()), None) => out.push_str(&alloc::format!("{what} mapped; ")),
+            (Err(e), Some(w)) if e == w => out.push_str(&alloc::format!("{what} refused; ")),
+            (got, want) => return Err(alloc::format!("{out}{what}: got {got:?}, wanted {}", if want.is_some() { "NoRights" } else { "a mapping" })),
+        }
+        Ok(())
+    }
+    // The control: what is written through one mapping runs through another, one after
+    // the other (`ret`, and the caller sees it return).
+    let w = mem::reserve_va(N);
+    mem::map_into(0, f, w, rw, 0, N).map_err(|e| alloc::format!("first writable map: {e:?}"))?;
+    // SAFETY: w maps N writable pages of f.
+    unsafe { (w as *mut u8).write_volatile(0xC3) };
+    mem::unmap_from(0, w, N).map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    let x = mem::reserve_va(N);
+    mem::map_into(0, f, x, rx, 0, N).map_err(|e| alloc::format!("executable map: {e:?}"))?;
+    // SAFETY: x maps f executable, and its first byte is `ret`.
+    unsafe { core::mem::transmute::<u64, extern "C" fn()>(x)() };
+    out.push_str("written then run; ");
+    // Executable first, then writable (the cache).
+    let b = mem::reserve_va(N);
+    step_in(&mut out, "all of F writable beside its executable map", mem::map_into(0, f, b, rw, 0, N), Some(Error::NoRights))?;
+    step_in(&mut out, "one page of F writable", mem::map_into(0, f, b + 2 * 4096, rw, 2, 1), Some(Error::NoRights))?;
+    // A partial unmap splits the executable record: the rest stays executable.
+    mem::unmap_from(0, x, 2).map_err(|e| alloc::format!("partial unmap: {e:?}"))?;
+    step_in(&mut out, "the executable piece's pages writable", mem::map_into(0, f, b + 2 * 4096, rw, 2, 2), Some(Error::NoRights))?;
+    step_in(&mut out, "the unmapped piece's pages writable", mem::map_into(0, f, b, rw, 0, 2), None)?;
+    mem::unmap_from(0, b, 2).map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    // Protect takes EXEC away: the pages may then be writable elsewhere.
+    mem::protect(0, x + 2 * 4096, 2, Rights::READ, false).map_err(|e| alloc::format!("protect: {e:?}"))?;
+    step_in(&mut out, "the piece's pages writable once it is read-only", mem::map_into(0, f, b + 2 * 4096, rw, 2, 2), None)?;
+    mem::unmap_from(0, b + 2 * 4096, 2).map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    mem::unmap_from(0, x + 2 * 4096, 2).map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    // A view of F is F.
+    let x = mem::reserve_va(N);
+    mem::map_into(0, f, x, rx, 0, N).map_err(|e| alloc::format!("executable map: {e:?}"))?;
+    let view = mem::frame_sub(f, 1, 2, Rights::READ | Rights::WRITE | Rights::MAP).map_err(|e| alloc::format!("view: {e:?}"))?;
+    step_in(&mut out, "a view of F writable", mem::map_into(0, view, b, rw, 0, 2), Some(Error::NoRights))?;
+    mem::unmap_from(0, x, N).map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    // Writable first, then executable (every record is walked).
+    mem::map_into(0, view, b, rw, 0, 2).map_err(|e| alloc::format!("the view writable once nothing runs from F: {e:?}"))?;
+    step_in(&mut out, "F executable beside a writable view", mem::map_into(0, f, x, rx, 0, N), Some(Error::NoRights))?;
+    mem::unmap_from(0, b, 2).map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    let _ = cap::delete(view);
+    // A lazy unmap: until its shootdown another CPU may still run from the old entries.
+    mem::map_into(0, f, x, rx, 0, N).map_err(|e| alloc::format!("executable map: {e:?}"))?;
+    mem::unmap_lazy(0, x, N).map_err(|e| alloc::format!("lazy unmap: {e:?}"))?;
+    step_in(&mut out, "F writable after a lazy unmap of its executable map", mem::map_into(0, f, b, rw, 0, N), Some(Error::NoRights))?;
+    mem::flush(0).map_err(|e| alloc::format!("flush: {e:?}"))?;
+    step_in(&mut out, "F writable after the shootdown", mem::map_into(0, f, b, rw, 0, N), None)?;
+    mem::unmap_from(0, b, N).map_err(|e| alloc::format!("unmap: {e:?}"))?;
+    let _ = cap::delete(f);
     Ok(out)
 }
 

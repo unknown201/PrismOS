@@ -1,0 +1,13 @@
+# Test (tools/test_linux_loader.py --python: `run wx-cache` prints `wx-cache: OK`): W^X
+# across two mappings of the same frame in one space, whichever way the executable
+# mapping changes (map, partial unmap, protect, a view, a lazy unmap) and in both orders
+# (the kernel's cache of executable ranges, e193da6). `jit = true`: the program may map
+# memory executable in itself, never writable and executable at once.
+[program]
+name = "wx-cache"
+jit = true
+
+[[component]]
+name = "wx-cache"
+binary = "hello"
+args = "--wx-cache"
