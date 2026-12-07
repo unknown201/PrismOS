@@ -534,6 +534,12 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 return Err(Error::NoRights);
             }
             exec_allowed(cur, &target, rights)?;
+            // Pages `e`..`e + g` of this frame (a view's own count), checked here and not
+            // left to `map`: the W^X check below and its arithmetic need a range inside
+            // the frame (`map` refuses the same, as InvalidArgument too).
+            if g == 0 || e.checked_add(g).is_none_or(|end| end > frame.count as u64) {
+                return Err(Error::InvalidArgument);
+            }
             // Addresses unmapped lazily are flushed everywhere before they mean something
             // new.
             let stale = {
@@ -554,7 +560,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let mapped = {
                 let mut space = target.space.lock();
                 // As for anonymous memory: W^X holds across two mappings of the same frames.
-                if !target.flags.intersects(ProcFlags::FOREIGN_ABI | ProcFlags::JIT_WX) && e.checked_add(g).is_some_and(|end| end <= frame.count as u64) && space.frame_alias(&frame, e, g, rights) {
+                if !target.flags.intersects(ProcFlags::FOREIGN_ABI | ProcFlags::JIT_WX) && space.frame_alias(&frame, e, g, rights) {
                     return Err(Error::NoRights);
                 }
                 space.map(c, &frame, e, g, rights)

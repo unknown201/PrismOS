@@ -367,7 +367,7 @@ fn wx_cache() -> Result<alloc::string::String, alloc::string::String> {
         match (got, want) {
             (Ok(()), None) => out.push_str(&alloc::format!("{what} mapped; ")),
             (Err(e), Some(w)) if e == w => out.push_str(&alloc::format!("{what} refused; ")),
-            (got, want) => return Err(alloc::format!("{out}{what}: got {got:?}, wanted {}", if want.is_some() { "NoRights" } else { "a mapping" })),
+            (got, want) => return Err(alloc::format!("{out}{what}: got {got:?}, wanted {}", want.map_or(alloc::string::String::from("a mapping"), |w| alloc::format!("{w:?}")))),
         }
         Ok(())
     }
@@ -387,6 +387,21 @@ fn wx_cache() -> Result<alloc::string::String, alloc::string::String> {
     let b = mem::reserve_va(N);
     step_in(&mut out, "all of F writable beside its executable map", mem::map_into(0, f, b, rw, 0, N), Some(Error::NoRights))?;
     step_in(&mut out, "one page of F writable", mem::map_into(0, f, b + 2 * 4096, rw, 2, 1), Some(Error::NoRights))?;
+    // Ranges past the frame's end, and offsets or counts whose sums wrap, are refused as
+    // such (InvalidArgument), never mapped beside the executable map unchecked.
+    for (what, offset, count) in [
+        ("pages 3..5 of a 4-page F", 3, 2),
+        ("page 4 of a 4-page F", 4, 1),
+        ("no pages of F", 0, 0),
+        ("F from page u64::MAX - 1", u64::MAX - 1, 4),
+        ("u64::MAX pages of F from page 2", 2, u64::MAX),
+        ("2^52 pages of F (a byte count that wraps)", 0, 1 << 52),
+    ] {
+        step_in(&mut out, what, mem::map_into(0, f, b, rw, offset, count), Some(Error::InvalidArgument))?;
+    }
+    let view = mem::frame_sub(f, 1, 2, Rights::READ | Rights::WRITE | Rights::MAP).map_err(|e| alloc::format!("view: {e:?}"))?;
+    step_in(&mut out, "pages 1..3 of a 2-page view (its own count, not F's)", mem::map_into(0, view, b, rw, 1, 2), Some(Error::InvalidArgument))?;
+    let _ = cap::delete(view);
     // A partial unmap splits the executable record: the rest stays executable.
     mem::unmap_from(0, x, 2).map_err(|e| alloc::format!("partial unmap: {e:?}"))?;
     step_in(&mut out, "the executable piece's pages writable", mem::map_into(0, f, b + 2 * 4096, rw, 2, 2), Some(Error::NoRights))?;
