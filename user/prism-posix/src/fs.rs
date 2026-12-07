@@ -266,6 +266,23 @@ pub(crate) struct Desc {
     /// How long a blocking receive and a blocking send wait, in microseconds (0: for
     /// ever): SO_RCVTIMEO and SO_SNDTIMEO.
     pub timeouts: [u64; 2],
+    /// A TCP socket's options, kept here so that they can be set before it is connected.
+    pub tcp: TcpOptions,
+}
+
+/// TCP_NODELAY, SO_KEEPALIVE and the keep-alive times (seconds, a count), as set; the
+/// defaults are Linux's.
+#[derive(Clone, Copy)]
+pub struct TcpOptions {
+    pub nodelay: bool,
+    pub keepalive: bool,
+    pub idle: u32,
+    pub interval: u32,
+    pub count: u32,
+}
+
+impl TcpOptions {
+    pub const NEW: TcpOptions = TcpOptions { nodelay: false, keepalive: false, idle: 7200, interval: 75, count: 9 };
 }
 
 pub struct Files {
@@ -525,7 +542,7 @@ fn console_write(data: &[u8]) -> R {
 impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
-        let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None, timeouts: [0; 2] })), false));
+        let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })), false));
         Files { fds: alloc::vec![console(), console(), console()], cwd: String::from(service_home().unwrap_or("/")), doomed: Vec::new() }
     }
 
@@ -634,7 +651,7 @@ impl Files {
                 Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
                 Some(e) => Kind::App { at: e.at, len: e.len, pos: 0, ino: e.ino, modified_ms: e.modified_ms, mode: e.mode },
             };
-            return self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0);
+            return self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })), flags & O_CLOEXEC != 0, 0);
         }
         let kind = match path {
             "/dev/null" => Kind::Null,
@@ -647,7 +664,7 @@ impl Files {
                         Entry::Node(_) if is_link(&r) => return Err(if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { EEXIST } else { ELOOP }),
                         Entry::Folder(_) if writing || flags & O_CREAT != 0 => return Err(EISDIR),
                         Entry::Folder(_) => {
-                            let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags, epoll: None, timeouts: [0; 2] };
+                            let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW };
                             return self.install(Arc::new(Mutex::new(desc)), flags & O_CLOEXEC != 0, 0);
                         }
                         Entry::Node(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
@@ -682,7 +699,7 @@ impl Files {
                             let server = crate::net::dns_server().ok_or(ENOENT)?.to_be_bytes();
                             alloc::format!("nameserver {}.{}.{}.{}\n", server[0], server[1], server[2], server[3]).into_bytes()
                         };
-                        return self.install(Arc::new(Mutex::new(Desc { kind: Kind::Text { data, pos: 0 }, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0);
+                        return self.install(Arc::new(Mutex::new(Desc { kind: Kind::Text { data, pos: 0 }, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })), flags & O_CLOEXEC != 0, 0);
                     }
                     Err(e) => return Err(errno(e)),
                 };
@@ -696,7 +713,7 @@ impl Files {
                 }
             }
         };
-        self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0)
+        self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })), flags & O_CLOEXEC != 0, 0)
     }
 
     /// A store file a parent had open, opened again by its node in a child: the same
@@ -704,7 +721,7 @@ impl Files {
     pub(crate) fn open_node(id: u64, flags: i64, pos: u64) -> Result<Arc<Mutex<Desc>>, i64> {
         let how = if flags & O_ACCMODE != 0 { s::OPEN_WRITE } else { 0 };
         let (handle, _) = store().open(id, how).map_err(errno)?;
-        Ok(Arc::new(Mutex::new(Desc { kind: Kind::File { handle, id, pos }, flags, epoll: None, timeouts: [0; 2] })))
+        Ok(Arc::new(Mutex::new(Desc { kind: Kind::File { handle, id, pos }, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })))
     }
 
     /// Is the store node `id` open on some descriptor?
