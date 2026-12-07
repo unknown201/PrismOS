@@ -125,11 +125,14 @@ struct Machine {
     /// The write list: per foreign disk, the GUID of the pool it was listed for (by
     /// init, on the owner's word; `blk::FOREIGN_ALLOW`). Empty unless the owner said so.
     writable: alloc::vec::Vec<Option<u64>>,
+    /// Whether a transfer waits here for a USB disk that stopped answering (see
+    /// usbms.rs `patient`): not while a request for a foreign disk is answered.
+    patient: bool,
 }
 
 impl Machine {
     fn none() -> Machine {
-        Machine { nvme: None, ahci: None, xhci: None, usb: alloc::vec::Vec::new(), foreign: alloc::vec::Vec::new(), writable: alloc::vec::Vec::new() }
+        Machine { nvme: None, ahci: None, xhci: None, usb: alloc::vec::Vec::new(), foreign: alloc::vec::Vec::new(), writable: alloc::vec::Vec::new(), patient: true }
     }
     fn transfer(&mut self, at: At, ios: &[nvme::Io]) -> Result<(), String> {
         match at {
@@ -137,7 +140,9 @@ impl Machine {
             At::Ahci(p) => self.ahci.as_mut().ok_or("no SATA disk")?.transfer(p, ios),
             At::Usb(i) => {
                 let x = self.xhci.as_mut().ok_or("no USB disk")?;
-                self.usb.get_mut(i).ok_or("no USB disk")?.transfer(x, ios)
+                let usb = self.usb.get_mut(i).ok_or("no USB disk")?;
+                usb.patient = self.patient;
+                usb.transfer(x, ios)
             }
         }
     }
@@ -147,7 +152,9 @@ impl Machine {
             At::Ahci(p) => self.ahci.as_mut().ok_or("no SATA disk")?.flush(p),
             At::Usb(i) => {
                 let x = self.xhci.as_mut().ok_or("no USB disk")?;
-                self.usb.get_mut(i).ok_or("no USB disk")?.flush(x)
+                let usb = self.usb.get_mut(i).ok_or("no USB disk")?;
+                usb.patient = self.patient;
+                usb.flush(x)
             }
         }
     }
@@ -863,6 +870,8 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
             blk::FOREIGN_WRITE_FRAME | blk::FOREIGN_FLUSH => {
                 let index = msg.word(0) as usize;
                 let frame = msg.caps().first().copied();
+                // (A disk that stopped answering is not waited for here: `blk::AWAY`.)
+                disk.machine.patient = false;
                 let r = (|| -> Result<(), String> {
                     // Both: the right to write foreign disks at all, and this disk listed.
                     if msg.badge() & blk::BADGE_PARTS == 0 || !blk::allows(msg.badge(), blk::PART_FOREIGN_WRITE) {
@@ -902,11 +911,13 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                     let _ = mem::unmap_from(0, va, pages);
                     r
                 })();
+                disk.machine.patient = true;
                 if let Some(frame) = frame {
                     let _ = cap::delete(frame);
                 }
                 match r {
                     Ok(()) => ipc::Message::new(0),
+                    Err(e) if e == usbms::AWAY => ipc::Message::new(blk::AWAY),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
@@ -926,6 +937,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
             blk::FOREIGN_READ_FRAME => {
                 let (index, lba, sectors, off) = (msg.word(0) as usize, msg.word(1), msg.word(2) as usize, if msg.len() > 3 { msg.word(3) as usize } else { 0 });
                 let frame = msg.caps().first().copied();
+                disk.machine.patient = false;
                 let r = (|| -> Result<(), String> {
                     let frame = frame.ok_or("no frame")?;
                     let &(at, size, _) = disk.machine.foreign.get(index).ok_or("no such disk")?;
@@ -954,11 +966,13 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                     let _ = mem::unmap_from(0, va, pages);
                     r
                 })();
+                disk.machine.patient = true;
                 if let Some(frame) = frame {
                     let _ = cap::delete(frame);
                 }
                 match r {
                     Ok(()) => ipc::Message::new(0),
+                    Err(e) if e == usbms::AWAY => ipc::Message::new(blk::AWAY),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
