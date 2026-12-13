@@ -433,6 +433,9 @@ def main():
                 ('run ro-frames', b'ro-frames: OK'),
                 # W^X across two mappings of one frame (the cache of executable ranges, e193da6).
                 ('run wx-cache', b'wx-cache: OK'),
+                # The mapping-address cursor wraps before the heap and steps past what is
+                # still mapped (netd ran into its heap after 5 days on VM 136).
+                ('run hello --va-wrap', b'va-wrap: OK'),
                 ('run watch-evict', b'watch-evict: OK'),
                 ('stop watch-evict', b'prism> '),
                 ('stop spawn-thief', b'prism> '),

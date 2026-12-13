@@ -28,9 +28,8 @@ impl ArchiveBytes {
         let start = offset % PAGE_SIZE as usize;
         let pages = ((start + len) as u64).div_ceil(PAGE_SIZE).max(1);
         let fits = mem::frame_info(frame).is_ok_and(|(_, n)| first + pages <= n);
-        let va = mem::reserve_va(pages);
-        match fits.then(|| mem::map_into(0, frame, va, Rights::READ, first, pages)) {
-            Some(Ok(_)) => Some(Arc::new(Self { frame, address: va, start, len, pages })),
+        match fits.then(|| mem::map_anywhere(frame, Rights::READ, first, pages)) {
+            Some(Ok(va)) => Some(Arc::new(Self { frame, address: va, start, len, pages })),
             _ => { let _ = cap::delete(frame); None }
         }
     }

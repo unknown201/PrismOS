@@ -37,6 +37,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--va-wrap") {
+        say(&match va_wrap() {
+            Ok(s) => alloc::format!("\r\nva-wrap: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nva-wrap: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--wx-cache") {
         say(&match wx_cache() {
             Ok(s) => alloc::format!("\r\nwx-cache: OK {s}\r\n"),
@@ -1645,4 +1652,44 @@ fn anon_attach_test() -> Result<alloc::string::String, alloc::string::String> {
         return Err(format!("a syscall buffer beyond its object's budget: {r} (want OutOfMemory)"));
     }
     Ok(format!("4 image pages attached read-only, a write copied 1, pool back to {after}; a syscall buffer beyond its budget: OutOfMemory"))
+}
+
+/// The address cursor of `mem::reserve_va` comes back to the upper half of its region at
+/// its end instead of running into the heap, and `mem::map_anywhere` steps past a range
+/// that is still mapped there (netd panicked after 5 days when it did not, VM 136).
+fn va_wrap() -> Result<alloc::string::String, alloc::string::String> {
+    use core::sync::atomic::Ordering;
+    use prism_abi::Error;
+    let e = |what: &str, err: Error| alloc::format!("{what}: {err:?}");
+    let f = mem::alloc_frames(4).map_err(|x| e("frame", x))?;
+    let laps = mem::VA_LAPS.load(Ordering::Relaxed);
+    // A mapping that stays, where the cursor lands after the wrap: the first reservation
+    // past the end must step over it.
+    let end = mem::va_near_end(0);
+    // VA_WRAP: the region is [end/2, end) and the cursor comes back to its middle.
+    let wrap = (end >> 1) + (end >> 2);
+    mem::map_into(0, f, wrap, Rights::RW, 0, 4).map_err(|x| e("the mapping that stays", x))?;
+    mem::va_near_end(8);
+    let mut got = alloc::vec::Vec::new();
+    for i in 0..6 {
+        let va = mem::map_frame(f, 4, Rights::RW).map_err(|x| e(&alloc::format!("map {i}"), x))?;
+        if va + 4 * 4096 > end {
+            return Err(alloc::format!("map {i} at {va:#x} runs past the end {end:#x}"));
+        }
+        // SAFETY: va maps 4 writable pages of f.
+        unsafe { (va as *mut u64).write_volatile(i) };
+        got.push(va);
+    }
+    let laps = mem::VA_LAPS.load(Ordering::Relaxed) - laps;
+    if laps == 0 {
+        return Err(alloc::format!("the cursor did not wrap: {got:x?}"));
+    }
+    if got.iter().any(|&va| va < wrap + 4 * 4096 && va + 4 * 4096 > wrap) {
+        return Err(alloc::format!("a mapping landed on the one that stays at {wrap:#x}: {got:x?}"));
+    }
+    for va in got.iter().copied().chain([wrap]) {
+        mem::unmap_from(0, va, 4).map_err(|x| e("unmap", x))?;
+    }
+    let _ = cap::delete(f);
+    Ok(alloc::format!("{} maps, {laps} wrap(s), first after the wrap at {:#x} past the one that stays at {wrap:#x}", got.len(), got.iter().copied().filter(|&v| v >= wrap).min().unwrap_or(0)))
 }

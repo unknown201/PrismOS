@@ -10,12 +10,62 @@ use crate::sys::*;
 /// Start of the region `prism-rt` hands out for mappings. Program images live far below;
 /// stacks and IPC pages far above.
 const VA_BASE: u64 = 0x0000_1000_0000_0000;
+/// End of that region: the heap's range starts here (`heap::HEAP_BASE`).
+const VA_END: u64 = 0x0000_2000_0000_0000;
+/// Where the cursor goes back to once it reaches `VA_END`. The first lap starts at
+/// `VA_BASE`, where a service maps what it keeps for its whole life (device rings,
+/// registers); later laps leave that half alone and reuse only the upper half, which by
+/// then holds little but what was mapped and unmapped long ago.
+const VA_WRAP: u64 = VA_BASE + (VA_END - VA_BASE) / 2;
 static NEXT_VA: AtomicU64 = AtomicU64::new(VA_BASE);
+/// Times the cursor went back to `VA_WRAP` (diagnostics).
+pub static VA_LAPS: AtomicU64 = AtomicU64::new(0);
 
-/// Reserve `pages` pages of virtual address space (never reused).
+/// Reserve `pages` pages of virtual address space. Addresses come back only after the
+/// cursor has gone through the whole upper half of the region (8 TiB) since they were
+/// handed out; a long-lived mapping can still be there then, so map what this returns
+/// with [`map_anywhere`], which tries the next range when the kernel says the pages are
+/// taken. (A cursor that never wrapped ran into the heap after some days of netd mapping
+/// clients' buffers: heap growth then failed and netd panicked, VM 136 2026-12-12.)
 pub fn reserve_va(pages: u64) -> u64 {
     // Leave a guard page between regions.
-    NEXT_VA.fetch_add((pages + 1) * PAGE_SIZE, Ordering::Relaxed)
+    let size = (pages + 1) * PAGE_SIZE;
+    let mut cur = NEXT_VA.load(Ordering::Relaxed);
+    loop {
+        let start = if cur.checked_add(size).is_none_or(|end| end > VA_END) { VA_WRAP } else { cur };
+        match NEXT_VA.compare_exchange_weak(cur, start + size, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                if start != cur {
+                    VA_LAPS.fetch_add(1, Ordering::Relaxed);
+                }
+                return start;
+            }
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Move the cursor to `pages` pages before the end of the region, so that a test sees it
+/// wrap within a few reservations (`hello --va-wrap`). Returns the end of the region.
+#[doc(hidden)]
+pub fn va_near_end(pages: u64) -> u64 {
+    NEXT_VA.store(VA_END - pages * PAGE_SIZE, Ordering::Relaxed);
+    VA_END
+}
+
+/// Map `count` pages of `frame` from page `offset` into this process at an address from
+/// [`reserve_va`], moving on past any range that is still taken. Returns the address.
+pub fn map_anywhere(frame: CapSlot, rights: Rights, offset: u64, count: u64) -> Result<u64> {
+    // Each try moves the cursor by the size asked for, so a taken range is passed in a
+    // few tries; the bound only stops a loop on a region that is full.
+    for _ in 0..4096 {
+        let va = reserve_va(count);
+        match map_into(0, frame, va, rights, offset, count) {
+            Err(prism_abi::Error::AlreadyMapped) => continue,
+            r => return r.map(|()| va),
+        }
+    }
+    Err(prism_abi::Error::OutOfMemory)
 }
 
 /// Allocate `pages` frames from the pool in `pool_slot`. Returns the Frame cap slot.
@@ -229,16 +279,18 @@ pub fn alloc_mapped(pages: u64) -> Result<(CapSlot, u64)> {
 /// Like `alloc_mapped`, charged to `pool`.
 pub fn alloc_mapped_from(pool: CapSlot, pages: u64) -> Result<(CapSlot, u64)> {
     let frame = alloc_frames_from(pool, pages, 1)?;
-    let va = reserve_va(pages);
-    map_into(0, frame, va, Rights::RW, 0, pages)?;
-    Ok((frame, va))
+    match map_anywhere(frame, Rights::RW, 0, pages) {
+        Ok(va) => Ok((frame, va)),
+        Err(e) => {
+            let _ = crate::cap::delete(frame);
+            Err(e)
+        }
+    }
 }
 
 /// Map an existing frame capability into this process with the given rights.
 pub fn map_frame(frame: CapSlot, pages: u64, rights: Rights) -> Result<u64> {
-    let va = reserve_va(pages);
-    map_into(0, frame, va, rights, 0, pages)?;
-    Ok(va)
+    map_anywhere(frame, rights, 0, pages)
 }
 
 pub mod heap {

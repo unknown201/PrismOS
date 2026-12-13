@@ -163,9 +163,8 @@ impl SharedFrame {
         if len == 0 { return Err(EINVAL); }
         let frame = mem::alloc_frames(len / PAGE_SIZE).map_err(|_| ENOMEM)?;
         let frame = Arc::new(FrameRef::new(frame));
-        let va = mem::reserve_va(len / PAGE_SIZE);
         site(S_WINDOW);
-        mem::map_into(0, frame.0, va, Rights::RW, 0, len / PAGE_SIZE).map_err(|_| ENOMEM)?;
+        let va = mem::map_anywhere(frame.0, Rights::RW, 0, len / PAGE_SIZE).map_err(|_| ENOMEM)?;
         // SAFETY: the newly allocated extent is mapped writable for its whole length.
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, len as usize); }
         SHARED_BYTES.fetch_add(len, Ordering::Relaxed);
@@ -1260,9 +1259,8 @@ impl Mm {
             return Ok(true);
         };
         let fr = Arc::new(FrameRef::new(frame));
-        let tmp = mem::reserve_va(pages);
         site(S_COW);
-        mem::map_into(0, frame, tmp, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
+        let tmp = mem::map_anywhere(frame, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
         // SAFETY: the shared chunk is mapped read-write in the mirror and the fresh frame at
         // tmp for `pages` pages; the ranges do not overlap.
         unsafe { core::ptr::copy_nonoverlapping((mirror + start) as *const u8, tmp as *mut u8, (end - start) as usize) };
