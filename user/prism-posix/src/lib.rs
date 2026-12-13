@@ -33,7 +33,6 @@ mod watch;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use prism_rt::{dprintln, sys};
-use spin::Mutex;
 
 pub use fs::Files;
 
@@ -218,7 +217,71 @@ pub(crate) struct State {
     pub mm: mm::Map,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The lock on the file layer's state. A call holds it while it waits for the store or the
+/// network service, so a thread that finds it taken must not spin: it tries a few times
+/// and then sleeps on the word (a futex) until the holder lets go. (As a spin lock, Node's
+/// worker threads burned whole CPUs while the main thread wrote files: on one CPU every
+/// store call then took a time slice.)
+pub(crate) struct StateLock<T> {
+    /// 0 free, 1 held, 2 held with a thread waiting (or about to).
+    word: core::sync::atomic::AtomicU32,
+    value: core::cell::UnsafeCell<T>,
+}
+
+// SAFETY: the value is reached only through a guard, and one guard exists at a time.
+unsafe impl<T: Send> Sync for StateLock<T> {}
+
+pub(crate) struct StateGuard<'a, T>(&'a StateLock<T>);
+
+impl<T> StateLock<T> {
+    const fn new(value: T) -> Self {
+        StateLock { word: core::sync::atomic::AtomicU32::new(0), value: core::cell::UnsafeCell::new(value) }
+    }
+
+    fn try_lock(&self) -> Option<StateGuard<'_, T>> {
+        self.word.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).ok().map(|_| StateGuard(self))
+    }
+
+    fn lock(&self) -> StateGuard<'_, T> {
+        // A short call is over in less than a sleep costs.
+        for _ in 0..64 {
+            if let Some(guard) = self.try_lock() {
+                return guard;
+            }
+            core::hint::spin_loop();
+        }
+        // Waiting is marked in the word, so the holder knows to wake someone.
+        while self.word.swap(2, Ordering::Acquire) != 0 {
+            let _ = prism_rt::thread::futex_wait(&self.word, 2, 0);
+        }
+        StateGuard(self)
+    }
+}
+
+impl<T> core::ops::Deref for StateGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: this guard holds the lock.
+        unsafe { &*self.0.value.get() }
+    }
+}
+
+impl<T> core::ops::DerefMut for StateGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: this guard holds the lock, and it is borrowed mutably.
+        unsafe { &mut *self.0.value.get() }
+    }
+}
+
+impl<T> Drop for StateGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.0.word.swap(0, Ordering::Release) == 2 {
+            let _ = prism_rt::thread::futex_wake(0, &self.0.word as *const _ as u64, 1);
+        }
+    }
+}
+
+static STATE: StateLock<Option<State>> = StateLock::new(None);
 
 impl State {
     /// The files of shared mappings that were unmapped are let go of.
