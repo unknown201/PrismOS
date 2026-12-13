@@ -635,6 +635,45 @@ class SpoolWatch:
         return True
 
 
+class ApiWatch:
+    """Notices that nobody can reach Frigate any more while it runs: its API through nginx
+    on 127.0.0.1:5000 has not answered for DEAD_SECONDS. Connections, loopback ones too,
+    go through the network service; when that service is restarted after a fault, the
+    programs' listening sockets belong to the one that ended and every accept fails
+    (VM 136, 2026-12-12: Frigate's API and nginx turned EINVAL accepts into busy loops for
+    eleven hours while recording went on, and the web UI was gone). Only a fresh workload
+    listens again, so the launcher then ends it for the machine to start it afresh. Not
+    judged until the API has answered once since the start (Frigate takes a minute or two)."""
+    URL, EVERY, DEAD_SECONDS, TIMEOUT = 'http://127.0.0.1:5000/api/version', 30, 180, 10
+
+    def __init__(self):
+        self.checked = time.monotonic()
+        self.answered = None  # time of the last answer; None until the first
+
+    def dead(self):
+        import urllib.request
+        now = time.monotonic()
+        if os.environ.get('PRISM_API_WATCH') == '0' or now - self.checked < self.EVERY:
+            return False
+        self.checked = now
+        try:
+            # No proxy from the environment: this asks the workload's own nginx.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(self.URL, timeout=self.TIMEOUT) as answer:
+                answer.read(64)
+            self.answered = time.monotonic()
+            return False
+        except Exception as error:  # refused, reset, timed out, or an HTTP error
+            if getattr(error, 'code', None) is not None:
+                self.answered = time.monotonic()  # nginx answered: the listeners are there
+                return False
+            if self.answered is None or now - self.answered < self.DEAD_SECONDS:
+                return False
+            log(f'Frigate\'s API has not answered for {now - self.answered:.0f}s ({error!r}); '
+                'ending the workload for the machine to start it afresh')
+            return True
+
+
 def main():
     # The seed may carry /config/prism.env: it must be in place before the environment is read.
     seed_config()
@@ -684,11 +723,20 @@ def main():
 
     status = 0
     watch = SpoolWatch()
+    api = ApiWatch()
     restarts = []
     while True:
         time.sleep(1)
         frigate = children[2]
         code = frigate.poll()
+        if code is None and not stopping['flag'] and api.dead():
+            status = STALLED_STATUS
+            frigate.stop(signal.SIGTERM)
+            deadline = time.monotonic() + 30
+            while frigate.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.5)
+            frigate.stop(signal.SIGKILL)
+            break
         if code is None and not stopping['flag'] and watch.stalled():
             # Frigate runs but keeps no recording: started again, with everything it left.
             # Its children outlive it (they held its sockets and frame memory, and a new
@@ -714,6 +762,7 @@ def main():
             time.sleep(2)
             frigate.start()
             watch = SpoolWatch()
+            api = ApiWatch()
             continue
         if code is not None:
             status = code
