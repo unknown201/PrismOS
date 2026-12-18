@@ -563,7 +563,13 @@ def end_leftovers(keep):
             continue
         try:
             with open(f'/proc/{name}/stat', encoding='utf-8', errors='replace') as stat:
-                parents[int(name)] = int(stat.read().rsplit(')', 1)[1].split()[1])
+                text = stat.read()
+            # PrismOS shows the workload's first process (this launcher) as /proc/1 too,
+            # as a container's init: only an entry whose own pid matches its name counts
+            # (kill(1) would end this launcher).
+            if int(text.split(' ', 1)[0]) != int(name):
+                continue
+            parents[int(name)] = int(text.rsplit(')', 1)[1].split()[1])
         except (OSError, ValueError, IndexError):
             pass
     kept = set(keep)
@@ -791,6 +797,13 @@ def main():
         while child.poll() is None and time.monotonic() < deadline:
             time.sleep(0.2)
         child.stop(signal.SIGKILL)
+    # Whatever Frigate left (its camera, detector and recording processes): the workload
+    # ends only when every process of it has, and procd starts it afresh only then (after
+    # the API watch ended a Frigate stuck in its shutdown, VM 136 2026-12-18, they kept the
+    # workload half there with nothing listening).
+    ended = end_leftovers([])
+    if ended:
+        log(f'ended {ended} process(es) Frigate left')
     sys.exit(status if status >= 0 else 128 - status)
 
 
