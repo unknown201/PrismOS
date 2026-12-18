@@ -267,7 +267,7 @@ fn errno(e: Error) -> u64 {
 
 impl Mount {
     /// Find the pool `target` names among the machine's foreign disks and open its dataset.
-    pub fn open(target: &str, writable: bool, node: &str) -> R<Mount> {
+    pub fn open(target: &str, writable: bool, node: &str, takeover: &mut Vec<u64>) -> R<Mount> {
         let spec = target.strip_prefix("zfs/").ok_or(22u64)?;
         let (pool_name, dataset) = spec.split_once(':').unwrap_or((spec, ""));
         let dataset = dataset.replace(':', "/");
@@ -318,7 +318,25 @@ impl Mount {
             // another PrismOS machine's pool is not ours.
             let host = prism_zfs::txg::Host::of_node(node);
             dprintln!("sharefsd: zfs: pool {pool_name:?} is held as host {:?} (id {:08x})", host.name, host.id);
-            match Writer::open_by(&mut disks, host) {
+            let guid = pool.labels.first().map_or(0, |l| l.pool_guid);
+            let opened = match Writer::open_by(&mut disks, host.clone()) {
+                // In use by another host, which the machine's owner says is gone (`zfs-
+                // takeover`, taken once): what that host promised durable is replayed
+                // from its intent logs, and the pool is this machine's.
+                Err(Error::Unsupported(why)) if why.contains("is not exported") && takeover.contains(&guid) => {
+                    takeover.retain(|g| *g != guid);
+                    let from = pool.labels.first().map(|l| l.hostname.clone()).unwrap_or_default();
+                    dprintln!("sharefsd: zfs: pool {pool_name:?} ({guid:#x}) was left in use by host {from:?}: it is taken over, on the owner's word");
+                    Writer::open_crashed_by(&mut disks, host).and_then(|mut writer| {
+                        let replayed = writer.replay_logs(&mut disks, now())?;
+                        writer.commit(&mut disks, now().0)?;
+                        dprintln!("sharefsd: zfs: pool {pool_name:?}: {replayed} intent log record(s) replayed; the pool is this machine's");
+                        Ok(writer)
+                    })
+                }
+                r => r,
+            };
+            match opened {
                 Ok(mut writer) => match writer.open_fs(&mut disks, &dataset) {
                     Ok(handle) => Some((writer, handle)),
                     Err(e) => {

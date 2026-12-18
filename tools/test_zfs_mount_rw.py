@@ -57,9 +57,10 @@ def reader(disks, *command):
 
 
 def main(mode):
-    metal = mode in ('metal', 'swap')
-    clean = mode in ('off', 'metal')
-    how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write', 'metal': 'as on the metal', 'swap': 'a pool disk swapped for another'}[mode]
+    metal = mode in ('metal', 'swap', 'takeover')
+    clean = mode in ('off', 'metal', 'takeover')
+    how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write', 'metal': 'as on the metal', 'swap': 'a pool disk swapped for another',
+           'takeover': 'a pool left in use by a host that is gone'}[mode]
     extra = []
     disks = [OUT / 'zfs-mount-rw0.img', OUT / 'zfs-mount-rw1.img']
     for n, disk in enumerate(disks):
@@ -70,7 +71,9 @@ def main(mode):
     # pool's is empty), to be read beside the dataset that is written.
     beside = os.urandom(300000)
     (OUT / 'zfs-mount-rw-beside.bin').write_bytes(beside)
-    put = subprocess.run([POOL.replace('pool.exe', 'rw.exe'), ','.join(str(d) for d in disks), 'mkdir', 'backup', '', 'docs', 'then', 'put', 'backup', 'docs', 'beside.bin', str(OUT / 'zfs-mount-rw-beside.bin')], capture_output=True, text=True)
+    put = subprocess.run([POOL.replace('pool.exe', 'rw.exe'), ','.join(str(d) for d in disks), 'mkdir', 'backup', '', 'docs', 'then', 'put', 'backup', 'docs', 'beside.bin', str(OUT / 'zfs-mount-rw-beside.bin'),
+                          # (Mode takeover: the host that wrote this never handed the pool back.)
+                          *(['then', 'leave-open'] if mode == 'takeover' else [])], capture_output=True, text=True)
     assert put.returncode == 0, put.stdout + put.stderr
     varsfile = OUT / 'ovmf-vars-zfsmountrw.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
@@ -154,7 +157,7 @@ def main(mode):
                         assert 'return' in answer, answer
                         return answer
 
-            def declare():
+            def declare(rw=True):
                 said = shell('share define zpool //zfs/tank:skydrive folder code folder many folder photos rw')
                 said += shell('policy allow use share:zpool to svc:zfs-write')
                 said += shell('policy allow write share:zpool to svc:zfs-write')
@@ -163,7 +166,8 @@ def main(mode):
                 said += shell('policy allow use share:zback to svc:zfs-write')
                 # (The pool is mounted when its share is declared or first used.)
                 said += shell('run zfs-write ls /pool/photos', rb'procd: [^ ]+ zfs-write exited', 180)
-                assert 'dataset "skydrive" mounted for reading and writing' in said, 'the pool is not mounted writable:\n' + said[-2500:]
+                assert ('dataset "skydrive" mounted for reading and writing' in said) == rw and (rw or 'dataset "skydrive" mounted read-only' in said), 'the pool is not mounted ' + ('writable' if rw else 'read-only') + ':\n' + said[-2500:]
+                return said
 
             def booted(listed=True):
                 boot = until(rb'prism> ', 400 if metal else 120)
@@ -183,7 +187,27 @@ def main(mode):
                 serial.sendall(b'svc reboot' + bytes([13]))
                 print('zfs-mount-rw (as on the metal): the owner named the pool at the console; restarting', flush=True)
             boot = booted()
-            declare()
+            if mode == 'takeover':
+                # The pool is in use by another host (the labels say so; nothing says the
+                # host is gone): listed for writing or not, it is mounted read-only.
+                said = declare(rw=False)
+                assert 'is not exported' in said and 'taken over' not in said, said[-2500:]
+                refused = run('cp /pool/code/text.log /pool/code/not-ours.log', ok=False)
+                assert 'Read-only' in refused, refused
+                # The owner says the host is gone: at the next start the pool is taken,
+                # and the word is used up.
+                written = shell(f'svc host set zfs-takeover {guid}')
+                assert 'in the host record' in written, written[-600:]
+                serial.sendall(b'svc reboot' + bytes([13]))
+                boot = booted()
+                assert 'may be taken from a host that left it in use, once' in boot and 'zfs-takeover is used: removed from the host record' in boot, boot[-2500:]
+                said = declare()
+                assert 'it is taken over, on the owner\'s word' in said and 'the pool is this machine\'s' in said, said[-2500:]
+                shown = shell('svc host show')
+                assert re.search(r'zfs-takeover = -', shown), shown[-1500:]
+                print('zfs-mount-rw (a pool left in use by a host that is gone): mounted read-only until the owner says the host is gone; then taken over, once', flush=True)
+            else:
+                declare()
             original = {p: checksum(p) for p in ['code/text.log', 'photos/2024/random.bin', 'many/file-with-a-long-enough-name-5.txt']}
             # Copies (a read and a write of the same pool), a folder, a rename, a cut, removals.
             run('cp /pool/code/text.log /pool/code/ours-copy.log')

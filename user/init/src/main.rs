@@ -736,6 +736,7 @@ fn launch_service(name: &str, args: &str, grants: &[Grant], bytes: Vec<u8>, from
     });
     if name == "sharefsd" {
         send_share_credentials(*SHARE.lock());
+        send_zfs_takeover(*SHARE.lock());
     }
     Ok(())
 }
@@ -771,6 +772,36 @@ extern "C" fn host_install_thread(_: u64) -> ! {
         }
     }
     prism_rt::sys::thread_exit()
+}
+
+/// The owner's word that a ZFS pool may be taken from a host that left it in use (the
+/// machine's setting `zfs-takeover`: pool GUIDs as in `zfs-writable`). Nothing on the
+/// disks can tell whether that host is gone, and a pool written from two systems is
+/// lost: the word counts once. It is told to the share service at this start and
+/// removed from the host record, so that no later start takes a pool again by it.
+fn send_zfs_takeover(share_ep: CapSlot) {
+    let Some(text) = host::setting("zfs-takeover") else { return };
+    let mut told = 0;
+    for guid in text.split(|b| matches!(*b, b'\n' | b',' | b' ')).filter_map(|l| core::str::from_utf8(l).ok()).map(str::trim).filter(|l| !l.is_empty()) {
+        let Some(guid) = guid.strip_prefix("0x").map_or_else(|| guid.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok()) else {
+            dprintln!("init: zfs-takeover: {guid:?} is not a pool GUID");
+            continue;
+        };
+        if matches!(ipc::Message::new(prism_abi::share::TAKEOVER).word(guid).call(share_ep), Ok(r) if r.label() == 0) {
+            dprintln!("init: zfs-takeover: on the owner's word, pool {guid:#x} may be taken from a host that left it in use, once");
+            told += 1;
+        }
+    }
+    if told == 0 {
+        return;
+    }
+    if fw_cfg_file("opt/prism/zfs-takeover").is_some() {
+        dprintln!("init: zfs-takeover comes from the hypervisor: it is said again at every start until it is taken away there");
+    }
+    match host::request("set zfs-takeover") {
+        Ok(_) => dprintln!("init: zfs-takeover is used: removed from the host record"),
+        Err(e) => dprintln!("init: zfs-takeover could not be removed from the host record ({e}): remove it (`svc host set zfs-takeover`)"),
+    }
 }
 
 /// Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), one
