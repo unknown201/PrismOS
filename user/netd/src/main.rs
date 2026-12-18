@@ -87,6 +87,9 @@ struct TcpConn {
     /// listened: the token they all have (0: none). The next of them to listen gets
     /// this listener (`TCP_LISTEN`), as on Linux, where they hold one socket.
     share: u64,
+    /// The peer's FIN was seen while the connection was up: once it is Closed it ended
+    /// in order, which is not an error to whoever still polls it (a reset is).
+    finished: bool,
     /// Last state reported, to signal only on change.
     last: (bool, bool, bool), // (can_recv, can_send, open)
     /// Listener this socket was created for (one of its backlog), until accepted.
@@ -282,7 +285,7 @@ impl TcpConn {
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, set: None, listed: false, also: Vec::new(), turn: 0, pending_ms: 0, share: 0, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, keep: (0, 0), closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
+        TcpConn { handle, subscriber: None, set: None, listed: false, also: Vec::new(), turn: 0, pending_ms: 0, share: 0, finished: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, keep: (0, 0), closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
     }
 
     /// A holder closes it (`pid`: which, 0 or unknown: the process that made it). True
@@ -644,7 +647,10 @@ fn readiness(sockets: &mut SocketSet<'static>, tcp: &[Option<TcpConn>], idx: usi
     if peer_finished(s) {
         bits |= net::READY_FINISHED;
     }
-    if matches!(s.state(), tcp::State::Closed) && !c.closing {
+    // Closed without the program's close: a reset or a refusal, unless both sides
+    // finished in order (the program shut its side down and the peer sent its FIN), which
+    // Linux shows as end of data and hang-up, not as an error.
+    if matches!(s.state(), tcp::State::Closed) && !c.closing && !c.finished {
         bits |= net::READY_ERROR;
     }
     bits
@@ -1373,7 +1379,12 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         let s = sockets.get::<tcp::Socket>(c.handle);
         (s.can_recv() || peer_finished(s), s.can_send(), s.is_open())
     };
+    let seen_fin = {
+        let s = sockets.get::<tcp::Socket>(tcp[i].as_ref().unwrap().handle);
+        matches!(s.state(), tcp::State::CloseWait | tcp::State::LastAck | tcp::State::Closing | tcp::State::TimeWait)
+    };
     let c = tcp[i].as_mut().unwrap();
+    c.finished |= seen_fin;
     if now != c.last {
         c.last = now;
         if let Some(port) = c.listening_port
