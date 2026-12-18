@@ -132,6 +132,8 @@ struct Seg {
     object: CapSlot,
     /// Its id at procd (0: procd does not keep it yet; a fork has it kept).
     id: u64,
+    /// The object's pages before the ones mapped (a System V segment's page of facts).
+    skip: u64,
 }
 
 pub struct Map {
@@ -222,7 +224,7 @@ impl Map {
                 match crate::proc::ask(ipc::Message::new(link::SEG_TAKE).word(seg.id)).ok().and_then(|r| r.caps().first().copied()) {
                     Some(object) => {
                         seg.object = object;
-                        ok &= prot == 0 || mem::map_into(0, object, start, rights(prot), 0, (seg.end - start) / PAGE).is_ok();
+                        ok &= prot == 0 || mem::map_into(0, object, start, rights(prot), seg.skip, (seg.end - start) / PAGE).is_ok();
                     }
                     None => ok = false,
                 }
@@ -242,25 +244,25 @@ impl Map {
     /// Before a fork: procd keeps every shared mapping's object for the child to take.
     pub(crate) fn keep_segs(&mut self) -> Result<(), i64> {
         for (start, seg) in self.segs.iter_mut().filter(|(_, s)| s.id == 0) {
-            let r = crate::proc::ask(ipc::Message::new(link::SEG_MAKE).word(0).word((seg.end - start) / PAGE).word(link::SEG_CREATE).cap(seg.object))?;
+            let r = crate::proc::ask(ipc::Message::new(link::SEG_MAKE).word(0).word((seg.end - start) / PAGE + seg.skip).word(link::SEG_CREATE).cap(seg.object))?;
             seg.id = r.word(0);
         }
         Ok(())
     }
 
     /// Map shared memory at `start` (free addresses of the arena's range, or None for
-    /// any): `object`, of `pages` pages.
-    pub(crate) fn attach(&mut self, start: Option<u64>, object: CapSlot, id: u64, pages: u64, prot: u32) -> Result<u64, i64> {
+    /// any): `pages` pages of `object`, after its first `skip`.
+    pub(crate) fn attach(&mut self, start: Option<u64>, object: CapSlot, id: u64, skip: u64, pages: u64, prot: u32) -> Result<u64, i64> {
         let len = pages * PAGE;
         let start = match start {
             Some(s) => s,
             None => self.find(len).ok_or(ENOMEM)?,
         };
         if prot != 0 {
-            mem::map_into(0, object, start, rights(prot), 0, pages).map_err(map_error)?;
+            mem::map_into(0, object, start, rights(prot), skip, pages).map_err(map_error)?;
         }
         self.regions.insert(start, (start + len, prot));
-        self.segs.insert(start, Seg { end: start + len, object, id });
+        self.segs.insert(start, Seg { end: start + len, object, id, skip });
         CROSS.lock().push((start, start + len));
         CROSS_COUNT.fetch_add(1, Ordering::AcqRel);
         Ok(start)
@@ -277,18 +279,33 @@ impl Map {
 
     /// Shared memory is unmapped here (`munmap`, `shmdt`); the others that have it keep it.
     pub(crate) fn detach(&mut self, start: u64) -> R {
+        let object = self.detach_keep(start)?;
+        let _ = cap::delete(object);
+        Ok(0)
+    }
+
+    /// One page of `object` (its page `page`), mapped for the length of `f`.
+    pub(crate) fn peek<T>(&mut self, object: CapSlot, page: u64, f: impl FnOnce(*mut u8) -> T) -> Result<T, i64> {
+        let at = self.find(PAGE).ok_or(ENOMEM)?;
+        mem::map_into(0, object, at, rights(PROT_READ | PROT_WRITE), page, 1).map_err(map_error)?;
+        let r = f(at as *mut u8);
+        let _ = mem::unmap_from(0, at, 1);
+        Ok(r)
+    }
+
+    /// As `detach`, and the object is the caller's to delete.
+    pub(crate) fn detach_keep(&mut self, start: u64) -> Result<CapSlot, i64> {
         let seg = self.segs.remove(&start).ok_or(EINVAL)?;
         if self.regions.remove(&start).is_some_and(|(_, prot)| prot != 0) {
             let _ = mem::unmap_from(0, start, (seg.end - start) / PAGE);
         }
-        let _ = cap::delete(seg.object);
         let mut cross = CROSS.lock();
         if let Some(at) = cross.iter().position(|(s, _)| *s == start) {
             cross.swap_remove(at);
             CROSS_COUNT.fetch_sub(1, Ordering::AcqRel);
         }
         self.cursor = self.cursor.min(start);
-        Ok(0)
+        Ok(seg.object)
     }
 
     fn object(&mut self) -> Result<CapSlot, i64> {
@@ -415,7 +432,7 @@ impl Map {
                 return Err(EACCES);
             }
             let object = mem::anon_create(slots::MEMORY_POOL, len / PAGE).map_err(|_| ENOMEM)?;
-            return match self.attach(Some(start), object, 0, len / PAGE, prot) {
+            return match self.attach(Some(start), object, 0, 0, len / PAGE, prot) {
                 Ok(at) => Ok(at as i64),
                 Err(e) => {
                     let _ = cap::delete(object);
@@ -740,7 +757,7 @@ impl Map {
                 mem::unmap_from(0, addr, pages).map_err(|_| ENOMEM)?;
             }
             if prot != 0 {
-                mem::map_into(0, self.segs[&addr].object, addr, rights(prot), 0, pages).map_err(|_| ENOMEM)?;
+                mem::map_into(0, self.segs[&addr].object, addr, rights(prot), self.segs[&addr].skip, pages).map_err(|_| ENOMEM)?;
             }
             self.regions.insert(addr, (addr + len, prot));
             return Ok(0);

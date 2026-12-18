@@ -4,7 +4,10 @@
 //! A segment is an anonymous-memory object procd keeps for the tree (`link::SEG_MAKE`);
 //! a key names it within the tree only, so no other workload can reach it, whatever key
 //! it asks for. It goes when the tree's last process has ended (there is no segment that
-//! outlives its workload). `shmctl` knows `IPC_RMID` and `IPC_STAT` (the size alone).
+//! outlives its workload). `shmctl` knows `IPC_RMID` and `IPC_STAT`; the facts `IPC_STAT`
+//! gives are kept in the object's first page, which no attachment maps. (A process that
+//! ends with a segment attached, and a forked child that inherits one, are not counted
+//! in `shm_nattch`.)
 //!
 //! A semaphore set is such a segment too, one page: a lock, a count of changes, and the
 //! values. `semop` does all of its operations or none, under the lock, and sleeps on the
@@ -13,7 +16,7 @@
 //! process that dies holding a semaphore leaves it taken.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use prism_abi::{CapSlot, PAGE_SIZE, link, slots};
 use prism_rt::{cap, ipc, mem, thread};
@@ -57,6 +60,38 @@ fn make(space: u64, key: i64, pages: u64, flags: i64) -> Result<(u64, u64), i64>
     r.map(|r| (r.word(0), r.word(1)))
 }
 
+/// The first page of a shared-memory object: what `IPC_STAT` tells.
+#[repr(C)]
+struct Head {
+    bytes: u64,
+    made: u64,
+    attached: u64,
+    detached: u64,
+    maker: u32,
+    last: u32,
+    attachments: u32,
+    mode: u32,
+}
+
+fn now() -> u64 {
+    crate::clock(crate::CLOCK_REALTIME).map_or(0, |(s, _)| s as u64)
+}
+
+/// Look at, or change, a segment's facts.
+fn head<T>(object: CapSlot, f: impl FnOnce(&mut Head) -> T) -> Result<T, i64> {
+    // SAFETY: a page of the object mapped for the call; `Head` is plain words. (Two
+    // processes changing it at once may lose a count: these are facts for `IPC_STAT`.)
+    with(|st| st.mm.peek(object, 0, |p| f(unsafe { &mut *(p as *mut Head) })))
+}
+
+/// The C library's `struct ipc_perm`, at the start of `out`.
+fn perm(out: &mut [u8], mode: u32) {
+    for at in [4, 8, 12, 16] {
+        out[at..at + 4].copy_from_slice(&1000u32.to_le_bytes());
+    }
+    out[20..24].copy_from_slice(&mode.to_le_bytes());
+}
+
 fn take(id: i64) -> Result<(CapSlot, u64), i64> {
     let r = ask(ipc::Message::new(link::SEG_TAKE).word(id as u64))?;
     r.caps().first().map(|c| (*c, r.word(0))).ok_or(EINVAL)
@@ -66,7 +101,18 @@ pub fn shmget(key: i64, size: i64, flags: i64) -> R {
     if size < 0 {
         return Err(EINVAL);
     }
-    make(SHM, key, (size as u64).div_ceil(PAGE_SIZE), flags).map(|(id, _)| id as i64)
+    let (id, pages) = make(SHM, key, (size as u64).div_ceil(PAGE_SIZE) + 1, flags)?;
+    let (object, _) = take(id as i64)?;
+    // Whoever made it writes its facts; a size larger than it has is refused.
+    let fits = head(object, |h| {
+        if h.made == 0 {
+            *h = Head { bytes: size as u64, made: now().max(1), attached: 0, detached: 0, maker: crate::proc::pid() as u32, last: 0, attachments: 0, mode: flags as u32 & 0o777 };
+        }
+        size as u64 <= h.bytes
+    });
+    let _ = cap::delete(object);
+    let _ = pages;
+    if fits? { Ok(id as i64) } else { Err(EINVAL) }
 }
 
 pub fn shmat(id: i64, addr: i64, flags: i64) -> R {
@@ -74,25 +120,49 @@ pub fn shmat(id: i64, addr: i64, flags: i64) -> R {
         return Err(EINVAL);
     }
     let (object, pages) = take(id)?;
+    if pages < 2 {
+        let _ = cap::delete(object);
+        return Err(EINVAL);
+    }
     let prot = if flags & SHM_RDONLY != 0 { PROT_READ } else { PROT_READ | PROT_WRITE };
-    with(|st| st.mm.attach(None, object, id as u64, pages, prot)).map(|at| at as i64).inspect_err(|_| drop(cap::delete(object)))
+    let at = with(|st| st.mm.attach(None, object, id as u64, 1, pages - 1, prot)).inspect_err(|_| drop(cap::delete(object)))?;
+    let _ = head(object, |h| {
+        h.attachments += 1;
+        h.last = crate::proc::pid() as u32;
+        h.attached = now();
+    });
+    Ok(at as i64)
 }
 
 pub fn shmdt(addr: i64) -> R {
-    with(|st| st.mm.detach(addr as u64))
+    let object = with(|st| st.mm.detach_keep(addr as u64))?;
+    let _ = head(object, |h| {
+        h.attachments = h.attachments.saturating_sub(1);
+        h.last = crate::proc::pid() as u32;
+        h.detached = now();
+    });
+    let _ = cap::delete(object);
+    Ok(0)
 }
 
 pub fn shmctl(id: i64, cmd: i64, buf: i64) -> R {
     match cmd & 0xff {
         IPC_RMID => ask(ipc::Message::new(link::SEG_DROP).word(id as u64)).map(|_| 0),
         IPC_STAT => {
-            let (object, pages) = take(id)?;
+            let (object, _) = take(id)?;
+            // SAFETY: the C library's `struct shmid_ds` (112 bytes).
+            let out = unsafe { bytes_mut(buf, 112) };
+            let r = out.and_then(|out| {
+                head(object, |h| {
+                    out.fill(0);
+                    perm(out, h.mode);
+                    for (at, v) in [(48, h.bytes), (56, h.attached), (64, h.detached), (72, h.made), (80, h.maker as u64 | (h.last as u64) << 32), (88, h.attachments as u64)] {
+                        out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                })
+            });
             let _ = cap::delete(object);
-            // SAFETY: the C library's `struct shmid_ds` (112 bytes; its size at 48).
-            let out = unsafe { bytes_mut(buf, 112)? };
-            out.fill(0);
-            out[48..56].copy_from_slice(&(pages * PAGE_SIZE).to_le_bytes());
-            Ok(0)
+            r.map(|_| 0)
         }
         _ => Err(EINVAL),
     }
@@ -109,7 +179,13 @@ struct Set {
     /// How many semaphores (0: not set up yet).
     count: AtomicU32,
     removed: AtomicU32,
+    mode: AtomicU32,
+    /// When it was made, and when `semop` last changed it (seconds).
+    made: AtomicU64,
+    changed_at: AtomicU64,
     values: [AtomicU32; SEMS_MAX as usize],
+    /// Who changed each last.
+    pids: [AtomicU32; SEMS_MAX as usize],
 }
 
 /// The sets this process has mapped: (id, address). (A forked child has them at the same
@@ -129,7 +205,7 @@ fn set(id: i64) -> Result<&'static Set, i64> {
         return Ok(unsafe { &*(*at as *const Set) });
     }
     let (object, pages) = take(id)?;
-    let at = with(|st| st.mm.attach(None, object, id as u64, pages, PROT_READ | PROT_WRITE)).inspect_err(|_| drop(cap::delete(object)))?;
+    let at = with(|st| st.mm.attach(None, object, id as u64, 0, pages, PROT_READ | PROT_WRITE)).inspect_err(|_| drop(cap::delete(object)))?;
     sets.push((id, at));
     // SAFETY: as above.
     Ok(unsafe { &*(at as *const Set) })
@@ -167,6 +243,8 @@ pub fn semget(key: i64, nsems: i64, flags: i64) -> R {
         let had = s.count.load(Ordering::Acquire);
         if had == 0 {
             s.count.store(nsems.max(1) as u32, Ordering::Release);
+            s.mode.store(flags as u32 & 0o777, Ordering::Release);
+            s.made.store(now(), Ordering::Release);
         }
         had
     });
@@ -215,7 +293,9 @@ pub fn semop(id: i64, ops: i64, nops: i64, timeout: i64) -> R {
             }
             for (n, v) in now {
                 s.values[n].store(v as u32, Ordering::Release);
+                s.pids[n].store(crate::proc::pid() as u32, Ordering::Release);
             }
+            s.changed_at.store(self::now(), Ordering::Release);
             Ok(Ok(()))
         });
         match outcome {
@@ -291,11 +371,19 @@ pub fn semctl(id: i64, num: i64, cmd: i64, arg: i64) -> R {
             s.changed();
             Ok(0)
         }
-        GETPID | GETNCNT | GETZCNT => Ok(0),
+        GETPID => {
+            one()?;
+            Ok(s.pids[num as usize].load(Ordering::Acquire) as i64)
+        }
+        // (Who waits is not counted.)
+        GETNCNT | GETZCNT => Ok(0),
         IPC_STAT => {
             // SAFETY: the C library's `struct semid_ds` (104 bytes; the count at 80).
             let out = unsafe { bytes_mut(arg, 104)? };
             out.fill(0);
+            perm(out, s.mode.load(Ordering::Acquire));
+            out[48..56].copy_from_slice(&s.changed_at.load(Ordering::Acquire).to_le_bytes());
+            out[64..72].copy_from_slice(&s.made.load(Ordering::Acquire).to_le_bytes());
             out[80..88].copy_from_slice(&(count as u64).to_le_bytes());
             Ok(0)
         }
