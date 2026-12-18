@@ -1774,7 +1774,9 @@ Read plainly:
   times of the C benchmark, since Node spends time of its own on each file (compiling a
   module, making a Buffer).
 - Writing and removing are the store's commit cost either way, so they are level; the
-  native write time varied four-fold between runs and has not been looked into.
+  native write time varied four-fold between runs. (Found on 2026-12-13: not the store but
+  the C library's lock, on which Node's worker threads spun; fixed. Section "Fourth
+  round, continued".)
 - Start-up is slower natively: this build has no start-up snapshot of Node's own
   bootstrap and no code cache (the Linux build from nodejs.org has both). 40 ms a
   process; it matters for short scripts and for tests that start many processes.
@@ -2393,6 +2395,9 @@ lists `/app` from it; a write under `/app` is refused (EROFS). Nothing had to ch
 pkgd, procd or the C library for this: procd finds a package's files where it finds a
 binary.
 
+(Changed on 2026-12-13: pkgd streams a package into the store and Node installs as one;
+section "Fourth round, continued". The paragraph below is how it stood on 12-07.)
+
 **Node itself cannot be a package yet.** `pkg install node` (a 75 MiB archive) answers
 `response too large`: pkgd reads a package into memory whole, takes at most 16 MiB
 (`MAX_BODY` in `user/pkgd/src/main.rs`), and keeps every installed package's files in
@@ -2403,6 +2408,300 @@ the files (or Node has to ship in the ramdisk, which has no room for it). That i
 change to pkgd's memory and to how procd is handed installed files; it was not started
 here. Also not covered: a second boot from the store after the install (the test's disk
 is a snapshot), and removing or updating an app package while it runs.
+
+## Fourth round, continued (2026-12-13 to 12-18)
+
+### Small-file writes: the four-fold variance was the C library's lock, not the store
+
+The file benchmark (`run node-files`, 500 files of 1 KiB written, then listed, read and
+removed) had given 548 to 1,040 ms for the write step on four CPUs from run to run, and
+this was put down to "the store's commit cost". Measured (a temporary timing print in
+casd around the requests between two `list` calls, six runs in one boot; the print is
+not in the tree):
+
+- casd's own time for the 500 writes is steady: 216 to 221 ms in five runs of six (290 in
+  one), about 4,000 requests. Each close of a written file is one write and one flush of
+  the intent log (500 writes in 100 ms, 500 flushes in 73 ms); there is no full commit in
+  the step. So the store costs about 0.44 ms a file and does not vary.
+- The rest, 330 to 820 ms, was the caller waiting. On one CPU the same step took 22 to
+  70 **seconds**, and 500 `stat` calls took 9 s, with casd's time unchanged.
+- The kernel's profiler (`PRISM_KERNEL_PROF=1`, `top prof`) on one CPU: 99.9 % of the
+  CPU in Node, in `prism_posix::with`, on four of its threads. `with` takes the lock on
+  the C library's file state, and that lock was a spin lock. The main thread holds it
+  while a call waits for the store; Node's worker threads, which want it for their own
+  calls, spun on it. On one CPU a spinning thread uses up its time slice before the
+  store's reply can be taken, so every store call cost a slice. On four CPUs the
+  spinners take CPUs from casd and blkd, a different number of them in each run.
+
+Fixed in `user/prism-posix/src/lib.rs` (f9a4bfd): the lock tries 64 times and then
+sleeps on a futex until the holder lets go (`StateLock`; three states, a wake only when
+a thread waits). No kernel change. The same benchmark after it, six runs each:
+
+| | write 500 files | stat 500 | read 500 | remove 500 |
+|---|---|---|---|---|
+| 4 CPUs before | 548 to 1,040 ms | | | 215 to 307 ms |
+| 4 CPUs after | 244 to 277 ms | 7 to 12 ms | 34 to 41 ms | 213 to 239 ms |
+| 1 CPU before | 22,017 to 70,282 ms | 9,159 ms (one run) | | |
+| 1 CPU after | 164 to 376 ms | 10 to 13 ms | 29 to 141 ms | 136 to 266 ms |
+
+What is left of the write step is the store's 0.44 ms a file. Still open: a call holds
+the lock for the whole of a store or network exchange, so two threads of one program do
+not use the store at once; libuv's thread pool gains nothing for file work. Splitting
+the lock (the descriptor table apart from the exchange) is the next step and was not
+started.
+
+### Node is installed as a package (pkgd streams; second boot tested)
+
+pkgd took a package whole into memory, at most 16 MiB, and kept every installed
+package's files in its own memory. Now (46008c4, `user/pkgd/src/stream.rs`):
+
+- A package that is not a kernel or a service goes from the repository into the store
+  as it arrives. Each piece is hashed (BLAKE3), appended to the archive's node and cut
+  into the archive's files by a tar reader that works on a stream; each file is appended
+  to a node of its own. pkgd holds two write buffers of 256 KiB and one tar header.
+- Nothing of it can be seen before the whole archive has matched the index's digest: the
+  nodes are tagged `incoming` in place of `installed`, and procd, gpud and webd find
+  files by `<identity> installed`. A mismatch, a short body, a lost connection or an
+  archive that is not a tar deletes the nodes. On a match the archive's node gets the
+  attribute `pkg.verified`, and then the files and last the archive get `installed` and
+  their aliases. At boot pkgd finishes a verified package that a restart interrupted and
+  deletes every other `incoming` node (`stream::recover`).
+- The limit is no longer 16 MiB: the index says the archive's size and the stream is cut
+  off there (no entry may be larger than the archive), and twice that size plus 64 MiB
+  must be free in the store (the archive is kept beside its files, as the rollback copy).
+  The fetch's 15 s time limit is now on silence, not on the whole transfer.
+- pkgd no longer reads archives back at boot or for a rollback (it counted files by
+  unpacking them); `pkg list` counts a package's files from the store.
+- A kernel package (written to the ESP) and a service package (handed to init to be
+  started in place) are still taken whole, with the 16 MiB limit, as is everything on a
+  node without a store.
+
+`python tools/test_app_install.py` (QEMU, no test volume; the disk is a qcow2 overlay on
+the image, removed afterwards) passes:
+
+```
+before: run failed: hello-app: not installed and not in the ramdisk
+bad-app: pkg install: bad-app: BLAKE3 mismatch (got e8c3dd4a89e5.., index 97eaca19bc42..)
+after the refusal: bad-app is not installed; `store find incoming`: 0 node(s)
+pkgd: installed node 1.0.0 (77045760 bytes, 5971313d89ec.., stored)
+pkgd: node: streamed in 3809 ms, 2 file(s); pkgd's memory 167020 KiB before, 167020 KiB at most, 167020 KiB after; at most 511 KiB of the package held at once
+pkgd: installed hello-app 1.0.0 (20480 bytes, 3b0eddda5c0c.., stored)
+hello-app: hello, PrismOS, from a package; data,lib,main.js; a write under /app: EROFS
+after the restart: pkgd: restored hello-app 1.0.0 (2 files) from the store | pkgd: restored node 1.0.0 (2 files) from the store
+after the restart: hello-app: hello, PrismOS, from a package; data,lib,main.js; a write under /app: EROFS
+```
+
+So Node (77 MiB) installs in under 4 s from this PC, pkgd's memory does not grow by a
+page while it does, and after `svc reboot` and a second start of the machine on the same
+disk the app runs again from the store with no repository. Not tested: an install
+interrupted by a restart (the `recover` path is read, not run), an update or removal of
+a package while its program runs, a rollback of a streamed package, and a store too
+full for the package (the refusal is a comparison of two numbers; it was not provoked).
+pkgd's 167 MiB "in use" is its memory budget's count before any install and was there
+before this change; what it is was not looked into.
+
+### The three unexplained failures of 12-07
+
+- **libuv `fs_symlink_dir` (fails in the suite, passes alone): explained.**
+  `fs_readdir_non_empty_dir` runs before it, fails, and leaves `test_dir` with three
+  entries; `fs_symlink_dir` then counts 3 where it made 2. Shown in one boot:
+  `fs_symlink_dir` passes twice, `fs_readdir_non_empty_dir` fails, `fs_symlink_dir`
+  fails. `fs_readdir_non_empty_dir` fails by design: `readdir` gives a small file the
+  type "unknown" (it could be a symbolic link, which this port stores as a small file,
+  and finding out would cost a read per entry), and the test wants "file".
+- **libuv `fs_event_watch_dir`: still open, and worse than reported.** It now times out
+  when run alone on a fresh boot (it passed alone on 12-07 before the rebases). It is
+  not the lock change: it fails the same with the old spinning lock built in. The test
+  creates 16 files and removes them and wants exactly one event each; a Node script
+  doing the same through `fs.watch` gets 16 and 16. Its main thread is busy while it
+  hangs. Not found; the old tips (`native-node-2-before-rebase-4`, `-5`) are kept for a
+  bisection.
+- **Node `test-fs-write-buffer-large` ("Failed to allocate memory") alone: explained by
+  reading, not by a run elsewhere.** The test asks for a buffer of 2 GiB and skips
+  itself when V8 says "Array buffer allocation failed". Here the allocation is refused
+  one layer lower (the program's memory budget) and Node reports "Failed to allocate
+  memory", which the test does not expect. Linux would have promised the memory without
+  having it. Not a fault of the port; a larger budget would turn it.
+- **Stress `relay` failing once in the long sequence ("loopback-check-a exited"):** not
+  seen again in two reruns on 12-07; see the last section for this round's rerun.
+
+### Intl, the inspector and sqlite (built 2026-12-18; no download)
+
+All three were configured out so far. Their sources are in the Node tarball already on
+the PC (`deps/icu-small` with its data, `src/inspector`, `deps/inspector_protocol`,
+`deps/sqlite`), so nothing was fetched. `tools/build_node.py` now configures
+`--with-intl=small-icu` and no longer says `--without-inspector` or `--without-sqlite`.
+
+- **The inspector** needed sqlite as well: this Node's inspector includes a web-storage
+  agent that includes `sqlite3.h`. Its code generators are Python and ran as they are.
+- **Intl** needed five more programs that run on the build PC: ICU's `genccode`, `icupkg`,
+  `genrb` and `iculslocs` (they trim ICU's data to English and turn it into a C file) and
+  V8's `gen-regexp-special-case`. They were built as Windows programs in `out/node-host`
+  (how: the comment at `HOST_COPIED` in `tools/build_node.py`). ICU itself (about 500
+  files) compiled for PrismOS with the SDK unchanged.
+- **A fault found on the way, in the C library.** A CPU profile through the inspector
+  ended Node with a fault at address -16: V8's sampler interrupts the JavaScript thread
+  with a signal and reads the program counter, stack pointer and frame pointer from the
+  handler's `ucontext`, and the C library gave a handler a context of zeros unless the
+  signal came from a fault. Now a handler run from an interrupt gets the interrupted
+  code's registers, and one run at a call's edge gets the stack and frame pointers it
+  has there (`user/prism-posix/src/signal.rs`); V8's `FillRegisterState` reads them on
+  PrismOS as on Linux (`ports/node/node.patch`). No kernel change.
+
+`run node-areas` (QEMU, 2026-12-18): 12 ok, 0 FAIL, 0 absent. The new or changed lines:
+
+```
+node-areas: ok intl: ICU 78.3 (small-icu, locales en): en-US prints 1,234,567.891; de-DE prints 1,234,567.891 (English data only); noon UTC on 1 July in Berlin is 14:00 GMT+2; NFD, collation, plural rules and an IDN host name are right; process.env.TZ is undefined, the local zone is UTC
+node-areas: ok inspector: listening at ws://127.0.0.1:49166/…; a session in the process took a CPU profile of a loop (7 nodes)
+node-areas: ok inspector_attach: /json/list names 1 target ("/app/main.js"); Runtime.evaluate over the WebSocket gave 42
+node-areas: ok sqlite: node:sqlite (SQLite 3.54.1): 200 rows written to a file in the store, read back after reopening (8192 bytes)
+node-areas: ok start: a child Node from spawn to exit: first 47 ms, then 21 to 26 ms (median 25); this file is 89764496 bytes
+```
+
+| build | `node` (stripped) | a child Node, spawn to exit (median of six after the first) |
+|---|---|---|
+| before (no Intl, no inspector, no sqlite) | 77,035,432 bytes | 31 ms (measured 2026-12-05, an older head) |
+| with the inspector and sqlite | 81,244,400 bytes | 28 and 29 ms (two runs) |
+| with small-icu as well | 89,764,496 bytes | 25 ms (one run) |
+
+So the three cost 12.7 MiB of file and nothing measurable at start-up (the runs differ
+by more than the builds do; the start-up snapshot was made again for each build).
+
+Limits, as seen:
+- small-icu has English only (`de-DE` prints as English) and no break iterators at all:
+  `Intl.Segmenter` ended Node with a fault in `JSSegments::Create` (a null break
+  iterator). That is how small-icu is trimmed (`tools/icu/icu_small.json`, `"brkitr":
+  "none"`), not this port; whether Linux's small-icu build faults the same was not
+  tried. Full ICU data is in the same tarball (`deps/icu-small/source/data/in`, 34 MiB
+  packed) and would need `--with-intl=full-icu`, about 30 MiB more of file; not built.
+- The inspector's attach was tried from a child Node on the loopback address. A
+  debugger on the build PC through the gate was not tried. A WebSocket from the
+  inspected process to its own inspector ended Node with "Pure virtual function
+  called"; why was not looked into (it is not something a debugger does).
+- The local time zone is UTC: there is no zone setting on a node yet (`TZ` is unset).
+- Node's own test suites for these areas (`test/parallel/test-inspector-*`,
+  `test-intl-*`, `test/sqlite`) were not run; the test list in
+  `tools/build_node_tests.py` still leaves them out.
+
+### The child-process group as work items
+
+| work | tests it would turn | size (a guess) | needs |
+|---|---|---|---|
+| A shell and basic commands as installed native programs, for `exec`, `execSync` and `shell: true` (`/bin/sh`, `cat`, `echo`, `pwd`, `sleep`, `grep`, `wc`, `sed`, `env`) | 41 | 1 to 2 weeks | a source download (dash 0.5.x for `sh`, about 250 KiB, plus the commands; or busybox, about 2.5 MiB, which has both in one program built with its own Makefiles, as the SDK proof built Lua and zlib). busybox would cover all of the 41 but the two that start `python3`. Also a decision: what a shell may start (today a program is an installed one, named), where `/bin` is, and `fork` (dash and busybox `ash` fork; the port has `posix_spawn` only, so either `vfork`-style spawn in the shell, which busybox has for no-MMU systems (`BB_MMU` off), or a `fork` of its own) |
+| Passing a socket or server to a child over the IPC channel (`SCM_RIGHTS` on a local socket) | 11, and `pass-fd` | 3 to 5 days | no download. netd already keeps holders of a socket across `posix_spawn`; missing are the control message in `sendmsg`/`recvmsg` on the channel and a netd request that adds a holder after the child has started |
+| Detached children (`detached: true`) | 4 | 1 to 2 days of code, after a decision | the rule "a tree ends with its first process" forbids it today, on purpose. Allowing it means a manifest grant for a program whose children may outlive it, and a place where such children are listed and stopped |
+| A program started from a path in the work folder (`fork-exec-path`) | 1 | not planned | against the rule that a program is an installed one |
+
+## A native bun: the plan (written 2026-12-18; nothing downloaded, nothing built)
+
+What is known comes from reading bun's public pages on 2026-12-18 (the release record,
+CONTRIBUTING.md and the build scripts' folder on GitHub); no source or binary was
+fetched. Where a fact below was not read, it says so.
+
+### What bun is now
+
+- The latest release is **bun v1.4.5** (2026-11-19, tag `bun-v1.4.5`, commit a7733435).
+  bun's own code is now **Rust** (its CONTRIBUTING.md: "Bun is written in Rust and
+  requires a specific nightly toolchain (pinned in rust-toolchain.toml)"); the Zig
+  compiler does not appear in the build scripts any more (`scripts/build/` has `rust.ts`
+  and no Zig file; not confirmed beyond the file list, so Zig stays on the list as "to
+  check, probably not needed").
+- The JavaScript engine is **JavaScriptCore from Oven's WebKit fork**, pinned at
+  06e6416e. The build does not compile it: it fetches a prebuilt archive
+  `bun-webkit-linux-amd64-musl.tar.gz` from the fork's release
+  `autobuild-06e6416e…` and refuses one whose SHA-256 is not in the source tree
+  (`scripts/build/deps/webkit.sha256`). A build from the fork's source is possible
+  (`bun run build:local`; python3 and perl; "8 GB+" with build files).
+- The C and C++ parts built from pinned sources: boringssl, highway, lol-html (Rust),
+  ls-qpack, lsquic, sqlite, tinycc, rust-argon2, and Node's headers (the files of
+  `scripts/build/deps/`; their pinned commits were not read).
+- The compiler must be **LLVM 23.1.1** ("enforced by the build system"); this worktree
+  has LLVM 23.1.6 built from source (`out/llvm`), so either the check is relaxed in a
+  port patch or it is found to accept a later 23.1.
+- **The build runs on bun**: "you will need to already have a release build of Bun
+  installed" (for its bundler and code generators). The build scripts are TypeScript run
+  by bun, so the build PC needs a bun for Windows.
+
+### What carries over from the Node port
+
+- The SDK (clang wrappers, musl with `prism-posix` behind it, libc++, compiler-rt) and
+  its proof with other people's build systems; static linking; the app folder at `/app`;
+  a service's home; packages streamed by pkgd (a bun of 50 to 90 MiB installs as Node does).
+- The C library work Node needed: epoll and eventfd, timers, sockets through netd with
+  options and keep-alive, `posix_spawn` with pipes and the process tree, signals,
+  threads and futexes, file watching, symbolic links, the sleeping state lock.
+- The W^X decision: JavaScriptCore's JIT writes code into executable memory as V8 does,
+  so a JIT bun needs `jit = "write-execute"` (K9, decided for Node) or runs with the JIT
+  off (`JSC_useJIT=0`), the counterpart of `--jitless`. No new kernel change is expected
+  for this; if one turns up it goes to the kernel table first.
+- boringssl is a relative of the OpenSSL that Node built with `--openssl-no-asm`; sqlite
+  has a native build on another branch (`sqlite-native`).
+- What does not carry over: libuv (bun has its own event loop, a uSockets fork on
+  epoll) and everything V8.
+
+### The three hard parts
+
+1. **Rust for PrismOS.** No Rust program has been built for a native PrismOS program
+   with `std` (the system's own services are `no_std`). The cheap way: Rust's
+   `x86_64-unknown-linux-musl` standard library, linked not against Rust's bundled musl
+   but against the SDK's (`-C target-feature=+crt-static`, `-C linker=x86_64-prismos-cc`,
+   `-C link-self-contained=no`). That works only as far as `std` and the crates reach
+   the system through the C library; anything that makes a Linux call with its own
+   `syscall` instruction (the `rustix` crate's default back end does) would trap in the
+   kernel, which has no Linux call numbers, and must be switched to its libc back end.
+   The honest way is a target of its own (`x86_64-unknown-prismos`, built with
+   `-Zbuild-std`), which the pinned nightly allows; it is more work and is the fallback.
+2. **JavaScriptCore's demands on the system**, with a prebuilt library that was compiled
+   for Linux: stopping threads for garbage collection with a signal and reading their
+   registers from the handler's `ucontext`; large address-space reservations (its
+   "Gigacage"; V8's 4 GiB cage worked, this is larger); `madvise`, `mprotect` flips,
+   futexes through `syscall()`. Each is a C library matter here, not a kernel one, but
+   which of them fail is only known by linking the library and running `1+1`.
+3. **The build itself**: it is driven by bun on the build PC and wants to fetch its
+   dependencies itself. Every fetch has to be made by hand, verified, and put where the
+   scripts look (they refuse a WebKit archive by its digest, which helps), and the
+   scripts need a `prismos` flavour or a `linux-musl` cross build with the SDK's sysroot.
+
+### Stages, each ending in something run in QEMU
+
+1. Rust `std` hello, threads, a TCP echo and a file round trip, natively. Decides the
+   target (Linux-musl `std` on the SDK's C library, or a target of its own).
+2. The C and C++ dependencies with the SDK, one at a time (boringssl first; tinycc only
+   if `bun:ffi` is wanted, since it writes executable code of its own).
+3. JavaScriptCore: the prebuilt musl library linked into a ten-line C++ program that
+   evaluates a script; JIT off, then on under the write-execute grant.
+4. bun's Rust code cross built, code generation done by bun on the PC; `bun --version`,
+   then `bun run hello.js`.
+5. The event loop and the network: `Bun.serve`, `fetch`, timers, child processes; the
+   load comparison with native Node and with bun under linuxd.
+6. `bun install` from a local folder and from a repository on the PC (needs hard links
+   or its copy fallback, symbolic links, many small files: the lock fix above matters).
+7. bun's own tests for the core, as Node's were run; the app folder and a package.
+
+A guess at the size: stages 1 to 4 are the Node port's first two rounds again (about
+two weeks of this kind of work) if the prebuilt JavaScriptCore can be used, and much
+more if it has to be built from source.
+
+### Downloads Josh would have to approve, by name
+
+None of these was fetched. Sizes are as read on 2026-12-18; "not read" means the page
+did not say or was not looked at.
+
+| what | from | size | how it is verified |
+|---|---|---|---|
+| **bun v1.4.5 source** (tag `bun-v1.4.5`) | github.com/oven-sh/bun, the tag's tarball | not read (the repository with history is 1.9 GiB; one tag's tree is far less) | by the tag's commit a7733435cf40429e3b35c36072769df2052b80f1; the release has no signed source archive |
+| **bun v1.4.5 for Windows** (`bun-windows-x64.zip`), to run the build on this PC | the same release | not read (the Linux x64 archive is 51,336,055 bytes) | the release's `SHASUMS256.txt` with its signature `SHASUMS256.txt.asc`, and the release record's SHA-256 for each file. This one is a program that runs on the PC, not only source |
+| **bun-webkit-linux-amd64-musl.tar.gz**, release `autobuild-06e6416e92d96fac6597ac7f2556211ee753a17e` | github.com/oven-sh/WebKit releases | not read | its SHA-256 is pinned in bun's source (`scripts/build/deps/webkit.sha256`) |
+| **The Rust nightly that bun pins**, with `rust-std` for `x86_64-unknown-linux-musl` and `rust-src` | static.rust-lang.org, through rustup | not read (a toolchain with one extra target is usually 300 to 500 MiB) | rustup checks each part against the channel manifest's SHA-256; the date is in bun's `rust-toolchain.toml`, not read yet |
+| **bun's pinned dependencies**: boringssl, highway, lol-html, ls-qpack, lsquic, sqlite, tinycc, rust-argon2, Node headers | the repositories and commits named in `scripts/build/deps/*.ts` | not read | by commit; sqlite by the digest its page publishes |
+| **The Rust crates in bun's `Cargo.lock`** | crates.io | not read | each crate's checksum is in the lock file |
+| Only if the prebuilt library cannot be used: **Oven's WebKit source** at 06e6416e | github.com/oven-sh/WebKit | 13.2 GiB as a repository with history; a single commit much less | by commit |
+| Probably not needed, to be checked in the source first: **Zig** (Oven's fork, branch `upgrade-0.15.2`) | github.com/oven-sh/zig | 364 MiB as a repository | by commit |
+| For comparison only: **bun v1.4.5 Linux musl** (`bun-linux-x64-musl.zip`) under linuxd | the same release | 48,273,301 bytes | `SHASUMS256.txt` and its signature |
+
+The first download to ask for is the source alone: with it the pinned commits, the Rust
+date and the remaining sizes can be read, and the list above made exact before anything
+else is fetched.
 
 ## Where the work stands (2026-11-30, third session)
 
