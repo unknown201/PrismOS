@@ -157,6 +157,10 @@ def main(mode):
                         assert 'return' in answer, answer
                         return answer
 
+            def bytes_of(path):
+                # (The console's prompt comes before the number or after it, as the two race.)
+                return int(re.findall(r'^(?:prism> )?([0-9]+)\s*$', run(f'stat -c %s /pool/{path}'), re.M)[-1])
+
             def declare(rw=True):
                 said = shell('share define zpool //zfs/tank:skydrive folder code folder many folder photos rw')
                 said += shell('policy allow use share:zpool to svc:zfs-write')
@@ -219,7 +223,7 @@ def main(mode):
                 return int(got[1]) * int(got[2]) // 1024
             before = available()
             run('cp /pool/photos/2024/random.bin /pool/photos/ours-dir/copy.bin')
-            size = int(run('stat -c %s /pool/photos/2024/random.bin').split('prism> ')[-1].split()[0])
+            size = bytes_of('photos/2024/random.bin')
             # (What is free is taken again at each commit: changes are committed within
             # five seconds, as OpenZFS's transaction groups are.)
             time.sleep(7)
@@ -334,7 +338,7 @@ def main(mode):
                 time.sleep(8)
                 assert not re.search(r'rror|cannot', text.split('started zfs-write', 1)[-1].rsplit('procd:', 1)[0]), text[-2000:]
                 shell('')
-                assert int(run('stat -c %s /pool/photos/ours-dropout.bin').split('prism> ')[-1].split()[0]) == 24 << 20
+                assert bytes_of('photos/ours-dropout.bin') == 24 << 20
                 sums['photos/ours-dropout.bin'] = checksum('photos/ours-dropout.bin')
                 print(f'zfs-mount-rw (as on the metal): a pool disk was gone from the bus for 9 s in the middle of a write; the write waited and completed, and the store was written meanwhile ({served:.0f} s after the disk went)', flush=True)
                 # A restart: the pool is handed back first, and taken again.
