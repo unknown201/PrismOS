@@ -698,9 +698,46 @@ static int socket_child(const char *what, const char *arg)
 	return 99;
 }
 
+/* Recursion that cannot be turned into a loop: each call keeps two KiB of its own. */
+static volatile long deepest;
+static long deeper(long n)
+{
+	volatile char pad[2048];
+	pad[0] = (char)n;
+	deepest = n;
+	/* (It ends only on paper: no stack is a hundred million calls deep.) */
+	return n > 100000000 ? 0 : deeper(n + 1) + pad[0];
+}
+
+static void *recurse(void *unused)
+{
+	(void)unused;
+	return (void *)deeper(0);
+}
+
 static int child(char **argv)
 {
 	const char *what = argv[1], *arg = argv[2] ? argv[2] : "";
+	if (!strcmp(what, "stackchild")) {
+		/* A second thread on a stack of address space only (a GiB, far more than the
+		 * budget) calls itself until the next page of its stack cannot be had. The
+		 * fault cannot be handed to the program there (the handler's frame would go on
+		 * that stack): the kernel ends the whole process (K10). Reaching the end of
+		 * this function is the failure. */
+		size_t size = (size_t)1 << 30;
+		void *st = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		pthread_attr_t at;
+		pthread_t t;
+		pthread_attr_init(&at);
+		if (st == MAP_FAILED || pthread_attr_setstack(&at, st, size) || pthread_create(&t, &at, recurse, NULL)) return 3;
+		pthread_join(t, NULL);
+		return 4;
+	}
+	if (!strcmp(what, "idlechild")) {
+		char b = 0;
+		if (read(0, &b, 1) == 1) write(1, &b, 1);
+		return 0;
+	}
 	if (!strcmp(what, "oomchild")) {
 		/* Memory from malloc, a MiB at a time and every byte written, until malloc
 		 * says there is none. What it gave must be there: a fault here ends the
@@ -1812,12 +1849,32 @@ int main(int argc, char **argv)
 		pid_t kids[4];
 		int ok = 1, status[4] = {0};
 		char name[2] = "a";
-		for (int i = 0; i < 4; i++, name[0]++) kids[i] = start("oomchild", name, -1, -1);
+		int unstarted = 0;
+		for (int i = 0; i < 4; i++, name[0]++) {
+			kids[i] = start("oomchild", name, -1, -1);
+			if (kids[i] <= 0 && !unstarted) unstarted = errno;
+		}
 		for (int i = 0; i < 4; i++) {
 			int waited = kids[i] > 0 && waitpid(kids[i], &status[i], 0) == kids[i];
 			ok = ok && waited && WIFEXITED(status[i]) && WEXITSTATUS(status[i]) == 0;
 		}
-		step("four children use the budget up at once: malloc gives each NULL, none faults, and memory comes back", ok, "status %#x %#x %#x %#x", status[0], status[1], status[2], status[3]);
+		step("four children use the budget up at once: malloc gives each NULL, none faults, and memory comes back", ok, "status %#x %#x %#x %#x, a start failed with errno %d", status[0], status[1], status[2], status[3], unstarted);
+		/* A thread whose stack cannot grow: its whole process ends, and nothing else. */
+		{
+			int in[2], out[2], st = 0, ist = 0;
+			int piped = pipe(in) == 0 && pipe(out) == 0;
+			pid_t idle = piped ? start("idlechild", "", in[0], out[1]) : -1;
+			pid_t deep = start("stackchild", "", -1, -1);
+			int waited = deep > 0 && waitpid(deep, &st, 0) == deep;
+			char b = 0;
+			int answered = idle > 0 && write(in[1], "x", 1) == 1 && read(out[0], &b, 1) == 1 && b == 'x';
+			int idled = idle > 0 && waitpid(idle, &ist, 0) == idle && WIFEXITED(ist) && WEXITSTATUS(ist) == 0;
+			char *again = malloc(32 << 20);
+			if (again) memset(again, 1, 32 << 20);
+			step("a thread whose stack cannot grow for want of memory ends its whole process, by SIGKILL to its parent; a sibling process goes on and the memory comes back",
+			     waited && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && answered && idled && again != NULL, "status %#x, sibling answered %d and ended well %d, 32 MiB again %d", st, answered, idled, again != NULL);
+			free(again);
+		}
 		/* A mapping that asks for its memory at once is refused whole, not half given. */
 		void *m = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
 		int e = errno;
