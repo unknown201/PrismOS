@@ -2592,6 +2592,52 @@ Limits, as seen:
 | Detached children (`detached: true`) | 4 | 1 to 2 days of code, after a decision | the rule "a tree ends with its first process" forbids it today, on purpose. Allowing it means a manifest grant for a program whose children may outlive it, and a place where such children are listed and stopped |
 | A program started from a path in the work folder (`fork-exec-path`) | 1 | not planned | against the rule that a program is an installed one |
 
+### Results on this round's head (run 2026-12-18 at 7e03979, on master 1a1612d)
+
+No kernel change in this round: the kernel table is as it was.
+
+- `sh tools/regress_native.sh`: all six parts pass (native checks on 2 and 4 CPUs,
+  `c-signal-check int`, `c-sock-check`, `posix-serve`, redis).
+- `python tools/test_app_install.py`: PASS (Node now 89,774,080 bytes as an archive,
+  streamed in 4.4 s; pkgd grew by 0 KiB; both packages restored after the restart).
+- `run node-areas`: 12 ok, 0 FAIL, 0 absent.
+- **Node's tests** (four at a time, 4 CPUs): 1,959 tests, **1,774 ok, 123 FAIL, 18
+  TIMEOUT, 44 skip** (12-07: 1,760, 130, 22, 47). Twelve that failed or timed out on
+  12-07 pass (among them test-fs-stat-bigint, test-fs-read-stream-pos,
+  test-fs-sir-writes-alot, sequential test-fs-readdir-recursive, five of the sequential
+  worker tests, `test-worker-prof`, which takes a CPU profile). One is new:
+  `parallel/test-zlib-zip-zip64` ended by SIGSEGV in the run and passes alone. In the
+  run it fell into a stretch where several Node processes at once ran out of memory
+  (faults on heap addresses, one "memory allocation of 816 bytes failed"), and the
+  kernel printed, three times, `map: 0x200100100000 is mapped already … nothing
+  mapped`, a line that no earlier run has. **Unexplained**: which test used the memory
+  up was not found, and whether the kernel line comes with master's change to how
+  mapping addresses wrap (890e20b) or is only now reached was not looked into.
+- **libuv's suite** (as the `uv-tests` service): **343 pass, 31 skipped, 76 fail** of
+  450 (12-07: 347, 31, 72). `metrics_pool_events` and `udp_open_connect` pass now. Six
+  are new failures, all "address in use" on their listen: `tcp_try_write`,
+  `tcp_unexpected_read`, `tcp_write_after_connect`, `tcp_write_in_a_row`,
+  `tcp_write_ready`, `tcp_write_to_half_open_connection`. They come right after
+  `tcp_rst` (which fails as before; its helper is ended by SIGTERM) and the port stays
+  taken for the tests that follow. `tcp_try_write` and `tcp_write_ready` pass alone, in
+  one boot, also after `tcp_reuseport`. **Unexplained**: why the port is held longer
+  than on 12-07 (the tree's end and netd's release of a listener were not traced).
+  `fs_event_watch_dir` still times out.
+- `sh tools/regress_linux.sh`: build, both probes, redis, site, the four servers and
+  Node pass. Four parts gave rc=1:
+  - `stress`: stops at `exitbusy`, as before. The cases after it, run apart, all pass,
+    `relay` among them (the once-failure of 12-07 did not come back), and `wssource`.
+  - `node-bun`: bun without `-cpu max`, as before; Node 20 of 20.
+  - `loader-python` and `isolation`: not faults. Master added a step
+    (`/pid1.py`) and changed the isolation program (1a1612d), and this worktree's
+    built copies of the Python probe and of `signal-isolation` were older; the script
+    does not build them. After `python tools/build_linux_rust.py` and `python
+    tools/build_python_probe.py` (its package cache copied from the master checkout's
+    `out/`, each file checked by its SHA-256, no download) both pass in full.
+- Not run: `test_admin_files`, `test_services` beyond redis and site, `test_net_start`,
+  `test_recorder`, bun with `-cpu max`, the Node test folders for Intl, the inspector
+  and sqlite, and the Linux-side suites on KVM.
+
 ## A native bun: the plan (written 2026-12-18; nothing downloaded, nothing built)
 
 What is known comes from reading bun's public pages on 2026-12-18 (the release record,
