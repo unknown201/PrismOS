@@ -559,17 +559,24 @@ pub fn waiting() -> bool {
 }
 
 /// The program ends with `sig` as its wait status.
+/// The frame pointer of the code a fatal fault interrupted (0: the end is not by a fault).
+static FAULT_FP: AtomicU64 = AtomicU64::new(0);
+
 fn terminate(sig: u32, detail: &str) -> ! {
     const NAMES: [&str; 16] = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM"];
     // An abort says nothing of where it came from: the return addresses up the stack,
     // as far as frame pointers lead (code built without them ends the walk or misleads).
     let mut trail = [0u8; 16 * 19];
     let mut used = 0;
-    if sig == 6 {
+    // A fault's walk starts at the frame pointer the faulting code had.
+    let from = FAULT_FP.load(Ordering::Acquire);
+    if sig == 6 || from != 0 {
         use core::fmt::Write;
-        let mut fp: u64;
-        // SAFETY: reads a register.
-        unsafe { asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+        let mut fp: u64 = from & !1;
+        if from == 0 {
+            // SAFETY: reads a register.
+            unsafe { asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+        }
         let mut s = Text(&mut trail, 0);
         for _ in 0..16 {
             // Two readable words at the frame pointer, in this process's own memory.
@@ -745,6 +752,10 @@ fn fault_signal(vector: u64, error: u64) -> (u32, i32) {
         16 | 19 => (SIGFPE, 6), // FPE_FLTINV: an unmasked x87 or SSE exception
         6 => (SIGILL, 2),   // ILL_ILLOPN
         3 | 1 => (SIGTRAP, 1),
+        // `int3` in a program: the kernel's breakpoint entry is not open to programs, so
+        // the CPU reports a general-protection fault that names the entry (3 << 3 | 2).
+        // V8 and others end themselves this way on a fatal error.
+        13 if error == 0x1a => (SIGTRAP, 1),
         17 => (SIGBUS, 1),  // BUS_ADRALN
         // A page fault: nothing mapped there, or the access is not allowed.
         14 => (SIGSEGV, if error & f::ERROR_PRESENT != 0 { 2 } else { 1 }),
@@ -796,7 +807,7 @@ extern "C" fn fault_entry(frame: *mut u64) -> ! {
     let action = ACTIONS.lock()[sig as usize];
     // No handler, or the signal is blocked or ignored: a fault cannot be waited out.
     if action.handler <= SIG_IGN || t.mask.load(Ordering::Acquire) & bit(sig) != 0 {
-        let mut detail = [0u8; 224];
+        let mut detail = [0u8; 480];
         let text = {
             use core::fmt::Write;
             let mut s = Text(&mut detail, 0);
@@ -805,13 +816,31 @@ extern "C" fn fault_entry(frame: *mut u64) -> ! {
             // budget used up: the program is out of memory, which the bare fault does not
             // say. (Whether the address is mapped is not looked up: the file state's lock
             // may be held by the thread that faulted.)
-            if w[f::VECTOR] == 14 && w[f::ERROR] & f::ERROR_PRESENT == 0 && crate::mm::lazy_at(w[f::ADDRESS]) {
-                if let Some(left) = prism_rt::mem::pool_remaining().ok().map(|p| p * 4).filter(|k| *k < 256) {
+            let left = prism_rt::mem::pool_remaining().ok().map(|p| p * 4).filter(|k| *k < 256);
+            if let Some(left) = left {
+                if w[f::VECTOR] == 14 && w[f::ERROR] & f::ERROR_PRESENT == 0 && crate::mm::lazy_at(w[f::ADDRESS]) {
                     let _ = write!(s, ": out of memory (the budget has {left} KiB left; memory mapped by the program itself is given at the first touch)");
+                } else {
+                    // Not the touch of a page that could not be given, but most likely
+                    // what followed an allocation that failed (a null pointer used, the
+                    // program's own fatal-error exit).
+                    let _ = write!(s, ": the budget has {left} KiB left, so probably out of memory");
                 }
             }
+            // What the code had in hand: enough to tell a null pointer from a wild one and,
+            // with the word at the stack's top (the caller, in a function without a frame),
+            // where it came from.
+            let top = if w[f::RSP] % 8 == 0 && prism_rt::mem::query(0, w[f::RSP] & !0xFFF).is_ok() {
+                // SAFETY: the page was just found mapped.
+                unsafe { (w[f::RSP] as *const u64).read() }
+            } else {
+                0
+            };
+            let _ = write!(s, "; code {:#x} rsp {:#x} rbp {:#x} rax {:#x} rdi {:#x} rsi {:#x} rdx {:#x} rcx {:#x} stack top {:#x}",
+                w[f::ERROR], w[f::RSP], w[f::RBP], w[f::RAX], w[f::RDI], w[f::RSI], w[f::RDX], w[f::RCX], top);
             s.1
         };
+        FAULT_FP.store(w[f::RBP] | 1, Ordering::Release);
         terminate(sig, core::str::from_utf8(&detail[..text]).unwrap_or(""));
     }
     // Answer the kernel with a jump into `dispatch`, on the alternate stack if the action

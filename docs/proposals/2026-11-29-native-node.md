@@ -3612,6 +3612,114 @@ Unexplained, or seen once:
 - Why the blocked-accept fault never showed in round seven's runs of the same step is
   explained only as timing; it was not reproduced on the old head.
 
+## The eighth round on the merge line (2026-12-18, branch `native-node-3`)
+
+ec3b796 was merged as 11ad306 on the local branch `gpu-detector`, not on `master`.
+`native-node-3` starts at that branch's local head 577cd60 (which holds 11ad306 and the
+xtask test fix) and carries the eighth round's eight commits, picked on in order with
+no conflict: netd was not touched in the eighth round, so the merge thread's wake-up
+structure (0a93b29: `mark_with`, the pass's `Wakes` list) is there as merged, and the
+per-accept watch set of the C library fits it unchanged (a set per waiter is what
+`mark_with` counts when it wakes one in turn). `native-node-2` is as it was (b22bb2b).
+
+### Results on e59db32 (the eight commits on 577cd60), each run once, ports 5900
+
+Everything was rebuilt on it first: musl, the SDK, the static and dynamic SDK checks,
+Node (relinked), libuv, the Rust checks, libc-test, Node's tests.
+
+| Run | Result |
+|---|---|
+| `cargo test -p xtask --no-fail-fast` | pass, all 15 test files |
+| `c-sock-check`, five boots | 5 of 5 |
+| `c-fork-check`, five boots | 5 of 5; the two workers served 4 and 4 each time, none failed |
+| `c-prefork-check`, `rust-std-check`, `rust-tokio-check`, `c-oom-check` | pass |
+| `tools/regress_native.sh` | all seven parts pass |
+| `tools/regress_linux.sh` | `stress` and `node-bun` fail as before. The Python loader and isolation parts failed too, at `/proc/1`: the Python probe's files in `out/` were older than the merged fixtures (a6ecd79, c6f8ba1). After `python tools/build_python_probe.py` both pass |
+| `test_process_tree.py`, `test_app_install.py`, `test_pkg_faults.py` | pass |
+| `test_vlan.py` after `prepare` | 30 of 30 |
+| `run libc-test` | 115 of 125, the same ten |
+| libuv's suite | 392 ok, 69 not ok of 461 (round seven: 409 and 60 of 469). Nine more fail, seven of them by time-out; the seven tried singly afterwards all pass (see below) |
+| Node's tests | 1,959: **1,783 ok, 126 FAIL, 6 TIMEOUT, 44 skip** (1,790 / 120 / 5 on 7a655b2) |
+| Node's cluster group | 88: 73 ok, 7 FAIL, 2 TIMEOUT, 6 skip |
+
+The seven Node tests that differ from the run on 7a655b2 all sit in one stretch of the
+`sequential` folder where the workload was out of memory (next section); one that
+failed there before passes now. libuv: `tcp_ping_pong`, `pipe_ping_pong`,
+`shutdown_eof`, `poll_unidirectional`, `fs_copyfile`, `udp_send_hang_loop` and
+`fs_write_alotof_bufs_with_offset` each pass when run alone (`run uv_run_tests_a NAME`,
+one boot each); in the suite the ping-pong tests were still making progress when their
+time ran out (606 and 306 of 1,000 rounds). `pipe_ping_pong_vec` and
+`tcp_ping_pong_vec` were not tried singly. The eight tests fewer in the suite's count
+were not looked into.
+
+### The faults at address 0 in Node processes: out of memory, in two more shapes
+
+Seen in rounds six, seven and eight as "SIGSEGV, exception 14 at address 0" and
+"exception 13 at address 0", without the C library's out-of-memory text. They are
+reproduced in every run now and have a cause.
+
+How: the C library's line for a fatal fault gained the registers, the word at the top
+of the stack and the callers up the frame pointers (as an abort's line has). Twelve
+tests of the stretch where the faults occurred were run four at a time and one at a
+time (`build_node_tests.py --only`); both runs show both shapes, and the addresses
+resolve in the Node binary:
+
+- **Page fault writing address 0**, in `v8::internal::BasePage::BasePage` (its first
+  store through `this`, with `this` null), called from `MemoryAllocator::AllocatePage`
+  ← `PagedSpaceBase::TryExpand` ← … ← `Factory::CodeBuilder::BuildInternal` ←
+  `BaselineCompiler::Build`, on a compiler thread. V8 builds a page's record at an
+  address its allocator gave as null: an allocation that failed and was not checked.
+  The same stack and registers every time (`rax 0`, error code 6).
+- **Exception 13 at `v8::base::OS::Abort`+0x31**: that instruction is `int3`, V8's
+  "hard abort" for a fatal error, reached from `v8::base::FatalOOM` (from
+  `HandleScope::Extend` while an isolate starts, from the scavenger's worklist) and
+  from `V8_Fatal` in a hash map that could not grow. The kernel's breakpoint entry is
+  not open to programs, so the CPU reports a general-protection fault whose error code
+  (0x1a) names that entry; the library called it SIGSEGV.
+
+So it is none of the three suspects: not a fault of V8's compiler (the compiler thread
+is only where the failed allocation is used), not a signal landing at a bad moment (no
+handler runs, the registers are the plain ones of the faulting code), not memory handed
+out twice (the pointer is null, the budget reads 0 to 84 KiB at that moment).
+
+What uses the memory up: `sequential/test-child-process-pass-fd.js` starts 80 Node
+child processes and times out here; when the runner ends the test after its minute the
+children stay (79 of them end by SIGTERM only when the workload stops), so every test
+after it runs with what is left. That is why the failures come as one stretch of the
+`sequential` folder and differ from run to run.
+
+Two changes to the C library follow (no kernel change):
+
+- `int3` in a program ends it by SIGTRAP, as on Linux (the general-protection fault
+  with error code 0x1a). Node's own tests accept SIGTRAP for an aborted process.
+- A fatal fault with the budget under 256 KiB says so ("the budget has N KiB left, so
+  probably out of memory"), whatever the fault is.
+
+Opening the kernel's breakpoint entry to programs would make `int3` an exception 3
+with the instruction pointer after it, as a debugger expects; that is a kernel change
+and is not made.
+
+Open, found on the way and not fixed:
+
+- The children of a test that is killed stay alive until the workload ends (the
+  pass-fd test's 79). Whether they should have seen their channel to the dead parent
+  close was not looked into.
+- With the budget at zero the C library's own Rust code can fail an allocation and
+  panic ("memory allocation of 1 bytes failed"), which ends the process although the
+  program handled `malloc`'s NULL correctly. Seen once in `c-oom-check` (one of four
+  children ended by signal 9; the workload's two automatic reruns passed) and as the
+  end of the Node test runner in two of the three reproduction runs. `c-oom-check`
+  passed in every earlier run.
+- Under the same exhaustion the kernel printed once "map: 0x200100a00000 is mapped
+  already … while mapping 2 pages; nothing mapped". Not looked into.
+
+After the two library changes (the SDK, the SDK checks, Node, libuv, the Rust checks
+and libc-test rebuilt): the twelve-test reproduction shows the SIGTRAP and the new
+text; `tools/regress_native.sh` passes in all seven parts; `c-prefork-check` and
+`rust-std-check` pass; `c-oom-check` failed its first pass as described and passed
+twice. Not rerun after them: Node's full tests and cluster group, libuv's suite,
+libc-test, `regress_linux.sh`, the install, fault and VLAN tests, the xtask unit tests.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
