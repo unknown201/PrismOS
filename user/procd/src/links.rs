@@ -388,8 +388,15 @@ pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlo
 /// A process ended (it exited, was killed, or never started): out of its pipes, its
 /// parent told, its children on their own. Called with procd's table locked or not; takes
 /// only this module's lock.
-pub fn gone(pid: u64) {
+pub fn gone(pid: u64, net: bool) {
     let mut l = LINKS.lock();
+    // netd closes what the process held of its sockets: the ones it made (it told netd
+    // its id with each) and the ones it was handed. Told for every process that had a
+    // network, whatever way it ended.
+    let held = l.net_pids.iter().position(|p| *p == pid).map(|n| l.net_pids.swap_remove(n)).is_some();
+    if net || held {
+        let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pid).call(crate::NET);
+    }
     let Some(at) = l.procs.iter().position(|p| p.pid == pid) else { return };
     l.procs[at].running = false;
     let _ = cap::delete(core::mem::take(&mut l.procs[at].ntf));
@@ -413,10 +420,6 @@ pub fn gone(pid: u64) {
         }
     }
     l.offers.retain(|(p, _)| *p != pid);
-    if let Some(n) = l.net_pids.iter().position(|p| *p == pid) {
-        l.net_pids.swap_remove(n);
-        let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pid).call(crate::NET);
-    }
     if l.locks.drop_process(pid) {
         l.wake_lockers();
     }

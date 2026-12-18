@@ -624,7 +624,8 @@ fn udp_open(u: &mut Udp) -> Result<u64, i64> {
     if let Some(h) = u.handle {
         return Ok(h);
     }
-    let r = call(ipc::Message::new(n::UDP_OPEN).word(u.port as u64).word(u.addr as u64))?;
+    let me = maker();
+    let r = call(ipc::Message::new(n::UDP_OPEN).word(u.port as u64).word(u.addr as u64).word(me))?;
     match r.label() {
         0 => {}
         1 => return Err(EADDRINUSE),
@@ -721,6 +722,15 @@ pub(crate) fn tcp_of(sock: &Sock) -> Option<(u64, Option<(u16, u32)>)> {
         Sock::Listener { handle, port, addr } => Some((*handle, Some((*port, *addr)))),
         _ => None,
     }
+}
+
+/// This process, as netd is told with every socket it makes, so that netd closes them when
+/// procd says the process has ended, however it ended (0: a program without a link to
+/// procd does not know its id; its sockets go with its workload's interface).
+/// (Asked before a request is put together: finding the id out is a request itself,
+/// and a thread has one message buffer.)
+fn maker() -> u64 {
+    if crate::proc::linked() { crate::proc::pid() } else { 0 }
 }
 
 /// Close what a descriptor's last reference held.
@@ -1629,7 +1639,8 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             }
             let Kind::Net(Sock::Fresh { port, addr }) = d.kind else { return Err(EOPNOTSUPP) };
             let backlog = a[1].clamp(1, 4096) as u64;
-            let r = call(ipc::Message::new(n::TCP_LISTEN).word(port as u64).word(backlog.min(8)).word(addr as u64).word(backlog))?;
+            let me = maker();
+            let r = call(ipc::Message::new(n::TCP_LISTEN).word(port as u64).word(backlog.min(8)).word(addr as u64).word(backlog).word(me))?;
             match r.label() {
                 0 => {
                     let handle = r.word(0);
@@ -1661,7 +1672,8 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             }
             let Kind::Net(Sock::Listener { handle, .. }) = desc.lock().kind else { return Err(EINVAL) };
             loop {
-                let r = call(ipc::Message::new(n::TCP_ACCEPT).word(handle))?;
+                let me = maker();
+                let r = call(ipc::Message::new(n::TCP_ACCEPT).word(handle).word(me))?;
                 match r.label() {
                     0 => {
                         let (stream, addr, port) = (r.word(0), r.word(1) as u32, r.word(2) as u16);
@@ -1701,7 +1713,8 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     Kind::Net(Sock::Local(_)) => return Err(EOPNOTSUPP),
                     _ => return Err(EINVAL),
                 }
-                let r = call(ipc::Message::new(n::TCP_CONNECT).word(addr as u64).word(port as u64))?;
+                let me = maker();
+                let r = call(ipc::Message::new(n::TCP_CONNECT).word(addr as u64).word(port as u64).word(0).word(0).word(me))?;
                 match r.label() {
                     0 => {}
                     n::E_LIMIT => return Err(EMFILE),

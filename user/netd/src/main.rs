@@ -103,8 +103,11 @@ struct TcpConn {
     /// is aborted after a minute, as Linux's tcp_fin_timeout does.
     closed_ms: u64,
     /// The processes that hold it besides the one that made it (children that inherited
-    /// the socket; `net::TCP_HOLD`, told by procd), that one's id once procd named it,
-    /// and whether that one has closed it. It closes with its last holder.
+    /// the socket; `net::TCP_HOLD`, told by procd), the id of the one that made it (it
+    /// says so when it makes the socket, or procd names it; 0: not known), and whether
+    /// that one has closed it. It closes with its last holder, and a holder that ends
+    /// (`net::HOLDER_GONE`, told by procd for every process with a network) is one that
+    /// has closed it.
     holders: Vec<u64>,
     first_holder: u64,
     first_closed: bool,
@@ -174,6 +177,27 @@ impl TcpConn {
         }
         !(self.first_closed && self.holders.is_empty())
     }
+
+    /// The process `pid` ended. `None`: it held nothing of this socket; else whether
+    /// another still holds it.
+    fn gone(&mut self, pid: u64) -> Option<bool> {
+        let before = self.holders.len();
+        self.holders.retain(|p| *p != pid);
+        let made = self.first_holder == pid && !self.first_closed;
+        if before == self.holders.len() && !made {
+            return None;
+        }
+        self.first_closed |= made;
+        Some(!(self.first_closed && self.holders.is_empty()))
+    }
+}
+
+/// The process a socket's maker says it is (a word past the request's own; 0 or absent:
+/// not said). It is believed within the caller's network only, where every process can
+/// close every socket by its handle anyway: a wrong id can undo nothing a right request
+/// could not.
+fn maker(msg: &ipc::Reply, word: usize) -> u64 {
+    if msg.len() > word { msg.word(word) } else { 0 }
 }
 
 /// Close connection `h` of a network: its program is done with it.
@@ -282,6 +306,8 @@ struct UdpConn {
     last: bool,
     port: u16,
     owner: u32,
+    /// The process that made it, if it said (`maker`): the socket goes when it ends.
+    maker: u64,
 }
 
 fn new_udp_socket() -> udp::Socket<'static> {
@@ -2148,7 +2174,7 @@ fn serve(ep: CapSlot) -> ! {
                     let addr = (bind_ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(bind_ip)));
                     sock.bind(IpListenEndpoint { addr, port }).map_err(|_| 1u64)?;
                     let handle = net.sockets.add(sock);
-                    let conn = UdpConn { handle, subscriber: None, last: false, port, owner: person };
+                    let conn = UdpConn { handle, subscriber: None, last: false, port, owner: person, maker: maker(&msg, 2) };
                     let h = match net.udp.iter().position(|c| c.is_none()) {
                         Some(i) => {
                             net.udp[i] = Some(conn);
@@ -2326,6 +2352,7 @@ fn serve(ep: CapSlot) -> ! {
                     let handle = net.sockets.add(sock);
                     let mut conn = TcpConn::new(handle);
                     conn.owner = person;
+                    conn.first_holder = maker(&msg, 4);
                     Ok(tcp_insert(&mut net.tcp, &mut net.sockets, conn) as u64)
                 })();
                 drop(st);
@@ -2502,17 +2529,24 @@ fn serve(ep: CapSlot) -> ! {
                 let pid = msg.word(0);
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
-                for net in node.iter_mut().chain(vifs.iter_mut().map(|v| &mut v.net)) {
+                // (No process is 0: that is "not said".)
+                for net in node.iter_mut().chain(vifs.iter_mut().map(|v| &mut v.net)).filter(|_| pid != 0) {
                     for h in 0..net.tcp.len() {
                         let Some(c) = net.tcp[h].as_mut().filter(|c| !c.closing) else { continue };
-                        let held = c.holders.contains(&pid);
-                        if !held && c.first_holder != pid {
-                            continue;
-                        }
                         // (What it had not read is lost with it: a reset, as for a process
                         // that dies on Linux with unread data.)
-                        if !c.release(if held { pid } else { 0 }) {
+                        if c.gone(pid) == Some(false) {
                             close_tcp(net, h, true);
+                        }
+                    }
+                    for h in 0..net.udp.len() {
+                        if net.udp[h].as_ref().is_some_and(|c| c.maker == pid)
+                            && let Some(c) = net.udp[h].take()
+                        {
+                            if let Some((ntf, _)) = c.subscriber {
+                                let _ = cap::delete(ntf);
+                            }
+                            net.sockets.remove(c.handle);
                         }
                     }
                 }
@@ -2570,6 +2604,7 @@ fn serve(ep: CapSlot) -> ! {
                     l.backlog_base = backlog as u8;
                     l.backlog_limit = limit as u16;
                     l.last = (false, false, true);
+                    l.first_holder = maker(&msg, 4);
                     let lidx = tcp_insert(tcp, sockets, l);
                     for _ in 0..backlog {
                         if !add_backlog_socket(sockets, tcp, lidx, port) {
@@ -2610,6 +2645,8 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     c.listener_of = None;
                     c.last = (false, false, true);
+                    // (data[1]: the accepting process; the connection is its own.)
+                    c.first_holder = maker(&msg, 1);
                     let s = sockets.get::<tcp::Socket>(c.handle);
                     let (rip, rport) = match s.remote_endpoint() {
                         Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => (u32::from_be_bytes(a.octets()), port),

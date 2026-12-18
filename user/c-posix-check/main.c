@@ -206,6 +206,15 @@ static int socket_child(const char *what, const char *arg)
 		close(c);
 		return 0;
 	}
+	if (!strcmp(what, "ownsock")) {
+		/* Sockets of its own, a listener and a datagram socket on port `arg`: says so
+		 * and waits to be ended, never closing them. */
+		struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(atoi(arg)) };
+		int l = socket(AF_INET, SOCK_STREAM, 0), d = socket(AF_INET, SOCK_DGRAM, 0);
+		int ok = bind(l, (struct sockaddr *)&at, sizeof at) == 0 && listen(l, 4) == 0 && bind(d, (struct sockaddr *)&at, sizeof at) == 0;
+		if (write(1, ok ? "L" : "x", 1) != 1) return 62;
+		for (;;) sleep(60);
+	}
 	if (!strcmp(what, "passdrop")) {
 		/* Leaves without receiving what was passed to it. */
 		return read(0, buf, 1) == 1 ? 0 : 61;
@@ -881,6 +890,30 @@ static void sockets(void)
 	close(pp[0]);
 
 	close(l);
+
+	/* A process ended without closing anything (SIGKILL: its C library never runs
+	 * again): netd is told by procd and closes the sockets it made, at once. */
+	int op[2];
+	struct sockaddr_in own = { .sin_family = AF_INET, .sin_port = htons(PORT + 7) };
+	ok = pipe(op) == 0;
+	pid_t owner = start("ownsock", "7107", -1, op[1]);
+	close(op[1]);
+	ok = ok && owner > 0 && read(op[0], &g, 1) == 1 && g == 'L';
+	int l2 = socket(AF_INET, SOCK_STREAM, 0), d2 = socket(AF_INET, SOCK_DGRAM, 0);
+	int busy = bind(l2, (struct sockaddr *)&own, sizeof own) == 0 && listen(l2, 4) == -1 && errno == EADDRINUSE;
+	int busy2 = bind(d2, (struct sockaddr *)&own, sizeof own) == -1 && errno == EADDRINUSE;
+	long k0 = ms_now(), took = -1;
+	kill(owner, SIGKILL);
+	finish(owner);
+	for (int i = 0; i < 100 && took < 0; i++) {
+		if (listen(l2, 4) == 0) took = ms_now() - k0;
+		else usleep(10000);
+	}
+	int freed2 = bind(d2, (struct sockaddr *)&own, sizeof own) == 0;
+	step("a killed process's own listener and datagram socket are closed by netd: their port can be taken again", ok && busy && busy2 && took >= 0 && freed2, "held before: %d %d; listening again %ld ms after the kill; datagram port free: %d (errno %d)", busy, busy2, took, freed2, errno);
+	close(l2);
+	close(d2);
+	close(op[0]);
 }
 
 /* `run c-app-check`: the archive the manifest carries, read-only at /app

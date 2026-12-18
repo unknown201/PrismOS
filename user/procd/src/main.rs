@@ -881,7 +881,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             if let Some(v) = internal_vif { vif_down(v); }
             for v in extra_vifs { vif_down(v); }
             if let Some(pid) = link_pid {
-                links::gone(pid);
+                links::gone(pid, false);
             }
             return Err(e);
         }
@@ -1746,6 +1746,13 @@ fn manifest_programs() -> Vec<String> {
     out
 }
 
+/// Whether a process is a native program on a network (its own interface, or the node's
+/// through `net`): netd is told when such a one ends. A Linux program's sockets are its
+/// linuxd's, which ends with it.
+fn has_net(p: &Proc) -> bool {
+    p.linuxd == 0 && (p.vif.is_some() || p.services.iter().any(|s| s == "net" || s.starts_with("vif")))
+}
+
 /// Kills a process of this node.
 fn kill_local(pid: u64) -> bool {
     let mut t = TABLE.lock();
@@ -1757,7 +1764,7 @@ fn kill_local(pid: u64) -> bool {
             if !p.quiet {
                 dprintln!("procd: {node}:{pid} {} killed", p.label);
             }
-            links::gone(pid);
+            links::gone(pid, has_net(p));
             notify_watchers(p);
             release_vif(p);
             core::mem::take(&mut p.group)
@@ -1780,7 +1787,7 @@ fn end_group(procs: &mut [Proc], group: &str, node: &str) {
         p.state = procd::STATE_KILLED;
         p.group.clear();
         dprintln!("procd: {node}:{} {} ended with its workload", p.pid, p.label);
-        links::gone(p.pid);
+        links::gone(p.pid, has_net(p));
         notify_watchers(p);
         release_vif(p);
     }
@@ -1894,7 +1901,7 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                 if !p.quiet {
                     dprintln!("procd: {node}:{} {} exited", p.pid, p.label);
                 }
-                links::gone(p.pid);
+                links::gone(p.pid, has_net(p));
                 notify_watchers(p);
                 release_vif(p);
                 if !p.group.is_empty() {
