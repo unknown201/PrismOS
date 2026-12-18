@@ -15,6 +15,9 @@ fn localhost_ip_frames_reflect_only_to_the_originating_mac() {
     frame[30] = 10;
     assert_eq!(outbound(&mut frame), Route::Drop);
     frame[26] = 10;
+    // 10.0.0.1 to itself is turned round (`to_itself`); to another address it goes out.
+    assert_eq!(outbound(&mut frame), Route::Reflect);
+    frame[33] = 2;
     assert_eq!(outbound(&mut frame), Route::Wire);
     frame[30] = 127;
     assert_eq!(outbound(&mut frame), Route::Drop);
