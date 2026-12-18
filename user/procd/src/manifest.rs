@@ -273,6 +273,14 @@ impl Manifest {
                                 c.services.push(alloc::format!("app={f}"));
                             }
                         }
+                        // Programs of its package that this component may become with
+                        // `execve` when it is its workload's first process (names,
+                        // separated by commas): they run with everything it was given.
+                        "exec" => {
+                            for f in parse_string(value).unwrap_or_default().split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                                c.services.push(alloc::format!("exec={f}"));
+                            }
+                        }
                         "app_digest" => {
                             let d = parse_string(value).unwrap_or_default();
                             if d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {

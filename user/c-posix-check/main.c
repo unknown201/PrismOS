@@ -246,13 +246,14 @@ static void forks(void)
 	int hidden = fcntl(ep[0], F_DUPFD_CLOEXEC, 50);
 	pid_t ex = fork();
 	if (ex == 0) {
-		char wfd[16], hfd[16];
+		char wfd[16], hfd[16], own[16];
+		snprintf(own, sizeof own, "%d", (int)getpid());
 		snprintf(wfd, sizeof wfd, "%d", ep[1]);
 		snprintf(hfd, sizeof hfd, "%d", hidden);
 		setenv("FORK_EXEC", "yes", 1);
 		execl("/bin/no-such-program", "no-such-program", (char *)NULL);
 		if (errno != ENOENT) _exit(98);
-		execl("/bin/c-sock-child", "c-sock-child", "execd", wfd, hfd, (char *)NULL);
+		execl("/bin/c-sock-child", "c-sock-child", "execd", wfd, hfd, own, (char *)NULL);
 		_exit(100 + errno);
 	}
 	close(ep[1]);
@@ -262,7 +263,7 @@ static void forks(void)
 	pid_t ew = ex > 0 ? waitpid(ex, &est, 0) : -1;
 	close(ep[0]);
 	close(hidden);
-	step("fork then exec: the new program has the arguments, the environment and the open pipe, not the close-on-exec descriptor; its exit status comes back under the forked id", ex > 0 && sn == 3 && !strcmp(said, "Eyc") && ew == ex && WIFEXITED(est) && WEXITSTATUS(est) == 7, "fork %d, said '%s' (%zd), waited %d, status %#x", (int)ex, said, sn, (int)ew, est);
+	step("fork then exec: the new program has the arguments, the environment, the open pipe and the same process id, not the close-on-exec descriptor; its exit status comes back", ex > 0 && sn == 4 && !strcmp(said, "Eycp") && ew == ex && WIFEXITED(est) && WEXITSTATUS(est) == 7, "fork %d, said '%s' (%zd), waited %d, status %#x", (int)ex, said, sn, (int)ew, est);
 
 	/* Signals within the tree: a child signals its parent, and a child its sibling. */
 	struct sigaction sa = { .sa_handler = fork_usr };
@@ -1723,11 +1724,51 @@ int main(int argc, char **argv)
 		puts(failed ? "c-posix-check: oom FAILED" : "c-posix-check: oom OK");
 		return failed != 0;
 	}
-	if (argc > 3 && !strcmp(argv[1], "execd")) {
+	if (argc > 4 && !strcmp(argv[1], "execd")) {
 		/* What a forked child of c-fork-check became (execl): says what it finds. */
 		const char *env = getenv("FORK_EXEC");
-		char say[3] = { 'E', env && !strcmp(env, "yes") ? 'y' : 'n', fcntl(atoi(argv[3]), F_GETFD) == -1 && errno == EBADF ? 'c' : 'o' };
-		return write(atoi(argv[2]), say, 3) == 3 ? 7 : 8;
+		char say[4] = { 'E', env && !strcmp(env, "yes") ? 'y' : 'n', fcntl(atoi(argv[3]), F_GETFD) == -1 && errno == EBADF ? 'c' : 'o', getpid() == atoi(argv[4]) ? 'p' : 'q' };
+		return write(atoi(argv[2]), say, 4) == 4 ? 7 : 8;
+	}
+	if (argc > 1 && !strcmp(argv[1], "execfirst")) {
+		/* `run c-exec-check`: the workload's first process listens, then becomes this
+		 * program again with other arguments (the one its manifest allows). */
+		struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(PORT + 20) };
+		int l = socket(AF_INET, SOCK_STREAM, 0);
+		int up = bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0;
+		char pid[16], fd[16];
+		snprintf(pid, sizeof pid, "%d", (int)getpid());
+		snprintf(fd, sizeof fd, "%d", l);
+		setenv("EXEC_FIRST", "kept", 1);
+		errno = 0;
+		execl("/bin/c-hello", "c-hello", (char *)NULL);
+		int refused = errno;
+		step("a workload's first process may only become a program its manifest names (EACCES for another)", up && refused == EACCES, "listening %d, errno %d", up, refused);
+		execl("/bin/c-posix-check", "c-posix-check", "execfirst2", pid, fd, (char *)NULL);
+		step("execve by the workload's first process", 0, "errno %d", errno);
+		puts("c-posix-check: exec FAILED");
+		return 1;
+	}
+	if (argc > 3 && !strcmp(argv[1], "execfirst2")) {
+		int l = atoi(argv[3]);
+		const char *env = getenv("EXEC_FIRST");
+		struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(PORT + 20), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		/* The listener it had still listens: a forked child connects to it. */
+		pid_t k = fork();
+		if (k == 0) {
+			int c = socket(AF_INET, SOCK_STREAM, 0);
+			char b = 0;
+			_exit(connect(c, (struct sockaddr *)&a, sizeof a) == 0 && read(c, &b, 1) == 1 && b == 'L' && getppid() == atoi(argv[2]) ? 0 : 1);
+		}
+		int c = accept(l, NULL, NULL), st = 0;
+		int said = c >= 0 && write(c, "L", 1) == 1;
+		close(c);
+		waitpid(k, &st, 0);
+		step("after execve the workload's first process has its id, its environment and its listening socket, and its tree goes on (a forked child connects and sees it as its parent)", getpid() == atoi(argv[2]) && env && !strcmp(env, "kept") && said && WIFEXITED(st) && WEXITSTATUS(st) == 0, "pid %d was %s, env %s, accepted %d, child status %#x", (int)getpid(), argv[2], env ? env : "(none)", said, st);
+		puts(failed ? "c-posix-check: exec FAILED" : "c-posix-check: exec OK");
+		/* (Stays, so that the log shows the workload was not started again.) */
+		sleep(4);
+		return failed != 0;
 	}
 	if (argc > 1 && !strcmp(argv[1], "fork")) {
 		forks();

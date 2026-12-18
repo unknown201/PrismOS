@@ -155,7 +155,7 @@ impl Shared {
     /// Run `f` on the header and the ring with the pipe's lock across its holders taken.
     /// The lock word is the holder's process id: procd frees it if that process dies.
     fn locked<T>(&self, f: impl FnOnce(&PipeHeader, &mut [u8]) -> T) -> T {
-        let (h, me) = (self.header(), crate::proc::pid() as u32);
+        let (h, me) = (self.header(), crate::proc::real() as u32);
         while h.lock.compare_exchange_weak(0, me, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             sys::yield_now();
         }
