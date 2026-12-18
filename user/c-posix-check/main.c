@@ -481,6 +481,16 @@ static int socket_child(const char *what, const char *arg)
 		if (recvfrom(u, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) != 4 || memcmp(buf, "ping", 4)) return 69;
 		return sendto(u, "pong", 4, 0, (struct sockaddr *)&from, fl) == 4 ? 0 : 70;
 	}
+	if (!strcmp(what, "udppeer")) {
+		/* Takes a connected datagram socket: it still has its peer (getpeername, and
+		 * send without an address reaches it). */
+		int u = -1;
+		struct sockaddr_in peer = {0};
+		socklen_t pl = sizeof peer;
+		if (recv_fds(0, buf, sizeof buf, &u, 1) != 1) return 67;
+		if (getpeername(u, (struct sockaddr *)&peer, &pl) || peer.sin_port != htons(PORT + 13) || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return 75;
+		return send(u, "peer", 4, 0) == 4 ? 0 : 76;
+	}
 	if (!strcmp(what, "inhacc") && listen(0, 16)) return 74;
 	if (!strcmp(what, "passacc") || !strcmp(what, "epacc") || !strcmp(what, "inhacc")) {
 		/* Waits at a listener with epoll, beside its siblings, and answers each
@@ -1270,6 +1280,22 @@ static void sockets(void)
 	close(uc);
 	close(sv[0]);
 	close(up[0]);
+
+	/* A connected datagram socket keeps its peer when it is passed. */
+	struct sockaddr_in pa = { .sin_family = AF_INET, .sin_port = htons(PORT + 13), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int pr = socket(AF_INET, SOCK_DGRAM, 0), pc = socket(AF_INET, SOCK_DGRAM, 0), psv[2];
+	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, psv) == 0 && bind(pr, (struct sockaddr *)&pa, sizeof pa) == 0 && connect(pc, (struct sockaddr *)&pa, sizeof pa) == 0;
+	pid_t pt = start("udppeer", "", psv[1], -1);
+	close(psv[1]);
+	ok = ok && send_fds(psv[0], "u", &pc, 1) == 1;
+	close(pc);
+	setsockopt(pr, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
+	char word[8] = "";
+	ssize_t pn = recv(pr, word, sizeof word, 0);
+	rs = finish(pt);
+	step("a connected datagram socket keeps its peer when it is passed: getpeername there, and send without an address arrives", ok && pn == 4 && !memcmp(word, "peer", 4) && rs == 0, "received %zd, child %d", pn, rs);
+	close(pr);
+	close(psv[0]);
 
 	/* A bound socket that does not listen yet goes to two processes, and each
 	 * listens on it: one listener, as on Linux, and both accept. */
