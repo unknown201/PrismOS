@@ -272,6 +272,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             proc_.fault_entry.store(a, core::sync::atomic::Ordering::Relaxed);
             ok(0)
         }
+        Syscall::FaultLast => {
+            if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            proc_.fault_last.store(a, core::sync::atomic::Ordering::Relaxed);
+            ok(0)
+        }
         Syscall::FaultStack => {
             if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
                 return Err(Error::InvalidArgument);
@@ -1249,6 +1256,7 @@ pub fn create_thread(
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fault_stack: core::sync::atomic::AtomicU64::new(0),
         in_fault: core::sync::atomic::AtomicBool::new(false),
+        fault_ended: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
         arriving: core::sync::atomic::AtomicBool::new(false),

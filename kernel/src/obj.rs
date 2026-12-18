@@ -429,6 +429,9 @@ pub struct Process {
     /// Where a native thread of this process goes when it faults (`FaultHandler`); 0: it
     /// is killed.
     pub fault_entry: AtomicU64,
+    /// Where such a thread goes when its fault cannot be handed over (`FaultLast`): code
+    /// of the program that ends the whole process. 0: the thread is killed alone.
+    pub fault_last: AtomicU64,
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
     /// The supervisor used instead while a thread runs on each CPU (index = CPU), so a
     /// syscall can be served on the CPU it was made on. `supervisor` covers the rest.
@@ -496,6 +499,7 @@ impl Process {
             next_thread_index: AtomicU32::new(0),
             free_thread_indices: Mutex::new(Vec::new()),
             fault_entry: AtomicU64::new(0),
+            fault_last: AtomicU64::new(0),
             supervisor: Mutex::new(None),
             supervisors: Mutex::new(Vec::new()),
             live_threads: AtomicU32::new(0),
@@ -689,6 +693,8 @@ pub struct Thread {
     /// in its program's fault handler now (a fault there kills it).
     pub fault_stack: AtomicU64,
     pub in_fault: core::sync::atomic::AtomicBool,
+    /// Sent to its process's `FaultLast` code already (a fault there kills it).
+    pub fault_ended: core::sync::atomic::AtomicBool,
     /// `CpuPin`: stays on its home CPU (never stolen or rehomed).
     pub pinned: core::sync::atomic::AtomicBool,
     /// Uptime (us) when an idle CPU last took this thread (`give_work`): a thread is

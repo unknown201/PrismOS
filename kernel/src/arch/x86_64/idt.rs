@@ -180,6 +180,7 @@ fn handle_exception(frame: &mut TrapFrame) {
     // faulting space's lock held.
     // A write to a present read-only page there is a copy-on-write fault (a page shared
     // with a clone since a fork): the kernel's too.
+    let mut no_memory = false;
     if let Some(addr) = cr2
         && addr < crate::mm::addrspace::USER_END
         && let Some(cur) = crate::sched::current()
@@ -216,6 +217,7 @@ fn handle_exception(frame: &mut TrapFrame) {
                     return;
                 }
             }
+            Fill::NoMemory => no_memory = true,
             _ => {}
         }
     }
@@ -232,6 +234,44 @@ fn handle_exception(frame: &mut TrapFrame) {
         && !cur.is_foreign()
         && crate::fault::deliver(&cur, frame, cr2.unwrap_or(0))
     {
+        return;
+    }
+    // A native program's fault that could not be handed to its handler (K10): with the
+    // thread killed alone the process lived on without it, holding what the thread had
+    // locked. A program that named code for this (`FaultLast`) is sent there instead, on
+    // no stack, and that code ends the whole process; procd sees it end without a word,
+    // which is a death by SIGKILL to its parent and to the restart rules.
+    if frame.from_user()
+        && let Some(cur) = crate::sched::current()
+        && !cur.is_foreign()
+        && let Some(p) = cur.process.as_ref()
+        && let last @ 1.. = p.fault_last.load(core::sync::atomic::Ordering::Relaxed)
+        && !cur.fault_ended.swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        // The page just below (or at) the stack pointer with no memory to fill it is a
+        // stack that cannot grow; the handler's frame would have gone there too.
+        let near_stack = cr2.is_some_and(|a| a.wrapping_add(8192) >= frame.rsp && a < frame.rsp.wrapping_add(4096));
+        let why = if no_memory && near_stack {
+            "out of memory growing a stack"
+        } else if no_memory {
+            "out of memory"
+        } else if cur.in_fault.load(core::sync::atomic::Ordering::Relaxed) {
+            "a fault inside its fault handler"
+        } else {
+            "the handler's frame could not be written on the thread's stack"
+        };
+        crate::kprintln!(
+            "{}: {} at rip={:#x} rsp={:#x} err={:#x}{}; the fault cannot be handed to the program ({}): the process ends",
+            crate::sched::current_name(),
+            name,
+            frame.rip,
+            frame.rsp,
+            frame.error_code,
+            cr2.map(|a| alloc::format!(" addr={a:#x}")).unwrap_or_default(),
+            why
+        );
+        frame.rip = last;
+        frame.rflags &= !(0x400 | 0x100);
         return;
     }
     if frame.from_user() {

@@ -203,6 +203,13 @@ pub enum Syscall {
     /// `FaultReturn` continues it. One interrupt is remembered a thread; it waits while
     /// the thread is inside its fault handler. A C library's signals are built on it.
     ThreadInterrupt = 100,
+    /// (address | 0): where a native thread of the calling process continues when its
+    /// fault cannot be handed to the fault handler: the handler's frame cannot be written
+    /// (the thread's stack cannot grow for want of memory, or is gone), or the fault is
+    /// inside the handler. The code there must need no stack and no register: it ends
+    /// the process (`ProcDestroy` on itself). The kernel says on the console why. With
+    /// none (0, the default) such a thread is killed alone, as before.
+    FaultLast = 101,
     /// Kernel counters for `top`: futex waits (rax), wakes (rdx), timeouts (rsi), threads
     /// parked in a futex wait now (r8), and a mask of CPUs whose inbox holds messages
     /// not yet drained (r9).
@@ -365,6 +372,7 @@ impl Syscall {
             98 => FaultStack,
             99 => FaultReturn,
             100 => ThreadInterrupt,
+            101 => FaultLast,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
