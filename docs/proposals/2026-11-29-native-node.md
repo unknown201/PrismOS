@@ -89,6 +89,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K7 | signals | `ThreadInterrupt(index)`: interrupt a native thread of the caller's own process, named by its index (no other process's thread can be named). One interrupt is remembered a thread (`Thread::interrupt_pending`, the flag linuxd's threads already had). It is taken in one of three places: a `FutexWait` the thread sleeps in ends with `Interrupted` (`futex::interrupt`); a `FutexWait` it is about to make returns `Interrupted` instead of sleeping (checked under the bucket lock the sender takes, so one of the two sees it); or, when the thread next returns to its own code from an interrupt (the timer's at the latest), it enters the process's fault handler as for a fault, with the vector `fault::INTERRUPT` and its registers and flags in the frame (`fault::check_interrupt`, called where linuxd's threads are checked). `FaultReturn` continues it, exactly as after a fault. Not taken while the thread is inside its fault handler; dropped if the process has none | only the kernel can stop a thread that is running its own code, and only the kernel can end, or refuse, a futex wait without a lost wake-up |
 | K8 | named semaphores | `FutexWait` takes a fourth argument, `shared`: the wait is keyed by the word's physical address instead of (process, address), the key Linux threads' shared futexes already had (`futex::key_for`). `FutexWake` already woke a word's waiters under both keys. A process can name such a word only if it maps the page, and native processes come to map the same page only where procd handed both the frame (a shared file mapping of one principal's file) | a wake from another process has to find the sleeper; before this a waiter on a semaphore shared between processes looked again every 2 ms |
 | K9 | Node (V8) | `ProcFlags::JIT_WX`: the one exception to K4. `MemMap` allows a mapping that is writable and executable at once, and skips the across-mappings check, only in a process with this flag; procd gives it (with `JIT`) from `jit = "write-execute"` in the manifest. Every other native process, `jit = true` ones included, is refused as before. A child has it only if its own manifest asks and its parent holds it (`link::INHERIT`, service word `jit-wx`). Decided by Josh on 2026-12-05 | V8 14 maps its code space read-write-execute and has no mode that flips protection; only the kernel can make an exception to a rule the kernel enforces |
+| K10 | out of memory | `Syscall::FaultLast` (101): a process names code of its own that needs no stack. A native thread whose fault cannot be handed to the program's fault handler (the handler's frame goes on the thread's stack, and that stack cannot grow for want of memory; or the fault is inside the handler) continues there, once, instead of being killed alone, and the code ends the whole process (`ProcDestroy` on itself). The kernel writes why on the console. One word a process and one flag a thread; nothing changes for a process that names none (system services, native programs without the C library) or for programs under linuxd. No new right: a process could always destroy itself. |
 | K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
@@ -3790,15 +3791,39 @@ Node test runner) sat idle for ten minutes afterwards with its timers never firi
 and the run had to be stopped. A process with a thread gone that way holds whatever
 that thread had locked.
 
-Two ways to close it, neither made here:
+Closed afterwards by K10 (1ab5b2a, with the C library's part in 9df699e), on the
+coordinator's yes to the first of the two ways that were offered:
 
-- Kernel: when a native thread's fault cannot be delivered and its program has a fault
-  handler, end the process, not the thread (what Linux does when SIGSEGV cannot be
-  delivered). A few lines in `idt.rs`; a kernel change, so it is asked for first.
-- Library only: every thread names a small committed fault stack
-  (`Syscall::FaultStack` exists and is unused by the C library); the handler ends the
-  program from there when the thread's own stack has no memory, and otherwise moves
-  back to it before a signal handler runs. More code, and the move needs care.
+- The kernel cannot end a process from inside a fault the way `ProcDestroy` does (that
+  call moves its caller from CPU to CPU by running the `syscall` instruction again).
+  So the ending stays where it was, in the process: a program names code that needs no
+  stack (`Syscall::FaultLast`), the kernel sends the thread there when the fault cannot
+  be handed over, and that code calls `ProcDestroy` on its own process. In the C
+  library it is nine lines of assembly (`__prism_fault_last`), named at start and again
+  in a forked child.
+- The kernel's line names the process, the fault and the cause: `c-posix-check:2: page
+  fault at rip=… rsp=… addr=…; the fault cannot be handed to the program (out of
+  memory growing a stack): the process ends`. The other causes it can name: "out of
+  memory", "a fault inside its fault handler", "the handler's frame could not be
+  written on the thread's stack".
+- procd is told nothing by the dying process, so to its parent and to the restart and
+  tree rules it ended by SIGKILL, as a process killed from outside does. Nothing is
+  closed or synced by the process itself (as for a kill); procd and netd close its
+  ends as for any process that is gone.
+- Whom it covers: programs on the C library (everything built with the SDK: C, C++,
+  Rust's std, Node), because they name the code. Not covered, and unchanged: system
+  services and native programs on prism-rt alone (their handler already ends the
+  process when it can be entered, and a thread of theirs that cannot enter it is
+  still killed alone), and programs under linuxd, whose faults never take this path.
+- A thread is sent there once: a fault in that code kills the thread as before.
+
+Test, in `c-oom-check` (64 MiB budget): a spawned process starts a second thread on a
+stack of address space only (1 GiB, `MAP_NORESERVE`) that calls itself until the next
+page cannot be had. Its parent must see it end by SIGKILL, a sibling process started
+before it must still answer on its pipes and end well, and 32 MiB must be there again
+afterwards; in the same boot `c-prefork-check` then runs as another workload.
+It passed in every one of 28 passes (14 boots), each with the kernel's line "out of
+memory growing a stack".
 
 ### The kernel's line "map: … is mapped already … nothing mapped"
 
@@ -3835,6 +3860,30 @@ Not run on this head: Node's full tests and cluster group, libuv's suite, libc-t
 `regress_linux.sh`, `test_app_install.py`, `test_pkg_faults.py`, `test_vlan.py`,
 `test_process_tree.py`; `c-sock-check` ran once, inside
 `regress_native.sh`).
+
+### Results on the head with K10
+
+On 9df699e (the kernel change 1ab5b2a and the C library's part), with the SDK, its
+checks, Node, libuv, the Rust checks, libc-test, Node's tests and the Python probe
+rebuilt; QEMU with WHPX, ports 5900, each once unless said:
+
+| Run | Result |
+|---|---|
+| `cargo test -p xtask --no-fail-fast` | pass, all 15 test files |
+| `tools/regress_native.sh` | all seven parts pass. `c-signal-check` in it (a fault with a handler and room to deliver reaches the handler: SIGSEGV and SIGFPE handlers, `sigaltstack`) passes at 2 and 4 CPUs, and its Ctrl-C part |
+| `c-oom-check`, five boots, then `c-prefork-check` in the same boot | the new step passes in all ten passes and `c-prefork-check` in all five boots. One pass of ten failed in the older step "four children use the budget up at once": the fourth child's start was refused by procd ("stack: OutOfMemory (memory budget)", EAGAIN) because the first three had the budget already |
+| `c-oom-check`, five more boots after the step was changed to accept a refused start (the last commit) | ten passes of ten |
+| `test_linux_loader.py --isolation` | pass |
+| Node's child-process group, four at a time | 122 tests: 70 ok, 44 FAIL, 3 TIMEOUT, 5 skip. The one that differs from fed12f5 is the killed-parent test itself, which this time ran beside the 80-process test and was starved with it ("Fatal process out of memory"); alone and in the run before it passes. No panic, no thread killed alone; K10 ended one starved Node process ("out of memory growing a stack") and the runner reached its end |
+
+The refused start had been seen once before, in a pass before K10 existed in the tree
+of that run's build (the check then printed no reason); it is the test's own race, about
+two passes in thirty.
+
+Not run on this head: Node's full tests and cluster group, libuv's suite, libc-test,
+the rest of `regress_linux.sh` (Python loader, stress, services, bun), the install,
+package-fault, VLAN and process-tree tests. After the last commit (a change to the
+test program only) just the five `c-oom-check` boots were run.
 
 ## Where the work stands (2026-11-30, third session)
 

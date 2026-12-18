@@ -1849,16 +1849,25 @@ int main(int argc, char **argv)
 		pid_t kids[4];
 		int ok = 1, status[4] = {0};
 		char name[2] = "a";
-		int unstarted = 0;
+		/* (A child whose start is refused for want of memory is as right as one that
+		 * gets NULL from malloc: the ones before it may have the budget already. It
+		 * happens about once in twenty runs, when the first is quick. The first two
+		 * must start.) */
+		int unstarted = 0, refused = 0;
 		for (int i = 0; i < 4; i++, name[0]++) {
 			kids[i] = start("oomchild", name, -1, -1);
-			if (kids[i] <= 0 && !unstarted) unstarted = errno;
+			if (kids[i] <= 0) {
+				if (!unstarted) unstarted = errno;
+				refused += i >= 2 && (errno == EAGAIN || errno == ENOMEM);
+			}
 		}
 		for (int i = 0; i < 4; i++) {
-			int waited = kids[i] > 0 && waitpid(kids[i], &status[i], 0) == kids[i];
+			if (kids[i] <= 0) continue;
+			int waited = waitpid(kids[i], &status[i], 0) == kids[i];
 			ok = ok && waited && WIFEXITED(status[i]) && WEXITSTATUS(status[i]) == 0;
 		}
-		step("four children use the budget up at once: malloc gives each NULL, none faults, and memory comes back", ok, "status %#x %#x %#x %#x, a start failed with errno %d", status[0], status[1], status[2], status[3], unstarted);
+		ok = ok && kids[0] > 0 && kids[1] > 0 && (kids[2] > 0) + (kids[3] > 0) + refused == 2;
+		step("four children use the budget up at once: malloc gives each NULL (or its start is refused), none faults, and memory comes back", ok, "status %#x %#x %#x %#x, %d refused at the start (errno %d)", status[0], status[1], status[2], status[3], refused, unstarted);
 		/* A thread whose stack cannot grow: its whole process ends, and nothing else. */
 		{
 			int in[2], out[2], st = 0, ist = 0;
