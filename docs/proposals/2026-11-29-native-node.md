@@ -3384,7 +3384,51 @@ somewhere.
 | `run c-sock-check` (with `run c-sock-peer` before it) | the cross-workload step above, and a connected datagram socket that keeps its peer when passed |
 | `run rust-std-check`, `run rust-tokio-check` | above |
 
-RESULTS7
+### Results on the seventh round's head (run 2026-12-18)
+
+Before the fork work, on 8c4b2dc with Node relinked: `tools/regress_linux.sh` in full
+(all pass but `stress` and `node-bun`, the known two), `test_vlan.py` 24 of 30 (the six
+Linux cases lacked their prepared file), Node's cluster tests 73 of 88,
+`test_process_tree.py`, `test_app_install.py`, `test_pkg_faults.py`, `run c-oom-check`,
+`run rust-std-check`: pass.
+
+At the end, once, on the code of 2e934d1 (Node relinked; libuv, the Rust checks,
+libc-test and the test volume rebuilt on it), QEMU with WHPX:
+
+| Run | Result | Before |
+|---|---|---|
+| `run c-fork-check`, `run c-oom-check`, `run rust-std-check`, `run rust-tokio-check` | pass | (new, pass, pass, new) |
+| `run libc-test` | **115 of 125** | 110 of 119 |
+| Node's tests, groups child-process, cluster and net, four at a time, 4 CPUs | 383 tests: **294 ok, 66 FAIL, 6 TIMEOUT, 17 skip** (child-process 70 of 121, net 152 of 174, cluster 72 of 88) | 293 in round five; child-process 70, net 153 in round six; cluster 73 earlier this round |
+| libuv's suite | 450 tests: **359 pass, 31 skip, 60 fail** (`poll_duplex` passes) | 359 / 31 / 60 |
+| `test_process_tree.py`, `test_app_install.py`, `test_pkg_faults.py` | pass | pass |
+| `test_vlan.py` (after its `prepare`) | **30 of 30** | 24 of 30 |
+| `tools/regress_native.sh` | first run: `c-spawn-check` failed on two steps that asserted the old rules (fork is ENOSYS; a plain grandchild cannot be signalled) and `c-signal-check` failed once on 2 CPUs (below). After the check was brought up to the new rules (the commit after 2e934d1): **all six parts pass** | all pass |
+| `tools/regress_linux.sh` | all pass but `stress` (stops after exitbusy) and `node-bun` (bun without `-cpu max`); `loader-python`, `isolation` and `stress` had to be run again on port base 5900 (below) | the same two, known |
+
+The Node run is not the full 1,959: only the three groups that use processes and
+sockets were run on the final head. The one cluster test that passed earlier in the
+round and not here (`test-cluster-port-reuse-between-workers`) ended with `spawn ENOMEM`
+while four tests ran at once and the workload's budget was at 0 KiB (the known kind of
+failure of a four-at-a-time run); not run again alone.
+
+Unexplained, or seen once:
+
+- `c-signal-check`, step "a thread asleep on a semaphore, or about to be: the handler
+  runs at once, 200 times": 1 of 200 late in one run on 2 CPUs. Four runs after it and
+  the 4-CPU run: 0 late. Not seen in earlier rounds; nothing in this round's change is
+  known to touch that path, and it was not looked into further.
+- tokio's `sleep(50 ms)` took 100 ms (above).
+- The general-protection fault inside V8's compiler from round six: not seen again
+  (this round's Node runs had four SIGSEGV lines, all with the library's out-of-memory
+  text).
+
+Ports: this worktree's tests moved to `PRISM_TEST_PORTS=5700` in this round (another
+thread's QEMU holds base 5500). At 5700 `tools/test_linux_loader.py` wants the serial
+port 20355, which is that other QEMU's serial port (14855 + 5500), so its three parts
+did not boot; they were run on base 5900. A base for this worktree has to be free for
+both tools: 5900 is, 5700 is not while that QEMU runs.
+
 
 ## Where the work stands (2026-11-30, third session)
 
