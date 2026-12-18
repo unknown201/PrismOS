@@ -96,7 +96,8 @@ struct Installed {
     version: String,
     kind: String,
     digest: String,
-    files: Vec<(String, Vec<u8>)>,
+    /// How many files it has (the files themselves are in the store, or nowhere).
+    files: usize,
 }
 
 struct State {
@@ -122,6 +123,8 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 /// Packages as nodes of the store (`store.rs`).
 mod store;
+/// A package streamed into the store (`stream.rs`).
+mod stream;
 /// Package groups and install manifests (`install.rs`).
 mod install;
 
@@ -152,17 +155,34 @@ fn tcp_call(label: u64, m: ipc::Message) -> Result<ipc::Reply, String> {
     m.call(NET).map_err(|e| alloc::format!("netd: {e:?}"))
 }
 
-/// GET `path` from the repository; returns the body.
+/// GET `path` from the repository; returns the body (an index, or a package small enough
+/// to hold: at most `MAX_BODY`).
 fn http_get(ip: u32, port: u16, host: &str, path: &str) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    http_stream(ip, port, host, path, MAX_BODY as u64, &mut |piece| {
+        body.extend_from_slice(piece);
+        Ok(())
+    })?;
+    Ok(body)
+}
+
+/// GET `path` from the repository and hand the body to `sink` piece by piece, as it
+/// arrives: nothing of it is kept here. At most `limit` bytes are taken (more is
+/// "response too large"); with a Content-Length the body must be exactly that long.
+/// Returns the body's length. The time limit is on silence, not on the whole transfer.
+fn http_stream(ip: u32, port: u16, host: &str, path: &str, limit: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<u64, String> {
     // One notification per fetch: a timer armed by an earlier attempt then signals a dead
     // object instead of the next fetch.
     let ntf = ipc::notification_create().map_err(|e| alloc::format!("{e:?}"))?;
-    let r = http_get_inner(ip, port, host, path, ntf);
+    let r = http_stream_inner(ip, port, host, path, ntf, limit, sink);
     let _ = cap::delete(ntf);
     r
 }
 
-fn http_get_inner(ip: u32, port: u16, host: &str, path: &str, ntf: CapSlot) -> Result<Vec<u8>, String> {
+/// The most an HTTP response's status line and headers may take.
+const MAX_HEAD: usize = 16 << 10;
+
+fn http_stream_inner(ip: u32, port: u16, host: &str, path: &str, ntf: CapSlot, limit: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<u64, String> {
     let r = tcp_call(net::TCP_CONNECT, ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64))?;
     if r.label() != 0 {
         return Err(match r.label() {
@@ -178,7 +198,7 @@ fn http_get_inner(ip: u32, port: u16, host: &str, path: &str, ntf: CapSlot) -> R
             return Err(String::from("subscribe failed"));
         }
         let request = alloc::format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: prismos-pkgd/0.1\r\nConnection: close\r\n\r\n");
-        let deadline = sys::uptime_ms() + FETCH_TIMEOUT_MS;
+        let mut deadline = sys::uptime_ms() + FETCH_TIMEOUT_MS;
         let _ = ipc::timer_set(ntf, FETCH_TIMEOUT_MS, BIT_TIMEOUT);
         let mut sent = 0;
         let req = request.as_bytes();
@@ -201,7 +221,11 @@ fn http_get_inner(ip: u32, port: u16, host: &str, path: &str, ntf: CapSlot) -> R
             }
             sent += n;
         }
-        let mut body: Vec<u8> = Vec::new();
+        // The status line and headers are kept until their end is seen; the body is not.
+        let mut head: Vec<u8> = Vec::new();
+        let mut content_length: Option<u64> = None;
+        let mut in_body = false;
+        let mut got = 0u64;
         let mut buf = [0u8; net::MAX_BYTES];
         loop {
             let r = tcp_call(net::TCP_RECV, ipc::Message::new(net::TCP_RECV).word(h))?;
@@ -210,39 +234,70 @@ fn http_get_inner(ip: u32, port: u16, host: &str, path: &str, ntf: CapSlot) -> R
             }
             let n = r.bytes_at(1, &mut buf);
             if n > 0 {
-                if body.len() + n > MAX_BODY {
-                    return Err(String::from("response too large"));
+                deadline = sys::uptime_ms() + FETCH_TIMEOUT_MS;
+                let mut piece = &buf[..n];
+                if !in_body {
+                    head.extend_from_slice(piece);
+                    let Some(end) = find(&head, b"\r\n\r\n") else {
+                        if head.len() > MAX_HEAD {
+                            return Err(String::from("malformed HTTP response (headers too long)"));
+                        }
+                        continue;
+                    };
+                    let text = core::str::from_utf8(&head[..end]).map_err(|_| "non-UTF-8 headers")?;
+                    let status: u32 = text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    if status != 200 {
+                        return Err(alloc::format!("HTTP {status} for {path}"));
+                    }
+                    content_length = text
+                        .lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse::<u64>().ok()))
+                        .flatten();
+                    if content_length.is_some_and(|cl| cl > limit) {
+                        return Err(String::from("response too large"));
+                    }
+                    in_body = true;
+                    let rest = head.split_off(end + 4);
+                    head = rest;
+                    piece = &[];
                 }
-                body.extend_from_slice(&buf[..n]);
+                // (What came with the headers' last piece is the body's first.)
+                let first = core::mem::take(&mut head);
+                for part in [first.as_slice(), piece] {
+                    // With a Content-Length nothing after it counts.
+                    let take = content_length.map_or(part.len() as u64, |cl| (cl - got).min(part.len() as u64)) as usize;
+                    if take == 0 {
+                        continue;
+                    }
+                    if got + take as u64 > limit {
+                        return Err(String::from("response too large"));
+                    }
+                    sink(&part[..take])?;
+                    got += take as u64;
+                }
                 continue;
             }
             if r.word(0) == net::TCP_FINISHED {
                 break;
             }
             let bits = ipc::wait(ntf).unwrap_or(0);
-            if bits & BIT_TIMEOUT != 0 || sys::uptime_ms() > deadline {
-                return Err(alloc::format!("timeout after {} bytes", body.len()));
+            if sys::uptime_ms() > deadline {
+                return Err(alloc::format!("timeout after {got} bytes"));
+            }
+            if bits & BIT_TIMEOUT != 0 {
+                // The timer of an earlier stretch: data came since, so wait again.
+                let _ = ipc::timer_set(ntf, deadline.saturating_sub(sys::uptime_ms()).max(1), BIT_TIMEOUT);
             }
         }
-        // Parse the status line and headers.
-        let hdr_end = find(&body, b"\r\n\r\n").ok_or("malformed HTTP response")?;
-        let head = core::str::from_utf8(&body[..hdr_end]).map_err(|_| "non-UTF-8 headers")?;
-        let status: u32 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        if status != 200 {
-            return Err(alloc::format!("HTTP {status} for {path}"));
+        if !in_body {
+            return Err(String::from("malformed HTTP response"));
         }
-        let content_length = head
-            .lines()
-            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse::<usize>().ok()))
-            .flatten();
-        let mut data = body.split_off(hdr_end + 4);
-        if let Some(cl) = content_length {
-            if data.len() < cl {
-                return Err(alloc::format!("short body: {} of {cl} bytes", data.len()));
-            }
-            data.truncate(cl);
+        if let Some(cl) = content_length
+            && got < cl
+        {
+            return Err(alloc::format!("short body: {got} of {cl} bytes"));
         }
-        Ok(data)
+        Ok(got)
     })();
     let _ = tcp_call(net::TCP_CLOSE, ipc::Message::new(net::TCP_CLOSE).word(h));
     result
@@ -324,8 +379,68 @@ fn hex(bytes: &[u8]) -> String {
 fn install(name: &str) -> Result<String, String> {
     let entries = refresh_index()?;
     let e = entries.iter().find(|e| e.name == name).ok_or_else(|| alloc::format!("{name}: not in the repository"))?.clone();
+    if streamed(&e) {
+        return install_streamed(&e);
+    }
     let (data, digest) = fetch(&e)?;
     apply(&e, data, &digest)
+}
+
+/// Whether a package goes from the repository into the store as it arrives (`stream.rs`),
+/// whatever its size. A kernel (written to the ESP) and a service (handed to init to be
+/// started in place) are needed whole in memory and keep the `MAX_BODY` limit; so does
+/// everything on a node without a store.
+fn streamed(e: &IndexEntry) -> bool {
+    e.kind != "kernel" && e.kind != "service" && STATE.lock().stored
+}
+
+/// Pages of this program's memory budget in use.
+fn pages_used() -> u64 {
+    mem::pool_info().map(|(left, all)| all.saturating_sub(left)).unwrap_or(0)
+}
+
+/// Download a package into the store piece by piece and install it when its digest
+/// matches the index (`stream.rs`).
+fn install_streamed(e: &IndexEntry) -> Result<String, String> {
+    let (ip, port) = STATE.lock().repo.ok_or("no repository")?;
+    let name = e.name.as_str();
+    // Installed already with this content: nothing to fetch.
+    let tag = alloc::format!("package:{name}");
+    let st = store::store();
+    if let Ok(Some(cur)) = st.installed(&tag)
+        && st.stat(cur).ok().and_then(|s| s.digest).is_some_and(|d| hex(&d) == e.digest)
+    {
+        dprintln!("pkgd: installed {} {} ({} bytes, {}.., already installed in the store)", e.name, e.version, e.size, &e.digest[..12]);
+        return Ok(alloc::format!("{} {} {}", e.name, e.version, e.digest));
+    }
+    let (before, started) = (pages_used(), sys::uptime_ms());
+    let mut most = before;
+    let mut pieces = 0u64;
+    let mut install = stream::Install::start(name, &e.version, &e.kind, e.size)?;
+    http_stream(ip, port, &ipv4_str(ip), &alloc::format!("/{}", e.file), e.size, &mut |piece| {
+        pieces += 1;
+        if pieces % 4096 == 0 {
+            most = most.max(pages_used());
+        }
+        install.feed(piece)
+    })?;
+    most = most.max(pages_used());
+    let held = install.held;
+    let (files, bytes) = install.finish(&e.digest)?;
+    let mut s = STATE.lock();
+    s.installed.retain(|i| i.name != name);
+    s.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: e.digest.clone(), files });
+    drop(s);
+    dprintln!("pkgd: installed {} {} ({bytes} bytes, {}.., stored)", e.name, e.version, &e.digest[..12]);
+    dprintln!(
+        "pkgd: {name}: streamed in {} ms, {files} file(s); pkgd's memory {} KiB before, {} KiB at most, {} KiB after; at most {} KiB of the package held at once",
+        sys::uptime_ms() - started,
+        before * 4,
+        most * 4,
+        pages_used() * 4,
+        held >> 10
+    );
+    Ok(alloc::format!("{} {} {}", e.name, e.version, e.digest))
 }
 
 /// Download and verify a package: (archive, digest).
@@ -360,7 +475,7 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
         }
         let mut st = STATE.lock();
         st.installed.retain(|i| i.name != name);
-        st.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: String::from(digest), files: Vec::new() });
+        st.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: String::from(digest), files: 0 });
         return Ok(alloc::format!("{} {} {} (written to the ESP; `svc reboot` to boot it)", e.name, e.version, digest));
     }
     // The archive and each of its files are nodes, the files at their place in the tree
@@ -390,7 +505,7 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
         version: e.version.clone(),
         kind: e.kind.clone(),
         digest: String::from(digest),
-        files,
+        files: files.len(),
     });
     dprintln!("pkgd: installed {} {} ({} bytes, {}.., {persisted})", e.name, e.version, data.len(), &digest[..12]);
     drop(st);
@@ -457,7 +572,7 @@ fn rollback(name: &str) -> Result<String, String> {
     let prev = store::rollback_package(name)?;
     let mut st = STATE.lock();
     st.installed.retain(|i| i.name != name);
-    let Some((version, kind, archive)) = prev else {
+    let Some((version, kind, digest, files, binary)) = prev else {
         drop(st);
         let mut out = alloc::format!("{name}: no previous version kept; removed, the boot image's copy is installed");
         if was_service && let Some(b) = ramdisk_file(name) {
@@ -465,9 +580,6 @@ fn rollback(name: &str) -> Result<String, String> {
         }
         return Ok(out);
     };
-    let files = unpack(&archive);
-    let digest = hex(blake3::hash(&archive).as_bytes());
-    let binary = files.iter().find(|(f, _)| f == name).map(|(_, d)| d.clone());
     st.installed.push(Installed { name: String::from(name), version: version.clone(), kind: kind.clone(), digest, files });
     drop(st);
     let mut out = alloc::format!("{name}: version {version} installed again");
@@ -530,7 +642,16 @@ fn update_all() -> Result<String, String> {
     // package like any other) drops the lease for a moment.
     let mut fetched = Vec::new();
     let mut failed = Vec::new();
+    let mut updated = Vec::new();
     for e in stale {
+        // A package that goes straight into the store restarts nothing: it is installed here.
+        if streamed(&e) {
+            match install_streamed(&e) {
+                Ok(_) => updated.push(e.name.clone()),
+                Err(err) => failed.push(alloc::format!("{}: {err}", e.name)),
+            }
+            continue;
+        }
         match fetch(&e) {
             Ok((data, digest)) => fetched.push((e, data, digest)),
             Err(err) => failed.push(alloc::format!("{}: {err}", e.name)),
@@ -538,7 +659,6 @@ fn update_all() -> Result<String, String> {
     }
     // Then apply: programs and manifests, then services, pkgd itself last.
     fetched.sort_by_key(|(e, _, _)| (e.kind == "service", e.name == "pkgd"));
-    let mut updated = Vec::new();
     let mut kernel = false;
     for (e, data, digest) in fetched {
         match apply(&e, data, &digest) {
@@ -627,14 +747,15 @@ fn main(_arg: u64) {
         let _ = ipc::Message::new(prism_abi::fabric::REGISTER).bytes(b"pkgd").cap(send_side).call(FABRIC);
     }
     // Persistent store: load what survived the last boot.
+    // (First what an install left that a restart interrupted: finished or deleted.)
+    stream::recover();
     match store::restore() {
         Ok(records) => {
             let mut s = STATE.lock();
             s.stored = true;
             for r in records {
-                let files = unpack(&r.archive);
-                dprintln!("pkgd: restored {} {} ({} files) from the store", r.name, r.version, files.len());
-                s.installed.push(Installed { name: r.name, version: r.version, kind: r.kind, digest: r.digest, files });
+                dprintln!("pkgd: restored {} {} ({} files) from the store", r.name, r.version, r.files);
+                s.installed.push(Installed { name: r.name, version: r.version, kind: r.kind, digest: r.digest, files: r.files });
             }
             let build = s.ramdisk_build.clone();
             drop(s);
@@ -791,7 +912,7 @@ fn serve(ep: CapSlot) -> ! {
                     None => String::from("repository: none\n"),
                 };
                 let stored = st.stored;
-                let installed: Vec<String> = st.installed.iter().map(|i| alloc::format!("{} {} {} {}.. ({} files)\n", i.name, i.version, i.kind, &i.digest[..12], i.files.len())).collect();
+                let installed: Vec<String> = st.installed.iter().map(|i| alloc::format!("{} {} {} {}.. ({} files)\n", i.name, i.version, i.kind, &i.digest[..12], i.files)).collect();
                 drop(st);
                 out.push_str(&if stored { alloc::format!("store: casd (CasFS), {}\n", store::summary()) } else { String::from("store: none (installs are RAM only)\n") });
                 for line in installed {
