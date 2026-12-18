@@ -59,6 +59,18 @@ struct Linked {
     root: u64,
     /// A first process's label (`program/component`).
     label: String,
+    /// Started as one that goes on after its parent (`link::SPAWN_DETACHED`): any
+    /// process of its tree may signal it. It ends with the tree like the others.
+    detached: bool,
+}
+
+impl Linked {
+    /// Whether `caller`, of the tree `tree`, may signal or end this process: its parent
+    /// may, and for a detached one every process of the same tree (a running one only:
+    /// an ended one is its parent's to wait for).
+    fn reached_by(&self, caller: u64, tree: u64) -> bool {
+        self.parent == caller || (self.detached && self.running && tree != 0 && self.pid != caller && if self.root == 0 { self.pid } else { self.root } == tree)
+    }
 }
 
 struct Pipe {
@@ -207,6 +219,11 @@ struct Links {
 static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0 });
 
 impl Links {
+    /// The first process of the tree `pid` is in (itself, if it is one); 0: not known.
+    fn tree_of(&self, pid: u64) -> u64 {
+        self.procs.iter().find(|p| p.pid == pid).map_or(0, |p| if p.root == 0 { p.pid } else { p.root })
+    }
+
     /// A lock went: whoever waited for one looks again.
     fn wake_lockers(&mut self) {
         for pid in core::mem::take(&mut self.lock_waiters) {
@@ -313,6 +330,7 @@ pub struct Start {
     /// both are on. Empty when the child is not on its parent's network.
     pub sockets: Vec<u64>,
     pub net: u64,
+    pub detached: bool,
 }
 
 /// A process is about to start with a link: its record, and the capabilities it gets
@@ -363,7 +381,7 @@ pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlo
     // (A parent that is not known any more cannot be: it asked for this child just now.)
     let root = l.procs.iter().find(|p| p.pid == parent && parent != 0).map_or(parent, |p| if p.root != 0 { p.root } else { p.pid });
     let label = if root == 0 { String::from(label) } else { String::new() };
-    l.procs.push(Linked { pid, parent, ntf, running: true, status: None, signals: 0, sockets, root, label });
+    l.procs.push(Linked { pid, parent, ntf, running: true, status: None, signals: 0, sockets, root, label, detached: child.is_some_and(|s| s.detached) });
     Ok(grants)
 }
 
@@ -486,7 +504,7 @@ fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
     out
 }
 
-fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<CapSlot>) -> Result<u64, (u64, String)> {
+fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<CapSlot>, detached: bool) -> Result<u64, (u64, String)> {
     // Who asks, from procd's own table: nothing the caller says about itself is used.
     let parent = {
         let t = crate::TABLE.lock();
@@ -529,7 +547,7 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
     // On its parent's network (the same interface, or both on the node's outbound
     // address) the child may hold the sockets its parent offered.
     let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
-    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0) };
+    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached };
     // The console the parent handed over (its own); the spawn takes this copy and drops it.
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
@@ -561,12 +579,13 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 }
             }
             link::SPAWN => {
-                let n = (words[0] as usize).min(link::SPAWN_PIPES);
+                let (count, detached) = ((words[0] & !link::SPAWN_DETACHED) as usize, words[0] & link::SPAWN_DETACHED != 0);
+                let n = count.min(link::SPAWN_PIPES);
                 let pipes: Vec<(u64, u64)> = (0..n).map(|i| msg.word(1 + i)).map(|w| (w & 0xffff_ffff, w >> 32)).collect();
                 let len = msg.bytes_at(1 + n, &mut scratch);
                 let program = core::str::from_utf8(&scratch[..len]).unwrap_or("").to_string();
                 match caps.first() {
-                    Some(&block) if words[0] as usize <= link::SPAWN_PIPES => match spawn(caller, &program, pipes, block, caps.get(1).copied()) {
+                    Some(&block) if count <= link::SPAWN_PIPES => match spawn(caller, &program, pipes, block, caps.get(1).copied(), detached) {
                         Ok(pid) => ipc::Message::new(0).word(pid),
                         Err((errno, why)) => {
                             dprintln!("procd: {caller} could not start {program}: {why}");
@@ -599,7 +618,8 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 let child = {
                     let mut l = LINKS.lock();
                     // (Signal 0 only asks whether the child is there.)
-                    l.procs.iter_mut().find(|p| p.pid == words[0] && p.parent == caller).map(|p| {
+                    let tree = l.tree_of(caller);
+                    l.procs.iter_mut().find(|p| p.pid == words[0] && p.reached_by(caller, tree)).map(|p| {
                         if p.running && words[1] != 0 {
                             p.status.get_or_insert(words[1] & 0x7f);
                         }
@@ -618,7 +638,8 @@ pub extern "C" fn serve(_arg: u64) -> ! {
             }
             link::SIGNAL => {
                 let mut l = LINKS.lock();
-                match l.procs.iter_mut().find(|p| p.pid == words[0] && p.parent == caller) {
+                let tree = l.tree_of(caller);
+                match l.procs.iter_mut().find(|p| p.pid == words[0] && p.reached_by(caller, tree)) {
                     Some(p) if (1..=64).contains(&words[1]) => {
                         if p.running {
                             p.signals |= 1 << (words[1] - 1);
@@ -677,7 +698,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     link::PASS_PIPE_WRITE => l.held(w[1], caller) & link::END_WRITE != 0,
                     link::PASS_PAIR => w[1] != w[2] && l.held(w[1], caller) & link::END_READ != 0 && l.held(w[2], caller) & link::END_WRITE != 0,
                     link::PASS_TCP => net.is_some(),
-                    link::PASS_CONSOLE | link::PASS_NULL | link::PASS_FILE => true,
+                    link::PASS_CONSOLE | link::PASS_NULL | link::PASS_FILE | link::PASS_TCP_NEW => true,
                     _ => false,
                 };
                 if n == 0 || n > link::PASS_MAX || badge.is_none() || l.held(words[0], caller) & link::END_WRITE == 0 || !items.iter().all(|w| mine(&l, w)) {
@@ -751,7 +772,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                                 }
                                 l.drop_pass(&pass);
                             }
-                            link::PASS_CONSOLE | link::PASS_NULL | link::PASS_FILE if same => {}
+                            link::PASS_CONSOLE | link::PASS_NULL | link::PASS_FILE | link::PASS_TCP_NEW if same => {}
                             _ => {
                                 l.drop_pass(&pass);
                                 w[0] = link::PASS_LOST;

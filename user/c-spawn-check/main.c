@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <prism/spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +90,25 @@ static int child(int argc, char **argv)
 	if (!strcmp(what, "sleep")) {
 		write_all(1, "up", 2);
 		for (;;) sleep(1);
+	}
+	if (!strcmp(what, "hold")) {
+		for (;;) sleep(1);
+	}
+	if (!strcmp(what, "middle")) {
+		/* Starts a detached child and a plain one, says their ids and leaves. */
+		posix_spawnattr_t at;
+		pid_t detached = -1, plain = -1;
+		char *args[] = { "c-spawn-check", "hold", NULL };
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+		posix_spawnattr_init(&at);
+		prism_spawnattr_setdetached(&at, 1);
+		int e = posix_spawn(&detached, "c-spawn-check", &fa, &at, args, environ);
+		int e2 = posix_spawn(&plain, "c-spawn-check", &fa, NULL, args, environ);
+		printf("%d %d\n", e ? -e : detached, e2 ? -e2 : plain);
+		fflush(stdout);
+		return 0;
 	}
 	if (!strcmp(what, "pair")) {
 		/* An end of a socket pair at descriptor 4: answer each message. */
@@ -364,6 +384,43 @@ int main(int argc, char **argv)
 		status = finish(pid);
 		step("a running child is not waited for with WNOHANG; kill(SIGKILL) ends it; its pipe ends", up && running && killed && ended && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && !WIFEXITED(status), "status %#x", status);
 		step("it is gone: kill and waitpid of it fail; so does kill of a process that is not a child", kill(pid, SIGKILL) == -1 && errno == ESRCH && waitpid(pid, &status, 0) == -1 && errno == ECHILD && kill(getppid() + 100000, SIGTERM) == -1, "");
+	}
+
+	/* A detached child. */
+	{
+		int out[2], status = 0, d = -1, p = -1;
+		char line[64] = "";
+		pipe(out);
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+		posix_spawn_file_actions_addclose(&fa, out[0]);
+		pid_t pid = start(&fa, "c-spawn-check", (char *[]){ "c-spawn-check", "middle", NULL }, environ);
+		posix_spawn_file_actions_destroy(&fa);
+		close(out[1]);
+		/* (One line; the two that go on hold the pipe's other end too.) */
+		if (read(out[0], line, sizeof line - 1) < 0) line[0] = 0;
+		close(out[0]);
+		status = finish(pid);
+		sscanf(line, "%d %d", &d, &p);
+		/* Both go on after the process that started them. The detached one can be
+		 * reached from here, its parent being gone; the plain one is nobody's. */
+		int there = d > 0 && kill(d, 0) == 0;
+		int plain = p > 0 && kill(p, 0) == -1 && errno == ESRCH;
+		int sent = d > 0 && kill(d, SIGTERM) == 0, left = 0;
+		for (int i = 0; i < 200 && !left; i++) {
+			left = kill(d, 0) == -1 && errno == ESRCH;
+			if (!left) usleep(10000);
+		}
+		step("a detached child goes on after its parent and takes a signal from another process of its tree; a plain grandchild takes none", pid > 0 && WIFEXITED(status) && there && plain && sent && left, "ids %d %d, status %#x, there %d, plain %d, sent %d, left %d", d, p, status, there, plain, sent, left);
+		/* (The plain one ends with this program: a tree ends with its first process,
+		 * and so would the detached one have.) */
+		posix_spawnattr_t at;
+		posix_spawnattr_init(&at);
+		posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID);
+		pid_t none = -1;
+		int e = posix_spawn(&none, "c-spawn-check", NULL, &at, (char *[]){ "c-spawn-check", "exit", "0", NULL }, environ);
+		step("there are no sessions: a child in a new one is refused (ENOSYS)", e == ENOSYS, "%d", e);
 	}
 
 	/* What a child may not be given. */

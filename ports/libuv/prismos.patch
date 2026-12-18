@@ -94,21 +94,22 @@ index 80fe41f..e70e259 100644
  #endif
  
 diff --git a/src/unix/process.c b/src/unix/process.c
-index 539e7d9..55c5031 100644
+index 539e7d9..885e1b6 100644
 --- a/src/unix/process.c
 +++ b/src/unix/process.c
-@@ -55,6 +55,10 @@
+@@ -55,6 +55,11 @@
  extern char **environ;
  #endif
  
 +#if defined(__prismos__)
 +# include <spawn.h>
++# include <prism/spawn.h>
 +#endif
 +
  #if defined(__linux__) || \
      defined(__GNU__)
  # include <grp.h>
-@@ -816,6 +820,118 @@ error:
+@@ -816,6 +821,122 @@ error:
  }
  #endif
  
@@ -117,7 +118,9 @@ index 539e7d9..55c5031 100644
 + * carries the file actions out before main and then closes what is close-on-exec, so
 + * the parent needs no pipe to learn that the program has started: posix_spawn returns
 + * when it has, or with the reason it could not. No users or groups exist to switch to (EPERM, as to a
-+ * user who may not) and no child can leave its tree (detached: ENOTSUP). */
++ * user who may not). A detached child is marked as one that goes on after this process,
++ * which others of the tree may then signal; there is no session for it to lead, and it
++ * ends with the workload all the same (<prism/spawn.h>). */
 +static int uv__spawn_prismos(const uv_process_options_t* options,
 +                             int stdio_count,
 +                             int (*pipes)[2],
@@ -131,8 +134,8 @@ index 539e7d9..55c5031 100644
 +  int err;
 +  int fd;
 +
-+  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID | UV_PROCESS_DETACHED))
-+    return (options->flags & UV_PROCESS_DETACHED) ? UV_ENOTSUP : UV_EPERM;
++  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID))
++    return UV_EPERM;
 +
 +  err = posix_spawnattr_init(&attrs);
 +  if (err != 0)
@@ -153,6 +156,8 @@ index 539e7d9..55c5031 100644
 +  if (err == 0)
 +    err = posix_spawnattr_setflags(&attrs,
 +                                   POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
++  if (err == 0 && (options->flags & UV_PROCESS_DETACHED))
++    err = prism_spawnattr_setdetached(&attrs, 1);
 +  if (err == 0 && options->cwd != NULL)
 +    err = posix_spawn_file_actions_addchdir_np(&actions, options->cwd);
 +  if (err != 0)
@@ -227,7 +232,7 @@ index 539e7d9..55c5031 100644
  static int uv__spawn_and_init_child_fork(const uv_process_options_t* options,
                                           int stdio_count,
                                           int (*pipes)[2],
-@@ -869,6 +985,12 @@ static int uv__spawn_and_init_child(
+@@ -869,6 +990,12 @@ static int uv__spawn_and_init_child(
    int exec_errorno;
    ssize_t r;
  

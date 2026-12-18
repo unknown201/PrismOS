@@ -203,6 +203,7 @@ pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PAS
                     let (port, addr) = listener.unwrap_or((0, 0));
                     [link::PASS_TCP, handle, 0, flags, (listener.is_some() as u64) << 16 | port as u64, addr as u64]
                 }
+                Kind::Net(Sock::Fresh { port, addr }) => [link::PASS_TCP_NEW, 0, 0, flags, *port as u64, *addr as u64],
                 Kind::Net(Sock::Local(Obj::PipeRead(p))) => [link::PASS_PIPE_READ, share_pipe(p)?, 0, flags, 0, 0],
                 Kind::Net(Sock::Local(Obj::PipeWrite(p))) => [link::PASS_PIPE_WRITE, share_pipe(p)?, 0, flags, 0, 0],
                 Kind::Net(Sock::Local(Obj::Pair { rx, tx })) => [link::PASS_PAIR, share_pipe(rx)?, share_pipe(tx)?, flags, 0, 0],
@@ -251,6 +252,7 @@ pub(crate) fn take(id: u64, upto: u32) -> Option<Option<Arc<Mutex<Desc>>>> {
     let kind = match w[0] {
         link::PASS_CONSOLE => Some(Kind::Console),
         link::PASS_NULL => Some(Kind::Null),
+        link::PASS_TCP_NEW => Some(Kind::Net(Sock::Fresh { port: w[4] as u16, addr: w[5] as u32 })),
         link::PASS_FILE => return Some(Files::open_node(w[4], w[3] as i64, w[5]).ok()),
         link::PASS_TCP => Some(Kind::Net(crate::net::inherited(w[1], (w[4] >> 16 != 0).then_some((w[4] as u16, w[5] as u32))))),
         link::PASS_PIPE_READ => pipe(w[1], link::END_READ).map(|p| Kind::Net(Sock::Local(Obj::PipeRead(p)))),
@@ -354,6 +356,8 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
         dprintln!("prism-posix: posix_spawn needs `spawn` among the program's services (its manifest)");
         return Err(ENOSYS);
     }
+    // (posix_spawn.c: above the count of actions, whether the child is a detached one.)
+    let (count, detached) = (count & 0xffff_ffff, count >> 32 & 1 != 0);
     // SAFETY: the caller's contract.
     let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
     let program = path.rsplit('/').next().unwrap_or(path);
@@ -471,7 +475,7 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
         }
         let _ = ask(offer);
     }
-    let mut m = ipc::Message::new(link::SPAWN).word(handed.len() as u64);
+    let mut m = ipc::Message::new(link::SPAWN).word(handed.len() as u64 | if detached { link::SPAWN_DETACHED } else { 0 });
     for (id, ends) in &handed {
         m = m.word(id | ends << 32);
     }

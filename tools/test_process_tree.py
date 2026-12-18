@@ -4,12 +4,14 @@
     python tools/test_process_tree.py
 
 The service `tree-svc` (tools/fixtures/tree-hold.c, built here with the SDK's compiler)
-starts a child that leaves on SIGTERM and one that ignores it, which starts a grandchild
-that ignores it too. The test starts the service, stops it, starts it again at once
+starts a child that leaves on SIGTERM, a detached child that does the same, and one that
+ignores it, which starts a grandchild that ignores it too. The test starts the service, stops it, starts it again at once
 (within the two seconds procd gives a tree to leave), stops it, waits four seconds and
 asks for `ps`. It passes when
 
 - the child that takes SIGTERM said so both times (the tree is asked before it is ended),
+- so did the detached child (detached means it goes on after its parent's process, not
+  after its workload),
 - procd ended the two stubborn processes of the first run before the second run's
   processes started, and
 - no `tree-hold` process is left at the end.
@@ -74,6 +76,7 @@ def main():
     for l in failed:
         print('  ' + l[:300])
     polite = log.count('tree-hold: polite child left on SIGTERM')
+    detached = log.count('tree-hold: detached child left on SIGTERM')
     holding = [m.start() for m in re.finditer(r'tree-hold: grandchild holding', log)]
     early = [m.start() for m in re.finditer(r'procd: \d+ of the earlier run of \S+ ended before the new one starts', log)]
     # The two stubborn processes of the first run, ended between the two runs' lines.
@@ -81,8 +84,8 @@ def main():
     # What `ps` listed last: no process of the test may be in it.
     last = log[log.rfind('PROGRAM '):]
     left = len(re.findall(r'^tree-hold\b', last, re.M))
-    print(f'  left on SIGTERM: {polite} of 2; ended before the second run: {"2 of 2" if between else "not both"}; tree-hold processes at the end: {left}')
-    ok = not failed and ran.returncode == 0 and polite == 2 and between and left == 0 and 'PROGRAM ' in last
+    print(f'  left on SIGTERM: {polite} of 2, the detached child {detached} of 2; ended before the second run: {"2 of 2" if between else "not both"}; tree-hold processes at the end: {left}')
+    ok = not failed and ran.returncode == 0 and polite == 2 and detached == 2 and between and left == 0 and 'PROGRAM ' in last
     print(f'process tree: {"PASS" if ok else "FAIL"} (serial log: {keep})')
     sys.exit(0 if ok else 1)
 

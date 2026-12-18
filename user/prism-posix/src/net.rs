@@ -1620,8 +1620,9 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     d.kind = Kind::Net(Sock::Local(Obj::Listener(listener)));
                     return Ok(0);
                 }
-                // Listening again changes nothing.
-                Kind::Net(Sock::Local(Obj::Listener(_))) => return Ok(0),
+                // Listening again changes nothing (so does a process that was passed a
+                // listening socket and listens on it, as Node's `server.listen(handle)`).
+                Kind::Net(Sock::Local(Obj::Listener(_))) | Kind::Net(Sock::Listener { .. }) => return Ok(0),
                 // Not bound: there is no name to listen at.
                 Kind::Net(Sock::Unix(None)) => return Err(EINVAL),
                 _ => {}

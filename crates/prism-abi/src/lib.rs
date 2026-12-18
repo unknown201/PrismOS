@@ -714,7 +714,11 @@ pub mod link {
     /// the start block (a frame the child's C library reads: arguments, environment,
     /// descriptors), cap[1] = the console for the child (the caller's own; without one the
     /// child gets the node's). Reply: data[0] = the child's process id.
+    /// `SPAWN_DETACHED` in data[0] marks the child as one that goes on after its parent:
+    /// `KILL` and `SIGNAL` of it are open to every process of its tree. It ends with the
+    /// tree like any other.
     pub const SPAWN: u64 = 2;
+    pub const SPAWN_DETACHED: u64 = 1 << 32;
     /// The caller ends: data[0] = its wait status (`exit code << 8`, or the signal that
     /// ended it). Kept for its parent's `WAIT`.
     pub const EXIT: u64 = 3;
@@ -723,7 +727,8 @@ pub mod link {
     /// killed: the signal's number); the child is forgotten. Label 2: none has ended yet.
     /// Label 1 with ECHILD: no such child.
     pub const WAIT: u64 = 4;
-    /// End a child: data[0] = its process id, data[1] = the signal to report as its end.
+    /// End a child, or a detached process of the caller's tree: data[0] = its process
+    /// id, data[1] = the signal to report as its end.
     pub const KILL: u64 = 5;
     /// Share a pipe with children to come: cap[0] = its frame (`PIPE_PAGES` pages, a
     /// `PipeHeader` first), data[0] = the ends the caller holds. procd keeps the header's
@@ -747,7 +752,8 @@ pub mod link {
     /// The most sockets one `SPAWN` hands over.
     pub const SPAWN_SOCKETS: usize = 64;
 
-    /// A signal for a child: data[0] = its process id, data[1] = the signal. The child's
+    /// A signal for a child, or for a detached process of the caller's tree: data[0] =
+    /// its process id, data[1] = the signal. The child's
     /// C library takes it with `SIGNALS` and acts on it (its handler, or the default).
     pub const SIGNAL: u64 = 9;
     /// Reply: data[0] = the signals sent to the caller since it last asked, bit `n - 1`
@@ -845,6 +851,10 @@ pub mod link {
     pub const PASS_CONSOLE: u64 = 4;
     pub const PASS_NULL: u64 = 5;
     pub const PASS_FILE: u64 = 6;
+    /// A TCP socket that neither listens nor is connected: nothing of it is at netd yet,
+    /// only the address it was bound to (words 4 and 5: port, address). The taker gets a
+    /// socket bound the same way; each listens for itself.
+    pub const PASS_TCP_NEW: u64 = 7;
     pub const PASS_LOST: u64 = u64::MAX;
     pub const LOCK_UNLOCK: u64 = 0;
     pub const LOCK_SHARED: u64 = 1;
