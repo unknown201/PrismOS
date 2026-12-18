@@ -266,8 +266,22 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
     }
     let ntf = ipc::notification_create().map_err(|_| ENOMEM)?;
     let me = maker();
-    for (_, source, ..) in items.iter() {
+    // A listener may have several waiters (the workers of a server that forked, threads
+    // in `accept`): a subscription is one a socket, so each waits with a watch set of
+    // its own for the call, of which netd wakes one in turn for a connection.
+    let mut sets: Vec<u64> = Vec::new();
+    for (desc, source, ..) in items.iter() {
         match source {
+            Source::Tcp(h) if matches!(desc.lock().kind, Kind::Net(Sock::Listener { .. })) => {
+                match call(ipc::Message::new(n::TCP_WATCH).word(BIT_SOCKET).cap(ntf)).ok().filter(|r| r.label() == 0).map(|r| r.word(0)) {
+                    Some(set) => {
+                        let _ = call(ipc::Message::new(n::TCP_WATCH_ADD).word(set).word(*h));
+                        sets.push(set);
+                    }
+                    // (The network has no set left: alone at the listener this is as good.)
+                    None => drop(call(ipc::Message::new(n::TCP_SUBSCRIBE).word(*h).word(BIT_SOCKET).cap(ntf))),
+                }
+            }
             Source::Tcp(h) => drop(call(ipc::Message::new(n::TCP_SUBSCRIBE).word(*h).word(BIT_SOCKET).cap(ntf))),
             Source::Udp(h) => drop(call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).word(me).cap(ntf))),
             Source::Local(o) => o.watch(ntf),
@@ -301,6 +315,9 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
         }
         let _ = ipc::wait(ntf);
     };
+    for set in sets {
+        let _ = call(ipc::Message::new(n::TCP_WATCH_CLOSE).word(set));
+    }
     // Each goes back to the epoll instance it is in.
     for (desc, source, ..) in items.iter() {
         let back = desc.lock().epoll.as_ref().and_then(|w| w.upgrade());

@@ -881,6 +881,8 @@ pub mod link {
     pub const SEG_DROP: u64 = 31;
     pub const SEG_CREATE: u64 = 1;
     pub const SEG_EXCLUSIVE: u64 = 2;
+    /// The new segment is a semaphore set (`SemSet`, one page): procd keeps it mapped.
+    pub const SEG_SEM: u64 = 4;
     pub const SEG_MAX: usize = 256;
     /// A System V semaphore set: a one-page segment that starts with this (the C library
     /// keeps it; procd reads it when a process ends, to give back what the process took
