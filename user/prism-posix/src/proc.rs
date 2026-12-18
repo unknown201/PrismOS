@@ -79,14 +79,21 @@ pub(crate) fn ask(m: ipc::Message) -> Result<ipc::Reply, i64> {
 }
 
 /// (Asked once; a forked child asks again: it is another process.)
-static IDS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static IDS: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
 
-fn ids() -> (u64, u64) {
+fn ids() -> (u64, u64, u64) {
     *IDS.lock().get_or_insert_with(|| match ask(ipc::Message::new(link::WHOAMI)) {
-        Ok(r) => (r.word(0), r.word(1)),
+        Ok(r) => (r.word(0), r.word(1), r.word(2)),
         // A program procd did not link: the one process it knows of is itself.
-        Err(_) => (1, 0),
+        Err(_) => (1, 0, 1),
     })
+}
+
+/// This process as procd and netd name it. `pid` is the same number unless this program
+/// took another's place (`execve`): then `pid` is the id that one had, which its parent
+/// and the others go on using, and this is the process's own.
+pub fn real() -> u64 {
+    ids().2
 }
 
 /// This process's id (procd's on this node), 1 for a program without a link.

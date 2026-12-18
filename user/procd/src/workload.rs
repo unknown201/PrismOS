@@ -417,6 +417,22 @@ fn row_ids(s: &Cluster, name: &str) -> Vec<u64> {
     s.find(&alloc::format!("workload:{name} backup-copy")).unwrap_or_default()
 }
 
+/// A workload's first process became another program (`link::EXEC`): the instance is
+/// the new process, on the same node.
+pub fn became(label: &str, node: &str, pid: u64, new_pid: u64) {
+    let name = label.split('/').next().unwrap_or(label);
+    for e in STARTED.lock().iter_mut().filter(|e| e.0 == name && e.1 == node && e.2 == pid) {
+        e.2 = new_pid;
+    }
+    let s = store();
+    for id in row_ids(&s, name) {
+        if attr(&s, id, "instance") == alloc::format!("{node} {pid}") {
+            let _ = s.set_attr(id, "instance", alloc::format!("{node} {new_pid}").as_bytes());
+            note(&s, id, &alloc::format!("{} s: its process became another program (pid {new_pid})", sys::uptime_ms() / 1000));
+        }
+    }
+}
+
 /// A workload's instance moved (live): its row names the new one.
 pub fn moved(label: &str, from: &str, pid: u64, to: &str, new_pid: u64, pause_ms: u64) {
     let name = label.split('/').next().unwrap_or(label);

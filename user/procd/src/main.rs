@@ -1755,6 +1755,40 @@ fn has_net(p: &Proc) -> bool {
     p.linuxd == 0 && (p.vif.is_some() || p.services.iter().any(|s| s == "net" || s.starts_with("vif")))
 }
 
+/// `link::EXEC` by a tree's first process: `new`, started with `old`'s label, services
+/// and budget, is the workload's process from here on (its group, its watchers, its
+/// history, its row); `old` goes without being an end of the workload.
+pub(crate) fn replaced_local(old: u64, new: u64) {
+    let (label, node) = {
+        let mut t = TABLE.lock();
+        let node = t.node.clone();
+        let Some(at) = t.procs.iter().position(|p| p.pid == old && p.state == procd::STATE_RUNNING) else { return };
+        let p = &mut t.procs[at];
+        // Marked before it is destroyed: the reaper must not report an exit.
+        p.state = procd::STATE_MOVED;
+        let (group, watchers, mut history, address, reason, movable, label) = (core::mem::take(&mut p.group), core::mem::take(&mut p.watchers), p.history.clone(), p.address.clone(), p.reason.clone(), p.movable, p.label.clone());
+        history.push(alloc::format!("became another program (exec), pid {new}"));
+        if let Some(n) = t.procs.iter_mut().find(|p| p.pid == new) {
+            (n.group, n.watchers, n.history, n.address, n.reason) = (group, watchers, history, address, reason);
+            // (A linked process stays where it is.)
+            let _ = movable;
+        }
+        (label, node)
+    };
+    workload::became(&label, &node, old, new);
+    let mut t = TABLE.lock();
+    if let Some(p) = t.procs.iter_mut().find(|p| p.pid == old) {
+        let _ = thread::process_destroy(p.cap);
+        p.image = None;
+        p.reason = alloc::format!("became {node}:{new} (exec)");
+        if !p.quiet {
+            dprintln!("procd: {node}:{old} {} became pid {new} (exec)", p.label);
+        }
+        links::gone(old, has_net(p));
+        release_vif(p);
+    }
+}
+
 /// Kills a process of this node.
 fn kill_local(pid: u64) -> bool {
     let mut t = TABLE.lock();

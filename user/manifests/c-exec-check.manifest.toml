@@ -1,0 +1,16 @@
+# Test (`run c-exec-check`): a workload's first process becomes another program with
+# execve and stays the workload (its id, its interface, its listening socket).
+[program]
+name = "c-exec-check"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+memory = "64M"
+
+[[component]]
+name = "c-exec-check"
+binary = "c-posix-check"
+args = "execfirst"
+exec = "c-posix-check"
+services = ["net", "store", "spawn"]

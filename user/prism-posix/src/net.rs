@@ -777,7 +777,7 @@ pub(crate) fn tcp_of(sock: &Sock) -> Option<(u64, Option<(u16, u32)>)> {
 /// (Asked before a request is put together: finding the id out is a request itself,
 /// and a thread has one message buffer.)
 fn maker() -> u64 {
-    if crate::proc::linked() { crate::proc::pid() } else { 0 }
+    if crate::proc::linked() { crate::proc::real() } else { 0 }
 }
 
 /// Close what a descriptor's last reference held.
@@ -789,7 +789,7 @@ pub fn close(sock: Sock) {
             let me = match held.iter().position(|h| *h == handle) {
                 Some(at) => {
                     held.swap_remove(at);
-                    crate::proc::pid()
+                    crate::proc::real()
                 }
                 None => 0,
             };
@@ -801,7 +801,7 @@ pub fn close(sock: Sock) {
             let me = match held.iter().position(|h| *h == handle | n::HOLD_UDP) {
                 Some(at) => {
                     held.swap_remove(at);
-                    crate::proc::pid()
+                    crate::proc::real()
                 }
                 None => 0,
             };
