@@ -12,8 +12,10 @@
 //! A semaphore set is such a segment too, one page: a lock, a count of changes, and the
 //! values. `semop` does all of its operations or none, under the lock, and sleeps on the
 //! count of changes when it must wait (the kernel's futex keyed by the page's frame, so a
-//! change in any process of the tree wakes it). `SEM_UNDO` is accepted and not done: a
-//! process that dies holding a semaphore leaves it taken.
+//! change in any process of the tree wakes it). `SEM_UNDO`: what a process's end must
+//! give back is written in the set's page (`link::SemUndo`, 128 records a set: ENOSPC
+//! past that), and procd does it when the process has ended, however it ended. A forked
+//! child starts with nothing to undo; `execve` keeps it.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -40,8 +42,10 @@ const EIDRM: i64 = 43;
 /// The keys of shared memory and of semaphore sets are two spaces at procd.
 const SHM: u64 = 1 << 32;
 const SEM: u64 = 2 << 32;
-const SEMS_MAX: u64 = 250;
-const SEM_VALUE_MAX: i64 = 32767;
+const SEMS_MAX: u64 = link::SEMS_MAX as u64;
+const SEM_VALUE_MAX: i64 = link::SEM_VALUE_MAX;
+const SEM_UNDO: i64 = 0x1000;
+const ENOSPC: i64 = 28;
 
 /// Find or make a segment: (its id, its pages).
 fn make(space: u64, key: i64, pages: u64, flags: i64) -> Result<(u64, u64), i64> {
@@ -173,22 +177,7 @@ pub fn shmctl(id: i64, cmd: i64, buf: i64) -> R {
 // --- semaphores --------------------------------------------------------------------------------
 
 /// The page of a semaphore set.
-#[repr(C)]
-struct Set {
-    lock: AtomicU32,
-    /// Bumped at every change: what a waiting `semop` sleeps on.
-    changes: AtomicU32,
-    /// How many semaphores (0: not set up yet).
-    count: AtomicU32,
-    removed: AtomicU32,
-    mode: AtomicU32,
-    /// When it was made, and when `semop` last changed it (seconds).
-    made: AtomicU64,
-    changed_at: AtomicU64,
-    values: [AtomicU32; SEMS_MAX as usize],
-    /// Who changed each last.
-    pids: [AtomicU32; SEMS_MAX as usize],
-}
+type Set = link::SemSet;
 
 /// The sets this process has mapped: (id, address). (A forked child has them at the same
 /// addresses: `mm.rs` maps shared memory again there.)
@@ -215,11 +204,20 @@ fn set(id: i64) -> Result<&'static Set, i64> {
     Ok(unsafe { &*(at as *const Set) })
 }
 
-impl Set {
+trait Held {
+    fn locked<T>(&self, f: impl FnOnce() -> T) -> T;
+    fn changed(&self);
+    fn live(&self) -> Result<u32, i64>;
+    fn forget(&self, sem: Option<usize>);
+}
+
+impl Held for Set {
     fn locked<T>(&self, f: impl FnOnce() -> T) -> T {
-        while self.lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        // (Its holder's id: procd frees it if that process ends in here.)
+        let me = crate::proc::real() as u32;
+        while let Err(held) = self.lock.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
             // (Held for a few instructions; a holder that was descheduled is waited for.)
-            let _ = thread::futex_wait_shared(&self.lock, 1, 1000);
+            let _ = thread::futex_wait_shared(&self.lock, held, 1000);
         }
         let r = f();
         self.lock.store(0, Ordering::Release);
@@ -234,6 +232,13 @@ impl Set {
     fn live(&self) -> Result<u32, i64> {
         if self.removed.load(Ordering::Acquire) != 0 { Err(EIDRM) } else { Ok(self.count.load(Ordering::Acquire)) }
     }
+
+    /// A semaphore (or all) was set outright: nobody's end changes it any more. (Locked.)
+    fn forget(&self, sem: Option<usize>) {
+        for u in self.undo.iter().filter(|u| u.pid.load(Ordering::Acquire) != 0 && sem.is_none_or(|s| u.sem.load(Ordering::Acquire) as usize == s)) {
+            u.pid.store(0, Ordering::Release);
+        }
+    }
 }
 
 pub fn semget(key: i64, nsems: i64, flags: i64) -> R {
@@ -246,6 +251,7 @@ pub fn semget(key: i64, nsems: i64, flags: i64) -> R {
     let had = s.locked(|| {
         let had = s.count.load(Ordering::Acquire);
         if had == 0 {
+            s.magic.store(link::SEM_MAGIC, Ordering::Release);
             s.count.store(nsems.max(1) as u32, Ordering::Release);
             s.mode.store(flags as u32 & 0o777, Ordering::Release);
             s.made.store(now(), Ordering::Release);
@@ -294,6 +300,33 @@ pub fn semop(id: i64, ops: i64, nops: i64, timeout: i64) -> R {
                     return Ok(Err(ERANGE));
                 }
                 now.push((*n, after));
+            }
+            // What this process's end gives back: a record per semaphore, found or made
+            // before anything changes.
+            let me = crate::proc::real() as u32;
+            let mut undo: Vec<(usize, i64)> = Vec::new();
+            for (n, op, flg) in ops.iter().filter(|(_, op, flg)| *op != 0 && *flg & SEM_UNDO != 0) {
+                let _ = flg;
+                if let Some(at) = undo.iter().position(|(u, _)| s.undo[*u].sem.load(Ordering::Acquire) as usize == *n) {
+                    undo[at].1 -= *op;
+                    continue;
+                }
+                let mine = s.undo.iter().position(|u| u.pid.load(Ordering::Acquire) == me && u.sem.load(Ordering::Acquire) as usize == *n);
+                let free = || s.undo.iter().enumerate().position(|(i, u)| u.pid.load(Ordering::Acquire) == 0 && !undo.iter().any(|(k, _)| *k == i));
+                let Some(at) = mine.or_else(free) else { return Ok(Err(ENOSPC)) };
+                if mine.is_none() {
+                    s.undo[at].sem.store(*n as u16, Ordering::Release);
+                    s.undo[at].adjust.store(0, Ordering::Release);
+                }
+                undo.push((at, -*op));
+            }
+            if undo.iter().any(|(at, d)| !(-SEM_VALUE_MAX..=SEM_VALUE_MAX).contains(&(s.undo[*at].adjust.load(Ordering::Acquire) as i64 + d))) {
+                return Ok(Err(ERANGE));
+            }
+            for (at, d) in undo {
+                let adjust = s.undo[at].adjust.load(Ordering::Acquire) as i64 + d;
+                s.undo[at].adjust.store(adjust as i16, Ordering::Release);
+                s.undo[at].pid.store(if adjust == 0 { 0 } else { me }, Ordering::Release);
             }
             for (n, v) in now {
                 s.values[n].store(v as u32, Ordering::Release);
@@ -352,7 +385,10 @@ pub fn semctl(id: i64, num: i64, cmd: i64, arg: i64) -> R {
         SETVAL if !(0..=SEM_VALUE_MAX).contains(&(arg as i32 as i64)) => Err(ERANGE),
         SETVAL => {
             let v = one()?;
-            s.locked(|| v.store(arg as i32 as u32, Ordering::Release));
+            s.locked(|| {
+                v.store(arg as i32 as u32, Ordering::Release);
+                s.forget(Some(num as usize));
+            });
             s.changed();
             Ok(0)
         }
@@ -371,6 +407,7 @@ pub fn semctl(id: i64, num: i64, cmd: i64, arg: i64) -> R {
                 for (i, v) in from.chunks_exact(2).enumerate() {
                     s.values[i].store(u16::from_le_bytes([v[0], v[1]]) as u32, Ordering::Release);
                 }
+                s.forget(None);
             });
             s.changed();
             Ok(0)

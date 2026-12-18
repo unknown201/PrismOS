@@ -261,10 +261,63 @@ impl Links {
         self.procs.iter().find(|p| p.pid == pid).map_or(0, |p| if p.root == 0 { p.pid } else { p.root })
     }
 
+    /// The semaphore sets of `pid`'s tree, when `pid` has ended (`heir` None) or became
+    /// another process (`execve`): what it took with `SEM_UNDO` is given back, or is the
+    /// new process's to give back; a set it held for a moment is free again.
+    fn sem_undo(&self, pid: u64, heir: Option<u64>) {
+        let tree = self.tree_of(pid);
+        for s in self.segments.iter().filter(|s| tree != 0 && s.tree == tree && s.pages == 1) {
+            // (Looked at read-only first: only a set is mapped writable here.)
+            let Ok(look) = mem::map_anywhere(s.cap, Rights::READ, 0, 1) else { continue };
+            // SAFETY: a page just mapped readable; one atomic word of it is read.
+            let is_set = unsafe { &*(look as *const link::SemSet) }.magic.load(Ordering::Acquire) == link::SEM_MAGIC;
+            let _ = mem::unmap_from(0, look, 1);
+            if !is_set {
+                continue;
+            }
+            let Ok(at) = mem::map_anywhere(s.cap, Rights::RW, 0, 1) else { continue };
+            // SAFETY: a page just mapped; every field is an atomic, and nothing is read
+            // or written outside the page whatever it holds.
+            let set = unsafe { &*(at as *const link::SemSet) };
+            if set.magic.load(Ordering::Acquire) == link::SEM_MAGIC {
+                let _ = set.lock.compare_exchange(pid as u32, 0, Ordering::AcqRel, Ordering::Acquire);
+                // (Held by a living process for a few instructions; never waited for long.)
+                let mut tries = 0;
+                while set.lock.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() && tries < 2000 {
+                    prism_rt::sys::yield_now();
+                    tries += 1;
+                }
+                let mut changed = false;
+                for u in set.undo.iter().filter(|u| u.pid.load(Ordering::Acquire) == pid as u32) {
+                    match heir {
+                        Some(new) => u.pid.store(new as u32, Ordering::Release),
+                        None => {
+                            let n = u.sem.load(Ordering::Acquire) as usize;
+                            if n < link::SEMS_MAX {
+                                let v = (set.values[n].load(Ordering::Acquire) as i64 + u.adjust.load(Ordering::Acquire) as i64).clamp(0, link::SEM_VALUE_MAX);
+                                set.values[n].store(v as u32, Ordering::Release);
+                                set.pids[n].store(pid as u32, Ordering::Release);
+                                changed = true;
+                            }
+                            u.pid.store(0, Ordering::Release);
+                        }
+                    }
+                }
+                let _ = set.lock.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire);
+                if changed {
+                    set.changes.fetch_add(1, Ordering::AcqRel);
+                    let _ = prism_rt::thread::futex_wake(0, &set.changes as *const _ as u64, u32::MAX);
+                }
+            }
+            let _ = mem::unmap_from(0, at, 1);
+        }
+    }
+
     /// `link::EXEC`: `new` (just started as `old`'s child) is what `old` was to the
     /// others: its parent's child under the id the parent knows, its children's parent,
     /// in its group and session, and its tree's first process if `old` was.
     fn take_place(&mut self, old: u64, new: u64) {
+        self.sem_undo(old, Some(new));
         let Some(o) = self.procs.iter_mut().find(|p| p.pid == old) else { return };
         let first = o.root == 0;
         let (parent, shown, pgid, sid, detached, signals) = (o.parent, o.id(), o.pgid, o.sid, o.detached, core::mem::take(&mut o.signals));
@@ -513,6 +566,7 @@ pub fn gone(pid: u64, net: bool) {
     }
     let Some(at) = l.procs.iter().position(|p| p.pid == pid) else { return };
     l.procs[at].running = false;
+    l.sem_undo(pid, None);
     let _ = cap::delete(core::mem::take(&mut l.procs[at].ntf));
     let parent = l.procs[at].parent;
     // A tree ends with its first process: whatever it started, and what those started, is
