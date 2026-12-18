@@ -233,6 +233,39 @@ static int socket_child(const char *what, const char *arg)
 static int child(char **argv)
 {
 	const char *what = argv[1], *arg = argv[2] ? argv[2] : "";
+	if (!strcmp(what, "oomchild")) {
+		/* Memory from malloc, a MiB at a time and every byte written, until malloc
+		 * says there is none. What it gave must be there: a fault here ends the
+		 * program by SIGSEGV, which the parent sees. */
+		enum { MAX = 4096 };
+		static char *got[MAX];
+		int n = 0;
+		while (n < MAX && (got[n] = malloc(1 << 20)) != NULL) {
+			memset(got[n], 0x5a, 1 << 20);
+			n++;
+		}
+		int e = errno;
+		/* Small blocks too, until they are refused. */
+		int small = 0;
+		void *chain = NULL, *q;
+		while (small < 1000000 && (q = malloc(4000)) != NULL) {
+			memset(q, 0x5a, 4000);
+			*(void **)q = chain;
+			chain = q;
+			small++;
+		}
+		while (chain) {
+			q = *(void **)chain;
+			free(chain);
+			chain = q;
+		}
+		for (int i = 0; i < n; i++) free(got[i]);
+		/* With it all given back there is memory again. */
+		char *again = malloc(1 << 20);
+		if (again) memset(again, 1, 1 << 20);
+		printf("c-posix-check: oomchild %s: malloc gave NULL after %d MiB (errno %d) and %d small blocks; after free: %s\n", arg, n, e, small, again ? "memory again" : "none");
+		return n < MAX && e == ENOMEM && again ? 0 : 3;
+	}
 	if (!strcmp(what, "locktry")) {
 		/* What a second process finds of the parent's lock on bytes 0 to 99. */
 		int fd = open(arg, O_RDWR);
@@ -1124,6 +1157,26 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "app")) {
 		app_folder();
 		puts(failed ? "c-posix-check: app FAILED" : "c-posix-check: app OK");
+		return failed != 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "oom")) {
+		/* Four children at once, in this workload's budget. */
+		pid_t kids[4];
+		int ok = 1, status[4] = {0};
+		char name[2] = "a";
+		for (int i = 0; i < 4; i++, name[0]++) kids[i] = start("oomchild", name, -1, -1);
+		for (int i = 0; i < 4; i++) {
+			int waited = kids[i] > 0 && waitpid(kids[i], &status[i], 0) == kids[i];
+			ok = ok && waited && WIFEXITED(status[i]) && WEXITSTATUS(status[i]) == 0;
+		}
+		step("four children use the budget up at once: malloc gives each NULL, none faults, and memory comes back", ok, "status %#x %#x %#x %#x", status[0], status[1], status[2], status[3]);
+		/* A mapping that asks for its memory at once is refused whole, not half given. */
+		void *m = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+		int e = errno;
+		void *l = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		void *s = mmap(NULL, 8 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+		step("MAP_POPULATE beyond the budget is ENOMEM; within it, given; address space without memory (MAP_NORESERVE) is not counted", m == MAP_FAILED && e == ENOMEM && l != MAP_FAILED && s != MAP_FAILED, "%p errno %d, %p, %p", m, e, l, s);
+		puts(failed ? "c-posix-check: oom FAILED" : "c-posix-check: oom OK");
 		return failed != 0;
 	}
 	if (argc > 1 && !strcmp(argv[1], "sockets")) {

@@ -2989,6 +2989,81 @@ these runs are without master's newer commits.
   bun without `-cpu max`, both as before; the stress cases after `exitbusy` and bun with
   `-cpu max` were not run again.
 
+## Sixth round (2026-12-18, on 9a35089)
+
+### Out of memory: malloc gives NULL; what still faults, and the rule proposed
+
+**What was wrong.** A native program's anonymous memory (`mmap`, and so everything
+`malloc` hands out) is one kernel object mapped lazily: a page is taken from the
+workload's budget when it is first touched (`user/prism-posix/src/mm.rs`, top of the
+file; the kernel fills it in the page fault). When the budget has no page left, the
+fault cannot be served and the program ends by SIGSEGV at the instruction that touched
+the page: inside `memset`, or inside `malloc` itself when it writes its own
+bookkeeping. `mmap` only refused a single mapping larger than the whole budget.
+Neither musl's malloc nor prism-rt's heap handed out anything wrong; the memory was
+promised by the mapping and never checked.
+
+**The case.** `run c-oom-check` (a workload with `memory = "64M"`): four children at
+once take 1 MiB blocks from `malloc` and write every byte until `malloc` returns NULL,
+then small blocks, then free everything and take a block again. Before the fix: the
+children end by SIGSEGV in `memset` (seen: 5 of 5 runs). After: each prints where it
+got NULL (errno ENOMEM), none faults, memory comes back.
+
+**The fix (C library only, no kernel change).**
+
+- `mmap` with `MAP_POPULATE` makes every page present before it returns
+  (`mem::touch`, the kernel call that reports an empty budget as an error instead of
+  a fault); if the budget cannot pay for all of them the mapping is not made and the
+  answer is ENOMEM. `madvise` takes `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE`
+  the same way.
+- musl's malloc is compiled with `libc/musl/malloc_commit.h` in front
+  (`tools/build_musl.py`): every mapping malloc makes for itself asks with
+  `MAP_POPULATE`, and the pages it opens in its own tables with `mprotect` are asked
+  for with `MADV_POPULATE_WRITE`. malloc's own code is unchanged; a refused mapping
+  is the failure it already handles (NULL, ENOMEM).
+- A fault on a page of the mapping arena with the budget used up now says so:
+  `ends by SIGSEGV (exception 14 at …, address …): out of memory (the budget has N KiB
+  left; …)`.
+
+**A second fault the test found, in procd.** The children of a workload with a declared
+budget did not draw on it: a child was given the principal's default budget (a quarter
+of the node), a second pool beside its parent's, which also took the parent's place in
+procd's table. The four children of the 64 MiB workload got NULL only after 1.6 GiB
+together. A child now draws on the pool its parent's principal already has
+(`spawn_local_with`); with that the four stop inside 64 MiB.
+
+**What it costs.** Memory malloc gives is charged when given, not when written: a
+program that takes a large block and writes a little of it is charged all of it (a
+`calloc` of 100 MiB costs 100 MiB at once, and the time to zero it). Node's 13 areas
+pass with it; Node's memory with and without was not measured.
+
+**What still faults at first touch, and where.** Everything a program maps itself
+without `MAP_POPULATE`:
+
+| memory | who maps it | what happens when the budget is empty |
+|---|---|---|
+| V8's heap and code space | V8: address space reserved without access, opened in pieces with `mprotect` | SIGSEGV at the first write to a piece, instead of V8's own "heap out of memory" |
+| thread stacks | musl's `pthread_create` (`mmap`, then `mprotect` past the guard), 8 MiB a thread by default in Node | SIGSEGV when the stack grows into a page not yet given |
+| a program's own `mmap` | the program | SIGSEGV at the touch, as on Linux with overcommit (there: the OOM killer) |
+| the C library's own state | prism-rt's heap (frames, mapped at once) | no fault: the allocation fails and the Rust half aborts the program (`memory allocation of N bytes failed`). Not fixed here: every allocation in the library's Rust half would have to be fallible |
+
+**The rule proposed for these (not built; it is a kernel change and Josh's to
+decide).** Committing at map, as malloc now does, is wrong for them: V8 and thread
+stacks map far more than they touch (a Node process with ten threads would be charged
+80 MiB of stacks it never uses). What fits is a **reservation counted at map time**:
+the budget (the kernel's pool) keeps, beside the pages given, a count of pages
+*promised*. A writable private mapping adds its pages to the promise, or is refused
+with ENOMEM when promise plus given would pass the budget; a fault then always finds
+its page; unmapping or `MADV_DONTNEED` gives the promise back. Address space without
+access and `MAP_NORESERVE` promise nothing (V8's reservations), and `mprotect` to
+writable is where V8's pieces would be counted, so V8 would see its own allocation
+fail and report it. The cost is the same as Linux with overcommit off: budgets must
+cover what programs map writable, not what they touch, so declared budgets for Node
+workloads would have to grow (by the stacks, mostly), or stacks get their own
+exemption (`MAP_STACK`, which musl would have to pass). In the kernel: one counter a
+pool and two calls (promise, release), or a flag on the anonymous object's mappings;
+a row for the kernel table when decided.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

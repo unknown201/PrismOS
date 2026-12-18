@@ -57,6 +57,11 @@ const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
 const MAP_STACK: u32 = 0x2_0000;
 const MAP_POPULATE: u32 = 0x8000;
 
+/// Whether `addr` is in the arena of mappings, where a page is given when first touched.
+pub(crate) fn lazy_at(addr: u64) -> bool {
+    (BASE..END).contains(&addr)
+}
+
 /// A shared mapping of a file (see the top of the file).
 struct SharedMap {
     end: u64,
@@ -294,6 +299,14 @@ impl Map {
                 }
                 map_error(e)
             })?;
+            // Asked for with its memory (MAP_POPULATE; `malloc` asks so): every page is
+            // made present now, and if the budget cannot pay for all of them the mapping
+            // is not made at all. The caller gets ENOMEM instead of a fault later.
+            if flags & MAP_POPULATE != 0 && mem::touch(0, start, len, prot & PROT_WRITE != 0).is_err() {
+                let _ = mem::unmap_from(0, start, len / PAGE);
+                let _ = mem::anon_decommit(obj, (start - BASE) / PAGE, len / PAGE);
+                return Err(ENOMEM);
+            }
         }
         self.regions.insert(start, (start + len, prot));
         Ok(start as i64)
@@ -632,8 +645,11 @@ impl Map {
         const HINTS: [u32; 6] = [0, 1, 2, 3, 14, 15];
         const MADV_DONTNEED: u32 = 4;
         const MADV_FREE: u32 = 8;
+        const MADV_POPULATE_READ: u32 = 22;
+        const MADV_POPULATE_WRITE: u32 = 23;
+        let populate = advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE;
         let len = page_up(len).ok_or(EINVAL)?;
-        if addr % PAGE != 0 || !(HINTS.contains(&advice) || advice == MADV_DONTNEED || advice == MADV_FREE) {
+        if addr % PAGE != 0 || !(HINTS.contains(&advice) || advice == MADV_DONTNEED || advice == MADV_FREE || populate) {
             return Err(EINVAL);
         }
         if len == 0 {
@@ -644,6 +660,12 @@ impl Map {
         }
         if HINTS.contains(&advice) {
             return Ok(0);
+        }
+        // The pages are made present now: memory the budget cannot pay for is ENOMEM
+        // here, not a fault at the first touch (pages made present before the one that
+        // could not be stay).
+        if populate {
+            return mem::touch(0, addr, len, advice == MADV_POPULATE_WRITE).map(|_| 0).map_err(|_| ENOMEM);
         }
         // A shared mapping's pages are its file's: there is nothing to give back.
         if self.shared.range(..addr + len).any(|(_, m)| m.end > addr) {

@@ -1,0 +1,16 @@
+# Test (`run c-oom-check` prints `c-posix-check: oom OK`): c-posix-check as a workload with
+# a 64 MiB budget, whose four children (c-posix-check, in the same budget) ask malloc
+# for memory until there is none. Each must get NULL, not a fault in memory malloc gave
+# it (docs/proposals/2026-11-29-native-node.md, "Out of memory").
+[program]
+name = "c-oom-check"
+kind = "service"
+singleton = true
+autostart = false
+memory = "64M"
+
+[[component]]
+name = "c-oom-check"
+binary = "c-posix-check"
+args = "oom"
+services = ["store", "spawn"]

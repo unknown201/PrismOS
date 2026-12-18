@@ -669,7 +669,14 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     // Its declared shares, for sharefsd here (checked by `shares::check` when it was placed).
     shares::register(badge, services)?;
     let user = prism_rt::auth::name_of(AUTHD, badge);
-    let pool = match under_process_limit(badge).and_then(|_| pool_for(badge, declared_memory(services))) {
+    // A child draws on the budget its parent runs under (the workload's declared one, if
+    // it declared one): asked for anew it would get the principal's default budget, a
+    // second one beside its parent's, and take the parent's place in the table.
+    let parents = child.and_then(|_| {
+        let pid = auth::principal_of(badge);
+        TABLE.lock().pools.iter().find(|(id, _, _)| *id == pid).map(|&(_, _, p)| p)
+    });
+    let pool = match under_process_limit(badge).and_then(|_| parents.map_or_else(|| pool_for(badge, declared_memory(services)), Ok)) {
         Ok(p) => p,
         Err(e) => {
             if owned {

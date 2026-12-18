@@ -7,6 +7,8 @@ musl-1.2.5.tar.gz, SHA-256 a9a118bb...c75e4, signature checked with musl.pub; no
 repository) and the PrismOS overlay in libc/musl:
 
   arch/syscall_arch.h           found before arch/x86_64's: a call is __prism_call
+  malloc_commit.h               put in front of src/malloc/mallocng/*.c: malloc's memory is
+                                backed when it is mapped
   src/<dir>/<name>.c            replaces musl's file of that name in that directory, or
                                 is added to it
 
@@ -126,7 +128,7 @@ def main():
     includes = [OVERLAY / 'arch', MUSL / f'arch/{ARCH}', MUSL / 'arch/generic', BUILD / 'src/internal', MUSL / 'src/include', MUSL / 'src/internal', BUILD / 'include', MUSL / 'include']
     flags = CFLAGS + [f'-I{p}' for p in includes]
     # Everything is compiled again when the flags, the overlay's header or the compiler change.
-    stamp = hashlib.sha256((' '.join(flags) + (OVERLAY / 'arch/syscall_arch.h').read_text() + clang).encode()).hexdigest()
+    stamp = hashlib.sha256((' '.join(flags) + (OVERLAY / 'arch/syscall_arch.h').read_text() + (OVERLAY / 'malloc_commit.h').read_text() + clang).encode()).hexdigest()
     stamp_file = BUILD / 'flags.sha256'
     fresh = stamp_file.exists() and stamp_file.read_text() == stamp
 
@@ -138,6 +140,9 @@ def main():
         obj.parent.mkdir(parents=True, exist_ok=True)
         # memcpy and friends must not be compiled into calls of themselves.
         extra = ['-fno-builtin'] if name.startswith('src/string/mem') else []
+        # malloc's own mappings are backed when they are made (the header says why).
+        if name.startswith('src/malloc/mallocng/'):
+            extra += ['-include', str(OVERLAY / 'malloc_commit.h')]
         how = [f for f in flags if f != '-fPIE'] + ['-fPIC', '-DSHARED'] if shared else flags
         r = subprocess.run([clang, *how, *extra, '-c', str(src), '-o', str(obj)], capture_output=True, text=True)
         return obj, (None if r.returncode == 0 else f'{src}:\n{r.stderr[-3000:]}')
