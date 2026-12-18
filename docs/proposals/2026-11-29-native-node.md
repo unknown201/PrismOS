@@ -3102,9 +3102,9 @@ from the moment it is first passed (`PASS_TCP_NEW` data[1]: the sender's process
 a counter). The first process to call `listen` makes the listener at netd with that
 token; each later one gets the same listener back (`TCP_LISTEN` data[5], answer data[1]
 = 1) and holds it too. Before, the second got EADDRINUSE. Port 0 works: the first
-listener's port is the others'. Limit: the sharing is by passing; a bound socket a child
-inherits at `posix_spawn` is still the address only, so a child that inherits one and
-listens while its parent also listens gets EADDRINUSE.
+listener's port is the others'. The same holds for a bound socket a child inherits at
+`posix_spawn` (added after the round's test runs: before, a child was not given such a
+descriptor at all); the token is made when the socket is first passed or inherited.
 
 **Datagram sockets are passed over SCM_RIGHTS** (`link::PASS_UDP`). netd keeps holders
 for a datagram socket as for a TCP one (`TCP_HOLD` with `HOLD_UDP` in the handle word,
@@ -3117,15 +3117,20 @@ A connected datagram socket keeps its peer when passed. Not passed at `posix_spa
 Found on the way, and fixed: `connect` called again after a signal interrupted it
 returned EINVAL (the C library restarts it under SA_RESTART); it now waits for the
 connection it began, answers EISCONN once connected and EALREADY on a non-blocking
-socket. Found and not fixed: a workload cannot connect to its own interface's address
-from inside (the request times out after 30 s; only 127.0.0.1 reaches its own
-listeners). Linux answers on every local address.
+socket. Found, and fixed after the round's test runs: a workload could not connect to
+its own interface's address from inside (the request timed out after 30 s; only
+127.0.0.1 reached its own listeners). netd now turns round what an interface sends to
+its own address (an IPv4 packet whose source is its destination, and the ARP question
+before it), as it does for 127.0.0.0/8 (`user/netd/src/loopback.rs`); nothing of it
+reaches the wire.
 
 Tests, in `run c-sock-check` (all pass, run on 29a0b3f's code): a child with a listener
 and a datagram socket of its own is ended by SIGKILL and the parent takes both ports;
 three processes wait at one listener and get 10, 10 and 10 of 30 connections (9, 10, 11
 in an earlier run); a datagram socket is passed and answers after the sender closed its
-own; a bound socket is passed to two processes that both listen and get 11 and 9 of 20.
+own; a bound socket is passed to two processes that both listen and get 11 and 9 of 20;
+a bound socket is inherited by two children that both listen and get 9 and 11 of 20,
+ten of those connections made to the interface's own address.
 
 ### Rust programs on the native C library (d9fef83)
 

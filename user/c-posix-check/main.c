@@ -220,11 +220,13 @@ static int socket_child(const char *what, const char *arg)
 		if (recvfrom(u, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) != 4 || memcmp(buf, "ping", 4)) return 69;
 		return sendto(u, "pong", 4, 0, (struct sockaddr *)&from, fl) == 4 ? 0 : 70;
 	}
-	if (!strcmp(what, "passacc") || !strcmp(what, "epacc")) {
+	if (!strcmp(what, "inhacc") && listen(0, 16)) return 74;
+	if (!strcmp(what, "passacc") || !strcmp(what, "epacc") || !strcmp(what, "inhacc")) {
 		/* Waits at a listener with epoll, beside its siblings, and answers each
 		 * connection it gets with its letter. epacc: the listener it inherited.
 		 * passacc: a bound socket that comes over the socket pair it has as input,
-		 * on which it listens itself, as its siblings do. */
+		 * on which it listens itself, as its siblings do. inhacc: a bound socket it
+		 * inherited as its input, on which it has just listened. */
 		if (!strcmp(what, "passacc")) {
 			int s = -1;
 			if (recv_fds(0, buf, sizeof buf, &s, 1) != 1) return 71;
@@ -1041,6 +1043,41 @@ static void sockets(void)
 	}
 	step("a bound socket passed to two processes before it listens is one listener: both listen and both accept", ok && blost == 0 && by[0] >= 3 && by[1] >= 3, "%d %d of 20, %d lost, errno %d", by[0], by[1], blost, errno);
 	close(bp[0]);
+
+	/* The same for a bound socket two children inherit at their start; and the
+	 * workload reaches its own listener by its interface's address as well as by
+	 * the loopback address (every second connection goes that way). */
+	struct sockaddr_in ia = { .sin_family = AF_INET, .sin_port = htons(PORT + 11) };
+	int is = socket(AF_INET, SOCK_STREAM, 0), ip2[2], iby[2] = {0}, ilost = 0, own_ok = 0;
+	pid_t iw[2];
+	ok = bind(is, (struct sockaddr *)&ia, sizeof ia) == 0 && pipe(ip2) == 0;
+	letter[0] = 'a';
+	for (int i = 0; i < 2; i++, letter[0]++) iw[i] = start("inhacc", letter, is, ip2[1]);
+	close(ip2[1]);
+	close(is);
+	for (int i = 0; i < 2; i++) ok = ok && iw[i] > 0 && read(ip2[0], &g, 1) == 1 && g == 'R';
+	for (int i = 0; i < 20 && ok; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct timeval tv = { 5, 0 };
+		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		char who = 0;
+		ia.sin_addr.s_addr = i & 1 ? mine.sin_addr.s_addr : htonl(INADDR_LOOPBACK);
+		if (connect(c, (struct sockaddr *)&ia, sizeof ia) == 0 && read(c, &who, 1) == 1 && (who == 'a' || who == 'b')) {
+			iby[who - 'a']++;
+			own_ok += i & 1;
+		} else {
+			ilost++;
+			close(c);
+			break;
+		}
+		close(c);
+	}
+	for (int i = 0; i < 2; i++) {
+		kill(iw[i], SIGKILL);
+		finish(iw[i]);
+	}
+	step("a bound socket two children inherit is one listener, reached by the loopback and by the interface's own address", ok && ilost == 0 && iby[0] >= 3 && iby[1] >= 3 && own_ok == 10, "%d %d of 20, %d by its own address, %d lost, errno %d", iby[0], iby[1], own_ok, ilost, errno);
+	close(ip2[0]);
 }
 
 /* `run c-app-check`: the archive the manifest carries, read-only at /app

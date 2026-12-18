@@ -46,6 +46,9 @@ const FD_FILE: u32 = 6;
 /// A TCP connection or listener: its handle at netd, good in a child that procd put on
 /// this process's network and made a holder of it (`link::NET_OFFER`, `link::NET_HELD`).
 const FD_TCP: u32 = 7;
+/// A bound TCP socket that does not listen yet: its port, its address and the token
+/// that makes it one listener for every process that has it (`net::share_of`).
+const FD_TCP_NEW: u32 = 8;
 
 /// The spawn's file actions, as musl numbers them (src/process/fdop.h).
 const FDOP_CLOSE: u32 = 1;
@@ -390,7 +393,11 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
             if cloexec && !named.contains(&(fd as i64)) {
                 continue;
             }
-            let d = desc.lock();
+            let mut d = desc.lock();
+            // (A bound socket gets its token now: parent and child listen on one listener.)
+            if let Kind::Net(sock) = &mut d.kind {
+                let _ = crate::net::share_of(sock);
+            }
             let mut hand = |pipe: &Arc<Pipe>, ends: u64| -> Result<u32, i64> {
                 let id = pipe.share(make_shared)?;
                 let mut shared = SHARED.lock();
@@ -413,6 +420,7 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
                 Kind::Console => (FD_CONSOLE, 0, 0, 0, 0),
                 Kind::Null => (FD_NULL, 0, 0, 0, 0),
                 Kind::File { id, pos, .. } => (FD_FILE, *id as u32, (*id >> 32) as u32, *pos as u32, (*pos >> 32) as u32),
+                Kind::Net(Sock::Fresh { port, addr, share }) => (FD_TCP_NEW, *port as u32, *addr, *share as u32, (*share >> 32) as u32),
                 Kind::Net(sock) if crate::net::tcp_of(sock).is_some() => {
                     let (handle, listener) = crate::net::tcp_of(sock).unwrap();
                     if !sockets.contains(&handle) {
@@ -569,6 +577,7 @@ fn parse(block: &'static [u8]) -> Parsed {
             }
             None => Some({
                 let kind = match kind {
+                    FD_TCP_NEW => Kind::Net(Sock::Fresh { port: a as u16, addr: b, share: c as u64 | (e as u64) << 32 }),
                     FD_CONSOLE => Kind::Console,
                     FD_NULL => Kind::Null,
                     k => match pipe(a).and_then(|pa| Obj::from_pipes(k.wrapping_sub(FD_PIPE), pa, pipe(b))) {
