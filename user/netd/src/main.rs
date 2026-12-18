@@ -1031,16 +1031,17 @@ fn poll_stack(st: &mut Stack) -> (Option<u64>, bool) {
     for net in core::iter::once(&mut *node).chain(vifs.iter_mut().map(|v| &mut v.net)) {
         let Net { tcp, sockets, sets, dirty, walked_ms, udp, .. } = net;
         sockets.take_touched(|tag| dirty.push(tag));
+        let mut wakes = Wakes(Vec::new());
         if now_ms.saturating_sub(*walked_ms) >= 1000 {
             *walked_ms = now_ms;
             dirty.clear();
             for i in 0..tcp.len() {
-                continue_tcp(i, tcp, sockets, sets);
+                continue_tcp(i, tcp, sockets, sets, &mut wakes);
             }
         } else {
             for i in dirty.drain(..) {
                 if (i as usize) < tcp.len() {
-                    continue_tcp(i as usize, tcp, sockets, sets);
+                    continue_tcp(i as usize, tcp, sockets, sets, &mut wakes);
                 }
             }
         }
@@ -1049,7 +1050,7 @@ fn poll_stack(st: &mut Stack) -> (Option<u64>, bool) {
             for i in 0..tcp.len() {
                 if let Some(what) = check_tcp(i, tcp, sockets) {
                     dprintln!("netd: CHECK FAILED: TCP entry {i}: {what}");
-                    continue_tcp(i, tcp, sockets, sets);
+                    continue_tcp(i, tcp, sockets, sets, &mut wakes);
                 }
             }
             // (One counter for all networks: said when any of them counted more.)
@@ -1058,6 +1059,7 @@ fn poll_stack(st: &mut Stack) -> (Option<u64>, bool) {
                 dprintln!("netd: CHECK FAILED: the stack's work lists missed a socket ({missed} so far on this network)");
             }
         }
+        wakes.send();
         continue_udp(udp, sockets);
     }
     // A second poll flushes anything the handlers queued (PONGs, DHCP replies).
@@ -1161,7 +1163,34 @@ fn route_internal(vifs: &mut [Vif], node: &mut Net, tunnel: Option<SocketHandle>
 const TRACE_PORTS: [u16; 2] = [5000, 5001];
 
 /// Readiness notifications and cleanup for one TCP entry.
-fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>, sets: &mut [Option<WatchSet>]) {
+/// Wake-ups a poll pass owes, each (notification, bits) once however many connections
+/// changed: one per owner per pass instead of one per connection (a busy pass changed
+/// dozens of Frigate's connections, and every signal to another CPU is an interrupt).
+struct Wakes(Vec<(CapSlot, u64)>);
+
+impl Wakes {
+    fn add(&mut self, ntf: CapSlot, bits: u64) {
+        match self.0.iter_mut().find(|(n, _)| *n == ntf) {
+            Some((_, b)) => *b |= bits,
+            None => self.0.push((ntf, bits)),
+        }
+    }
+
+    /// A connection's watch set is owed a wake-up (it was listed by `mark`).
+    fn add_set(&mut self, c: &TcpConn, sets: &[Option<WatchSet>]) {
+        if let Some(set) = c.set.and_then(|s| sets.get(s as usize)).and_then(|s| s.as_ref()) {
+            self.add(set.ntf, set.bits);
+        }
+    }
+
+    fn send(&mut self) {
+        for (ntf, bits) in self.0.drain(..) {
+            let _ = ipc::signal(ntf, bits);
+        }
+    }
+}
+
+fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>, sets: &mut [Option<WatchSet>], wakes: &mut Wakes) {
     let Some(c) = &tcp[i] else { return };
     // A backlog socket whose connection was reset before the program accepted it is
     // Closed (one the peer finished is CloseWait and still accepted): it listens again.
@@ -1227,9 +1256,10 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
             dprintln!("netd: listener :{port} pending {} subscriber {}", now.0, c.subscriber.is_some());
         }
         if let Some((ntf, bits)) = c.subscriber {
-            let _ = ipc::signal(ntf, bits);
+            wakes.add(ntf, bits);
         }
-        mark(c, i, sets, true);
+        mark(c, i, sets, false);
+        wakes.add_set(c, sets);
     }
     // A traced listener's backlog socket: remember when it became acceptable.
     if let Some(l) = c.listener_of
@@ -1252,9 +1282,10 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     {
         lc.last.0 = true;
         if let Some((ntf, bits)) = lc.subscriber {
-            let _ = ipc::signal(ntf, bits);
+            wakes.add(ntf, bits);
         }
-        mark(lc, l, sets, true);
+        mark(lc, l, sets, false);
+        wakes.add_set(lc, sets);
     }
     let c = tcp[i].as_ref().unwrap();
     if c.closing && !sockets.get::<tcp::Socket>(c.handle).is_open() {
