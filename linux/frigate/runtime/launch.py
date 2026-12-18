@@ -664,9 +664,12 @@ class ApiWatch:
             self.answered = time.monotonic()
             return False
         except Exception as error:  # refused, reset, timed out, or an HTTP error
-            if getattr(error, 'code', None) is not None:
-                self.answered = time.monotonic()  # nginx answered: the listeners are there
+            code = getattr(error, 'code', None)
+            if code is not None and code < 500:
+                self.answered = time.monotonic()  # Frigate answered (a refusal is an answer)
                 return False
+            # A 5xx is nginx saying Frigate's API is gone behind it (Frigate stuck in its
+            # own shutdown after the restart button: VM 136, 2026-12-18), not an answer.
             if self.answered is None or now - self.answered < self.DEAD_SECONDS:
                 return False
             log(f'Frigate\'s API has not answered for {now - self.answered:.0f}s ({error!r}); '
