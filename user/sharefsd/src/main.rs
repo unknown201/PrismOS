@@ -509,6 +509,9 @@ struct Service {
     /// This node's name, as procd said it with a grant (empty until then): the name ZFS
     /// pools are held in.
     node: String,
+    /// Pools (GUIDs) that may be taken from a host that left them in use, each once: the
+    /// owner's word, from init (`share::TAKEOVER`).
+    takeover: Vec<u64>,
 }
 
 /// `server/share user password` lines (`user` may be `DOMAIN\user`; the password is the
@@ -655,7 +658,7 @@ impl Service {
                                 dprintln!("sharefsd: zfs: {target}: another dataset of its pool is mounted writable; one writable dataset per pool for now");
                                 return Err(EBUSY);
                             }
-                            self.zfs.push(zfs::Mount::open(&target, scope.1, &self.node)?);
+                            self.zfs.push(zfs::Mount::open(&target, scope.1, &self.node, &mut self.takeover)?);
                             self.zfs.len() - 1
                         }
                     };
@@ -1310,6 +1313,12 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
             }
             Ok(ipc::Message::new(0))
         }
+        share::TAKEOVER if badge == 0 => {
+            if !svc.takeover.contains(&w(0)) && svc.takeover.len() < 16 {
+                svc.takeover.push(w(0));
+            }
+            Ok(ipc::Message::new(0))
+        }
         share::QUIESCE if badge == 0 => {
             let mut handed = 0;
             for m in svc.zfs.iter_mut() {
@@ -1476,7 +1485,7 @@ fn main(_arg: u64) {
     prism_rt::thread::spawn(tick_thread, 0).expect("tick thread");
     // Off unless init says the host turned them on.
     let legacy = prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=1");
-    let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, zfs: Vec::new(), zopens: Vec::new(), node: String::new() };
+    let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, zfs: Vec::new(), zopens: Vec::new(), node: String::new(), takeover: Vec::new() };
     dprintln!("sharefsd: up (SMB2/3 client; declared shares{})", if legacy { alloc::format!(", and legacy share:// mounts writing only under {}/", LEGACY_WRITABLE.join("/, ")) } else { String::from(" only: legacy share:// mounts refused") });
     // N14: the network init gives sharefsd connects out only (the node's address, no listening):
     // said once at start, from what netd answers.

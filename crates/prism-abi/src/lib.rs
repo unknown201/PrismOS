@@ -2438,6 +2438,12 @@ pub mod share {
     /// From the share service's own timer thread (badge 0), every second: ZFS mounts
     /// whose oldest uncommitted change is older than the commit interval commit.
     pub const TICK: u64 = 21;
+    /// From init (badge 0), on the owner's word (the machine's setting `zfs-takeover`):
+    /// data[0] = the GUID of a ZFS pool that may be taken, once, from a host that left it
+    /// in use (not exported) when it is next mounted for writing: its intent logs are
+    /// replayed and it is this machine's from then on. Nothing on the disks can tell
+    /// whether that host still has the pool: the owner says it has not. Reply 0.
+    pub const TAKEOVER: u64 = 22;
     /// CONNECT to a declared share: bytes "@<record name>" (needs a GRANT for the caller).
     pub const DECLARED: char = '@';
 
@@ -2618,9 +2624,10 @@ pub mod host {
     pub const MAGIC: &str = "PrismOS host 1";
     pub const BYTES: usize = 16 * 1024;
     /// The settings and what each is.
-    pub const NAMES: [(&str, &str); 7] = [
+    pub const NAMES: [(&str, &str); 8] = [
         ("unlock", "tpm (the default): the machine unlocks its store itself through its TPM; person: someone unlocks it at every start"),
         ("zfs-writable", "the ZFS pools and datasets this machine may write (none: all read-only)"),
+        ("zfs-takeover", "a ZFS pool to take, once, from a host that left it in use and is gone (the owner vouches that it is)"),
         ("linux-instance", "0: one node-wide linuxd (the fallback)"),
         ("linux-declared", "0: every Linux program gets both store and shares (the fallback)"),
         ("shares-legacy", "1: share:// mounts without a declared share (the fallback)"),

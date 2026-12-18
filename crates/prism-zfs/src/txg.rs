@@ -950,6 +950,11 @@ impl Writer {
         Writer::open_as(disks, true, Host::default())
     }
 
+    /// As `open_crashed`, by a machine that names itself in the pool's labels.
+    pub fn open_crashed_by(disks: &mut dyn DisksMut, host: Host) -> Result<Writer> {
+        Writer::open_as(disks, true, host)
+    }
+
     fn open_as(disks: &mut dyn DisksMut, crashed: bool, host: Host) -> Result<Writer> {
         let pool = Pool::open(&mut *disks)?;
         if let Some(obstacle) = obstacles(&pool, &mut *disks, crashed, &host)?.first() {

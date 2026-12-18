@@ -752,3 +752,26 @@ place of a pool disk in the middle of a write: the write fails, and not one byte
 disk that took its place changes. The share service takes a pool's members by the pool's
 GUID: disks of another pool of the same name are not counted with them; of several pools
 of a name the whole one is mounted, and two whole ones are not chosen between.
+
+## 17. A pool left in use by a host that is gone (2026-12-17, test pools only)
+
+A pool whose labels say "in use" under another host's id is mounted read-only, listed for
+writing or not: nothing on its disks can tell whether that host still has it imported,
+and a pool written from two systems is lost. When the host is gone for good (a machine
+that died, a system that was reinstalled), only another OpenZFS could free the pool
+(`zpool import -f`, export). The machine's owner can now say so to PrismOS itself: the
+setting `zfs-takeover` (pool GUIDs, as `zfs-writable`; at the console `svc host set
+zfs-takeover <guid>`, in effect at the next start). init tells the share service
+(`share::TAKEOVER`) and removes the word from the host record in the same start: it counts
+once. When the pool is next mounted for writing and is refused only for not being
+exported, the share service opens it as a crashed pool in this machine's name, replays
+its intent logs (what the gone host promised durable), commits, and the pool is this
+machine's. A log record of a kind the replay does not handle fails the takeover; the
+labels then name this machine, the logs are untouched, and the mount is read-only: OpenZFS
+replays them at a forced import. From a hypervisor's `opt/prism/zfs-takeover` the word is
+said at every start until it is taken away there, and init says so.
+
+`tools/test_zfs_mount_rw.py takeover`: a pool our own writer left open on the host under
+another id is mounted read-only and a write refused; after the owner's word and a restart
+it is taken over, the word is gone from the host record, the usual files are written, and
+after a power-off OpenZFS imports the pool unforced and finds it right.
