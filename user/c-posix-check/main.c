@@ -203,6 +203,74 @@ static void forks(void)
 	close(l);
 	step("a server forks two workers that accept on its listening socket and count in shared memory", listening && bad == 0 && served[0] == 4 && served[1] == 4 && ended == 2 && count != MAP_FAILED && *count == 8, "listening %d, served %d and %d, %d failed, %d workers ended well, shared count %d", listening, served[0], served[1], bad, ended, count != MAP_FAILED ? *count : -1);
 
+	/* A killed parent: twenty children each hold one end of a socket pair and one of a
+	 * pipe whose other ends only the parent has. When the parent is killed outright
+	 * every child must read end-of-file on both at once, and a write to the parent
+	 * must fail with EPIPE: this is how a child learns it is alone (Node's children on
+	 * their channel, a shell's pipeline). */
+	{
+		enum { KIDS = 20 };
+		int report[2] = { -1, -1 };
+		int piped = pipe(report) == 0;
+		pid_t mid = piped ? fork() : -1;
+		if (mid == 0) {
+			signal(SIGPIPE, SIG_IGN);
+			close(report[0]);
+			int mine[2 * KIDS], held = 0;
+			for (int i = 0; i < KIDS; i++) {
+				/* (Every child a socket pair, the first eight a pipe too: a fork hands
+				 * over 64 pipes at most, and a socket pair is two.) */
+				int sp[2], pp[2] = { -1, -1 };
+				if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) || (i < 8 && pipe(pp))) _exit(40);
+				pid_t k = fork();
+				if (k < 0) _exit(errno == ENOMEM ? 41 : errno == EAGAIN ? 43 : 44);
+				if (k == 0) {
+					/* The child's ends: sp[1] and the pipe's read end. The parent's
+					 * ends, its own and those of the children before it, are not its
+					 * to hold: with them open nobody would ever see end-of-file. */
+					close(sp[0]);
+					if (pp[1] >= 0) close(pp[1]);
+					for (int j = 0; j < held; j++) close(mine[j]);
+					char b = 0, r = 'r';
+					if (write(report[1], &r, 1) != 1) _exit(42);
+					long got = read(sp[1], &b, 1);
+					long got2 = pp[0] >= 0 ? read(pp[0], &b, 1) : 0;
+					long put = write(sp[1], "x", 1);
+					char e = got == 0 && got2 == 0 && put == -1 && errno == EPIPE ? 'e' : 'X';
+					write(report[1], &e, 1);
+					_exit(0);
+				}
+				close(sp[1]);
+				mine[held++] = sp[0];
+				if (pp[0] >= 0) {
+					close(pp[0]);
+					mine[held++] = pp[1];
+				}
+			}
+			for (;;) pause();
+		}
+		close(report[1]);
+		int ready = 0, eof = 0, wrong = 0;
+		char b;
+		struct pollfd pf = { report[0], POLLIN, 0 };
+		while (mid > 0 && ready < KIDS && poll(&pf, 1, 20000) == 1 && read(report[0], &b, 1) == 1) ready += b == 'r';
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int st = 0;
+		int killed = mid > 0 && kill(mid, SIGKILL) == 0 && waitpid(mid, &st, 0) == mid && WIFSIGNALED(st);
+		while (killed && eof + wrong < KIDS && poll(&pf, 1, 5000) == 1 && read(report[0], &b, 1) == 1) {
+			if (b == 'e') eof++; else wrong++;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+		/* The children were the only other holders of the report pipe: end-of-file
+		 * says the last of them is gone. */
+		int gone = poll(&pf, 1, 5000) == 1 && read(report[0], &b, 1) == 0;
+		close(report[0]);
+		step("a killed parent's twenty children read end-of-file on their socket pairs and pipes within a second and end", ready == KIDS && killed && eof == KIDS && wrong == 0 && ms < 1000 && gone,
+		     "%d ready, %d saw it, %d wrong, %ld ms, all gone %d, parent's status %#x", ready, eof, wrong, ms, gone, st);
+	}
+
 	/* System V: a segment and a semaphore by key; a forked child attaches the segment
 	 * and both sides take turns under the semaphore. */
 	int shm = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), again = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), eexist = errno;

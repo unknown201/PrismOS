@@ -985,8 +985,9 @@ pub mod link {
 
     pub const END_READ: u64 = 1;
     pub const END_WRITE: u64 = 2;
-    /// The most pipes one `SPAWN` hands over.
-    pub const SPAWN_PIPES: usize = 16;
+    /// The most pipes one `SPAWN` or `FORK` hands over (a socket pair is two). Each is a
+    /// word of the request and a capability slot of the child from `slots::PIPE0`.
+    pub const SPAWN_PIPES: usize = 64;
     /// A shared pipe: one header page, then the bytes.
     pub const PIPE_PAGES: u64 = 17;
     pub const PIPE_BYTES: u32 = 64 << 10;

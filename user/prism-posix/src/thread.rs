@@ -88,6 +88,11 @@ pub unsafe extern "C" fn __prism_clone(
     if stack.is_null() {
         return -EINVAL;
     }
+    // (A thread's records are lasting: see `crate::short`. EAGAIN is what
+    // `pthread_create` gives for a lack of resources.)
+    if crate::short() {
+        return -crate::EAGAIN;
+    }
     let Ok(ipc_frame) = mem::alloc_frames(1) else { return -ENOMEM };
     let record = Box::into_raw(Box::new(Start {
         start,
