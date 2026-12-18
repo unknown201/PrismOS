@@ -3204,6 +3204,39 @@ memory onto anonymous objects and a fork request to procd), and what importing a
 image takes (layers to one root archive, the configuration to a manifest; which
 workloads stay on the Linux layer). Read from the code; nothing built.
 
+### Results on the sixth round's head (run 2026-12-18)
+
+Run once, on the code of d9fef83 (Node, libuv and the test volume rebuilt on it):
+
+| Run | Result | Before |
+|---|---|---|
+| Node's tests, four at a time, 4 CPUs, 60 s each | 1,959 tests: **1,786 ok, 125 FAIL, 4 TIMEOUT, 44 skip** | 1,774 ok, 123 FAIL, 18 TIMEOUT, 44 skip |
+| libuv's suite | 450 tests: **359 pass, 31 skip, 60 fail** | 356 / 31 / 63 |
+| `tools/regress_native.sh` | all six parts pass | the same |
+| `tools/regress_linux.sh` | all pass but `stress` (stops at exitbusy) and `node-bun` (bun without `-cpu max`) | the same two, known |
+
+Node by module (ok of tests): child-process 70 of 121, fs 325 of 389, net 153 of 174,
+http 424 of 429, stream 228 of 232, worker 142 of 152, crypto 158 of 169, buffer 70 of
+75, zlib 89 of 90, dns 31 of 32, timers 61, event-emitter 26 and events 9 all.
+
+libuv: newly passing `ipc_listen_after_write`, `ipc_listen_before_write`,
+`ipc_tcp_connection`, `multiple_listen`; newly failing `poll_duplex` (a poll callback
+got EBADF, test-poll.c line 212; it passed in round five and failed before that: not
+looked into, may be a race rather than this round's change).
+
+Faults in the Node run: six Node processes ended by SIGSEGV, five of them now with the
+library's line "out of memory (the budget has 0 KiB left; memory mapped by the program
+itself is given at the first touch)" (V8's own mappings, the case the table above
+leaves open), one by a general-protection fault at address 0 that is not explained.
+
+After those runs, on c054880 (netd and the C library changed again: own-address
+connections and the inherited bound socket): `run c-sock-check` and
+`tools/regress_native.sh` pass. Not run on c054880: Node's tests, the libuv suite,
+`regress_linux.sh`; Node was not relinked on it. Not run this round at all: Node's
+cluster tests (not among the 1,959; they are what the shared listener is for and were
+72 of 88 in round five), `test_process_tree.py`, `test_app_install.py`,
+`test_pkg_faults.py`, `run c-oom-check` on the final head (it passed on bc494ee).
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
