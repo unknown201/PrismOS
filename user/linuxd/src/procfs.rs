@@ -74,6 +74,17 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
     let (owner, pid) = {
         (prism_abi::auth::principal_of(vcell.owner), vcell.pid)
     };
+    // /proc/1: a program with no pid 1 of its own sees its first process there, as a
+    // container's init (Frigate's restart button reads psutil.Process(1) before it signals,
+    // and failed with "process PID not found (pid=1)"); kill(1) reaches the same process.
+    let init = {
+        let mine: Vec<(u32, u32)> = cells.iter().filter(|c| prism_abi::auth::principal_of(c.owner) == owner)
+            .map(|c| (c.pid, c.ppid.load(core::sync::atomic::Ordering::Relaxed))).collect();
+        if mine.iter().any(|(p, _)| *p == 1) { None }
+        else { mine.iter().filter(|(_, pp)| !mine.iter().any(|(p, _)| p == pp)).map(|(p, _)| *p).min() }
+    };
+    let asked = scope;
+    let scope = if scope == 1 && let Some(first) = init { first } else { scope };
     let mut busy: Vec<u32> = Vec::new();
     let snapshots: Vec<_> = cells.iter()
         .filter(|c| prism_abi::auth::principal_of(c.owner) == owner && (scope == SCOPE_ALL || c.pid == scope))
@@ -151,9 +162,10 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
     // process looked up by pid that is gone loses its entry.
     if scope == SCOPE_ALL {
         vfs.nodes[root].children.retain(|(name, _)| name.parse::<u32>().ok().is_none_or(|n| busy.contains(&n))
-            || snapshots.iter().any(|s| name == &alloc::format!("{}", s.0)));
+            || snapshots.iter().any(|s| name == &alloc::format!("{}", s.0))
+            || (name == "1" && init.is_some_and(|first| snapshots.iter().any(|s| s.0 == first) || busy.contains(&first))));
     } else if scope != SCOPE_NONE && snapshots.is_empty() && !busy.contains(&scope) {
-        let gone = alloc::format!("{scope}");
+        let gone = alloc::format!("{asked}");
         vfs.nodes[root].children.retain(|(name, _)| name != &gone);
     }
     let uptime = crate::sys::now_us();
@@ -181,8 +193,9 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
     }
     vfs.put_file("/proc/filesystems", b"nodev\ttmpfs\nnodev\tproc\nnodev\tcasfs\n");
     for (process, comm, exe, stat, status, statm, mounts, fds, cmdline, maps) in snapshots {
-        for base in [alloc::format!("/proc/{process}"), String::from("/proc/self")] {
+        for base in [alloc::format!("/proc/{process}"), String::from("/proc/self"), String::from("/proc/1")] {
             if base == "/proc/self" && process != pid { continue; }
+            if base == "/proc/1" && init != Some(process) { continue; }
             for (name, bytes) in [("stat", stat.as_bytes()), ("status", status.as_bytes()), ("statm", statm.as_bytes()), ("comm", comm.as_bytes()), ("mounts", mounts.as_bytes()), ("cmdline", cmdline.as_bytes()), ("cgroup", b"0::/
 ".as_slice())] {
                 vfs.put_file(&alloc::format!("{base}/{name}"), bytes);

@@ -21,4 +21,9 @@ deadline = time.monotonic() + 5
 while not got and time.monotonic() < deadline:
     time.sleep(0.05)
 assert got == [signal.SIGUSR1], got
-print('python-probe: kill(1) reaches the first process OK', flush=True)
+# /proc/1 is the same process (psutil.Process(1), which the restart button reads first).
+with open('/proc/1/stat') as file:
+    stat = file.read()
+assert stat.startswith('%d (' % os.getpid()), stat[:40]
+assert '1' in os.listdir('/proc'), sorted(os.listdir('/proc'))[:20]
+print('python-probe: kill(1) and /proc/1 reach the first process OK', flush=True)

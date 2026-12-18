@@ -72,7 +72,8 @@ elif mode == 'load':
         os.waitpid(pid, 0)
 elif mode == 'outsider':
     mine = {os.getpid()}
-    seen = {int(p) for p in os.listdir('/proc') if p.isdigit()}
+    # /proc/1 is this program's own first process (a container's init), here ourselves.
+    seen = {int(p) for p in os.listdir('/proc') if p.isdigit()} - {1}
     assert seen == mine, f'/proc shows processes of another program: {sorted(seen - mine)}'
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     try:

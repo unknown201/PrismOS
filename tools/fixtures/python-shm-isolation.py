@@ -28,7 +28,10 @@ if sys.argv[1] == 'outsider':
         pass
     print('python-probe: shared-memory account isolation OK', flush=True)
 else:
-    assert {int(pid) for pid in os.listdir('/proc') if pid.isdigit()} == {os.getpid()}, 'procfs exposed another service principal'
+    # /proc/1 is this program's own first process (a container's init), here ourselves.
+    assert {int(pid) for pid in os.listdir('/proc') if pid.isdigit()} - {1} == {os.getpid()}, 'procfs exposed another service principal'
+    with open('/proc/1/stat') as file:
+        assert file.read().startswith('%d (' % os.getpid()), '/proc/1 is not our first process'
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind('/tmp/prism-private-sock')
     listener.listen(1)
