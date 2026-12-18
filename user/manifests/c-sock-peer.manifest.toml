@@ -1,0 +1,16 @@
+# Another workload beside c-sock-check, for its isolation step: it listens on port 7112 of
+# its own interface and prints `c-posix-check: peer ACCEPTED` if anyone connects. What
+# c-sock-check sends to its own address or to the loopback address must never arrive here
+# (docs/proposals/2026-11-29-native-node.md, "Sockets: who holds them").
+[program]
+name = "c-sock-peer"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+
+[[component]]
+name = "c-sock-peer"
+binary = "c-posix-check"
+args = "peer"
+services = ["net", "store"]

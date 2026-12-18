@@ -1078,6 +1078,22 @@ static void sockets(void)
 	}
 	step("a bound socket two children inherit is one listener, reached by the loopback and by the interface's own address", ok && ilost == 0 && iby[0] >= 3 && iby[1] >= 3 && own_ok == 10, "%d %d of 20, %d by its own address, %d lost, errno %d", iby[0], iby[1], own_ok, ilost, errno);
 	close(ip2[0]);
+
+	/* What this workload sends to its own address stays in its own interface: a port
+	 * nobody here listens on is refused at once by both of its local addresses, also
+	 * while another workload (c-sock-peer, if it runs) listens on that port. */
+	int refused[2] = {0}, errs[2] = {0};
+	long r0 = ms_now();
+	for (int i = 0; i < 2; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(PORT + 12) };
+		to.sin_addr.s_addr = i ? mine.sin_addr.s_addr : htonl(INADDR_LOOPBACK);
+		refused[i] = connect(c, (struct sockaddr *)&to, sizeof to) == -1;
+		errs[i] = errno;
+		close(c);
+	}
+	long rt = ms_now() - r0;
+	step("a port nobody in this workload listens on is refused by its loopback and its own address", refused[0] && refused[1] && errs[0] == ECONNREFUSED && errs[1] == ECONNREFUSED && rt < 3000, "loopback %d (errno %d), own address %d (errno %d), %ld ms", refused[0], errs[0], refused[1], errs[1], rt);
 }
 
 /* `run c-app-check`: the archive the manifest carries, read-only at /app
@@ -1375,6 +1391,24 @@ int main(int argc, char **argv)
 		step("MAP_POPULATE beyond the budget is ENOMEM; within it, given; address space without memory (MAP_NORESERVE) is not counted", m == MAP_FAILED && e == ENOMEM && l != MAP_FAILED && s != MAP_FAILED, "%p errno %d, %p, %p", m, e, l, s);
 		puts(failed ? "c-posix-check: oom FAILED" : "c-posix-check: oom OK");
 		return failed != 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "peer")) {
+		/* `run c-sock-peer`: another workload's listener, for c-sock-check's step. */
+		struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(PORT + 12) };
+		int l = socket(AF_INET, SOCK_STREAM, 0);
+		if (bind(l, (struct sockaddr *)&at, sizeof at) || listen(l, 8)) {
+			printf("c-posix-check: peer FAILED to listen (errno %d)\n", errno);
+			return 1;
+		}
+		printf("c-posix-check: peer listening on port %d\n", PORT + 12);
+		fflush(stdout);
+		for (;;) {
+			int c = accept(l, NULL, NULL);
+			if (c < 0) continue;
+			printf("c-posix-check: peer ACCEPTED a connection\n");
+			fflush(stdout);
+			close(c);
+		}
 	}
 	if (argc > 1 && !strcmp(argv[1], "sockets")) {
 		service_home();
