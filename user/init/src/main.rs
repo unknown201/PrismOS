@@ -22,6 +22,7 @@ extern crate alloc;
 
 mod host;
 mod install;
+mod tpm;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -337,6 +338,13 @@ fn main(_arg: u64) {
     // casd's first message is the secret; it answers once its pool is mounted, or says why
     // not: blank partitions and no secret, an encrypted pool and no (right) secret, no
     // PrismOS on the disk. Then the node is in setup mode until the setup page gives it one.
+    // A machine no host gives the secret to asks its TPM for it (roadmap Section 6.2),
+    // unless it is set to wait for a person. `opt/prism/tpm-keep` = 1 (tests): the host's
+    // secret is treated as a person's, and so sealed.
+    let by_person = host::setting("unlock").as_deref().map(|t| t.trim_ascii()) == Some(b"person");
+    let from_host = !key.is_empty() && fw_cfg_file("opt/prism/tpm-keep").as_deref().map(|t| t.trim_ascii()) != Some(b"1");
+    let from_tpm = if key.is_empty() && !by_person { tpm::unlock() } else { None };
+    let key = from_tpm.clone().unwrap_or(key);
     let key = match prism_store::Store(fs_ep).unlock(&key) {
         Ok(()) => key,
         Err(e) if matches!(e.errno, store::EBLANK | LOCKED | store::ENODISK) => {
@@ -387,6 +395,13 @@ fn main(_arg: u64) {
             key
         }
     };
+    // A secret that came from a person (the setup or unlock page) is given to the TPM to
+    // keep, so that the next start needs nobody; `unlock = person` keeps no slot.
+    if by_person {
+        tpm::forget();
+    } else if !from_host && !key.is_empty() && from_tpm.as_ref() != Some(&key) {
+        tpm::keep(&key);
+    }
     {
         let mut g = SUP.lock();
         let s = g.as_mut().unwrap();

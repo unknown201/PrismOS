@@ -739,6 +739,7 @@ dependencies = [
  "prism-rt",
  "prism-store",
  "prism-tar",
+ "prism-tpm",
  "spin 0.10.1",
 ]
 
