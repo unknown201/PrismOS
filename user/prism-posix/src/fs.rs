@@ -798,6 +798,11 @@ impl Files {
                 _ => {}
             }
         }
+        // What had been passed over a socket pair whose reading end just closed, and was
+        // never received, is closed with it.
+        while let Some(passed) = crate::local::dropped() {
+            let _ = self.release(passed);
+        }
         Ok(0)
     }
 

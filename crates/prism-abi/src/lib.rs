@@ -814,6 +814,38 @@ pub mod link {
     /// archive and no other's: procd reads the name from the caller's manifest, never
     /// from the request. Label 1 with ENOENT: its manifest carries none.
     pub const APP_OPEN: u64 = 25;
+    /// Hand descriptors to whoever reads a shared pipe (`sendmsg` with SCM_RIGHTS on a
+    /// socket pair): data[0] = the pipe the caller writes (it must hold that end),
+    /// data[1] = the pipe's `tail` where the bytes that carry them start, data[2] = n (at
+    /// most `PASS_MAX`), then `PASS_WORDS` words a descriptor: its kind (`PASS_*`), two
+    /// words procd checks (ends of shared pipes the caller holds: their ids; a TCP socket:
+    /// its handle at netd) and three it hands on as they are (the sender's description:
+    /// flags, a listener's port and address, a file's position). Nothing is passed that
+    /// a child could not be started with: pipe ends the caller holds, and its TCP
+    /// sockets, for a taker on the caller's network and of its principal (procd tells
+    /// netd who holds a socket, as for a child). Until taken, what was passed is held
+    /// for the pipe: its ends stay open and its sockets stay at netd though the sender
+    /// closes its own, and all of it goes when the pipe's last reader does.
+    pub const PASS: u64 = 26;
+    /// The next descriptor passed on a pipe the caller reads: data[0] = the pipe,
+    /// data[1] = its `head` after the caller's read (what was passed with bytes before
+    /// that is due). Reply label 0: data[0..PASS_WORDS] as in `PASS`, with the kind
+    /// `PASS_LOST` for one the caller may not have (a socket of another network); for a
+    /// pipe end, cap[0] (and cap[1], a socket pair's second pipe) = its frame, and the
+    /// caller holds those ends from now on. Label 2: nothing more is due.
+    pub const TAKE: u64 = 27;
+    pub const PASS_MAX: usize = 8;
+    pub const PASS_WORDS: usize = 6;
+    pub const PASS_PIPE_READ: u64 = 0;
+    pub const PASS_PIPE_WRITE: u64 = 1;
+    pub const PASS_PAIR: u64 = 2;
+    pub const PASS_TCP: u64 = 3;
+    /// Kinds procd only hands on (the taker opens them itself, with its own rights): the
+    /// console, /dev/null, a file of the store by its node.
+    pub const PASS_CONSOLE: u64 = 4;
+    pub const PASS_NULL: u64 = 5;
+    pub const PASS_FILE: u64 = 6;
+    pub const PASS_LOST: u64 = u64::MAX;
     pub const LOCK_UNLOCK: u64 = 0;
     pub const LOCK_SHARED: u64 = 1;
     pub const LOCK_EXCLUSIVE: u64 = 2;
@@ -852,6 +884,9 @@ pub mod link {
         pub tail: core::sync::atomic::AtomicU32,
         pub readers: core::sync::atomic::AtomicU32,
         pub writers: core::sync::atomic::AtomicU32,
+        /// Descriptors passed on this pipe and not taken yet (`PASS`, `TAKE`): procd's
+        /// alone to write. A reader asks procd only while it is not 0.
+        pub passes: core::sync::atomic::AtomicU32,
     }
 }
 

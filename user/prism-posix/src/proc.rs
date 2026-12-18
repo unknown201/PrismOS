@@ -181,6 +181,98 @@ pub(crate) fn attach_pipe(id: u64, frame: prism_abi::CapSlot, ends: u64) -> Resu
     Ok(pipe)
 }
 
+/// What procd is told of descriptors that go to another process over a socket pair
+/// (`sendmsg` with SCM_RIGHTS; `link::PASS`): a child could be started with each of
+/// them. A pipe among them becomes a shared one here. Anything else (a UDP socket, a
+/// folder, an epoll instance) is not passed: EINVAL.
+pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PASS_WORDS]>, i64> {
+    if descs.len() > link::PASS_MAX {
+        return Err(EINVAL);
+    }
+    descs
+        .iter()
+        .map(|desc| {
+            let d = desc.lock();
+            let flags = d.flags as u64;
+            Ok(match &d.kind {
+                Kind::Console => [link::PASS_CONSOLE, 0, 0, flags, 0, 0],
+                Kind::Null => [link::PASS_NULL, 0, 0, flags, 0, 0],
+                Kind::File { id, pos, .. } => [link::PASS_FILE, 0, 0, flags, *id, *pos],
+                Kind::Net(sock) if crate::net::tcp_of(sock).is_some() => {
+                    let (handle, listener) = crate::net::tcp_of(sock).unwrap();
+                    let (port, addr) = listener.unwrap_or((0, 0));
+                    [link::PASS_TCP, handle, 0, flags, (listener.is_some() as u64) << 16 | port as u64, addr as u64]
+                }
+                Kind::Net(Sock::Local(Obj::PipeRead(p))) => [link::PASS_PIPE_READ, share_pipe(p)?, 0, flags, 0, 0],
+                Kind::Net(Sock::Local(Obj::PipeWrite(p))) => [link::PASS_PIPE_WRITE, share_pipe(p)?, 0, flags, 0, 0],
+                Kind::Net(Sock::Local(Obj::Pair { rx, tx })) => [link::PASS_PAIR, share_pipe(rx)?, share_pipe(tx)?, flags, 0, 0],
+                _ => return Err(EINVAL),
+            })
+        })
+        .collect()
+}
+
+/// `link::PASS`: `items` go to whoever reads pipe `id`, with its bytes from `at` on.
+pub(crate) fn pass(id: u64, at: u32, items: &[[u64; link::PASS_WORDS]]) -> Result<(), i64> {
+    let mut m = ipc::Message::new(link::PASS).word(id).word(at as u64).word(items.len() as u64);
+    for w in items.iter().flatten() {
+        m = m.word(*w);
+    }
+    ask(m).map(|_| ())
+}
+
+/// `link::TAKE`: the next descriptor passed on pipe `id` with bytes before `upto`, as an
+/// open description of this process. None: no more are due. Some(None): one was passed
+/// that this process may not have.
+pub(crate) fn take(id: u64, upto: u32) -> Option<Option<Arc<Mutex<Desc>>>> {
+    let r = ask(ipc::Message::new(link::TAKE).word(id).word(upto as u64)).ok()?;
+    if r.label() != 0 {
+        return None;
+    }
+    let w: [u64; link::PASS_WORDS] = core::array::from_fn(|i| r.word(i));
+    let caps = r.caps();
+    // An end of a shared pipe: the pipe as this process has it already, or its frame.
+    let mut used = 0;
+    let mut pipe = |id: u64, ends: u64| -> Option<Arc<Pipe>> {
+        let frame = caps.get(used).copied();
+        used += 1;
+        let known = SHARED.lock().iter().filter_map(Weak::upgrade).find(|p| p.shared_id() == Some(id));
+        match known {
+            Some(p) => {
+                p.hold(ends);
+                if let Some(frame) = frame {
+                    let _ = cap::delete(frame);
+                }
+                Some(p)
+            }
+            None => attach_pipe(id, frame?, ends).ok(),
+        }
+    };
+    let kind = match w[0] {
+        link::PASS_CONSOLE => Some(Kind::Console),
+        link::PASS_NULL => Some(Kind::Null),
+        link::PASS_FILE => return Some(Files::open_node(w[4], w[3] as i64, w[5]).ok()),
+        link::PASS_TCP => Some(Kind::Net(crate::net::inherited(w[1], (w[4] >> 16 != 0).then_some((w[4] as u16, w[5] as u32))))),
+        link::PASS_PIPE_READ => pipe(w[1], link::END_READ).map(|p| Kind::Net(Sock::Local(Obj::PipeRead(p)))),
+        link::PASS_PIPE_WRITE => pipe(w[1], link::END_WRITE).map(|p| Kind::Net(Sock::Local(Obj::PipeWrite(p)))),
+        link::PASS_PAIR => match (pipe(w[1], link::END_READ), pipe(w[2], link::END_WRITE)) {
+            (Some(rx), Some(tx)) => Some(Kind::Net(Sock::Local(Obj::Pair { rx, tx }))),
+            (a, b) => {
+                // (One of the two could not be mapped: the other is given up again.)
+                if let Some(p) = a {
+                    p.close_ends(link::END_READ);
+                }
+                if let Some(p) = b {
+                    p.close_ends(link::END_WRITE);
+                }
+                None
+            }
+        },
+        _ => None,
+    };
+    Some(kind.map(|kind| Arc::new(Mutex::new(Desc { kind, flags: w[3] as i64, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }))))
+}
+
 /// Open an installed shared object by its file name (`link::LIB_OPEN`): its id, its
 /// length, and where its bytes are mapped (read-only) with the frame's capability.
 pub(crate) fn lib_open(name: &str) -> Result<(u64, u64, u64, prism_abi::CapSlot), i64> {

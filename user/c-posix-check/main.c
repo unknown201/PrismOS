@@ -101,6 +101,39 @@ static struct flock range(short type, off_t start, off_t len)
 
 static pid_t start(const char *a, const char *b, int in, int out);
 
+/* Descriptors over a socket pair (SCM_RIGHTS): `text` and `n` descriptors in one message. */
+static ssize_t send_fds(int over, const char *text, const int *fds, int n)
+{
+	char control[CMSG_SPACE(4 * sizeof(int))] = {0};
+	struct iovec iov = { (void *)text, strlen(text) };
+	struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = CMSG_SPACE(n * sizeof(int)) };
+	struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+	c->cmsg_level = SOL_SOCKET;
+	c->cmsg_type = SCM_RIGHTS;
+	c->cmsg_len = CMSG_LEN(n * sizeof(int));
+	memcpy(CMSG_DATA(c), fds, n * sizeof(int));
+	return sendmsg(over, &m, 0);
+}
+
+/* The bytes of one message and the descriptors that came with it: how many, or -1. */
+static int recv_fds(int over, char *text, size_t max, int *fds, int room)
+{
+	char control[CMSG_SPACE(4 * sizeof(int))] = {0};
+	struct iovec iov = { text, max - 1 };
+	struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = CMSG_SPACE(room * sizeof(int)) };
+	ssize_t got = recvmsg(over, &m, 0);
+	if (got < 0) return -1;
+	text[got] = 0;
+	/* (One control message is all that comes: the descriptors.) */
+	int n = 0;
+	struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+	if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+		n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+		memcpy(fds, CMSG_DATA(c), n * sizeof(int));
+	}
+	return n;
+}
+
 static int connect_to(const char *ip)
 {
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(PORT) };
@@ -155,6 +188,27 @@ static int socket_child(const char *what, const char *arg)
 		/* And its /tmp is its parent's: the file the parent left there. */
 		snprintf(reply, sizeof reply, "%s/left-by-a-run", tmp);
 		return access("/tmp/left-by-a-run", F_OK) == 0 && access(reply, F_OK) == 0 ? 0 : 53;
+	}
+	if (!strcmp(what, "passrecv")) {
+		/* A socket pair's end as standard input. One message brings a listening
+		 * socket and a pipe's writing end: it says so into the pipe, accepts on the
+		 * listener, and passes the connection back without a word on it. */
+		int got[4] = { -1, -1, -1, -1 };
+		int n = recv_fds(0, buf, sizeof buf, got, 4);
+		if (n != 2 || strcmp(buf, "take these")) return 60 + (n < 0 ? 9 : n);
+		if (write(got[1], "P", 1) != 1) return 71;
+		close(got[1]);
+		int c = accept(got[0], NULL, NULL);
+		if (c < 0) return 72;
+		close(got[0]);
+		if (send_fds(0, "a connection", &c, 1) != 12) return 73;
+		/* (Its own copy goes at once, before the parent has received it.) */
+		close(c);
+		return 0;
+	}
+	if (!strcmp(what, "passdrop")) {
+		/* Leaves without receiving what was passed to it. */
+		return read(0, buf, 1) == 1 ? 0 : 61;
 	}
 	if (!strcmp(what, "sockhold")) {
 		/* Holds the connection it was handed and does nothing with it. */
@@ -732,6 +786,67 @@ static void sockets(void)
 	close(c);
 	rc = finish(client);
 	step("and the listening socket is still the parent's", ok && rc == 'y', "client %d", rc);
+
+	/* Descriptors passed over a socket pair (SCM_RIGHTS). Inside this process first:
+	 * a pipe's reading end goes over a pair and comes out as a new descriptor of it. */
+	int sv[2], pp[2], got[4] = { -1, -1, -1, -1 };
+	char text[32] = "";
+	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pp) == 0;
+	ok = ok && send_fds(sv[0], "inside", &pp[0], 1) == 6;
+	int n = ok ? recv_fds(sv[1], text, sizeof text, got, 4) : -1;
+	ok = ok && n == 1 && !strcmp(text, "inside") && got[0] != pp[0] && close(pp[0]) == 0 && write(pp[1], "z", 1) == 1 && read(got[0], text, 1) == 1 && text[0] == 'z';
+	step("a pipe's end passed over a socket pair inside the process is read through the new descriptor", ok, "%d descriptors, errno %d", n, errno);
+	close(got[0]);
+	close(pp[1]);
+	close(sv[0]);
+	close(sv[1]);
+
+	/* To a child: the listening socket and a pipe's writing end in one message, this
+	 * process's own copies closed before the child has received them. The child
+	 * accepts, and passes the connection back; this process answers the client on it. */
+	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pp) == 0;
+	pid_t taker = start("passrecv", "", sv[1], -1);
+	close(sv[1]);
+	int both[2] = { dup(l), pp[1] };
+	ok = ok && taker > 0 && send_fds(sv[0], "take these", both, 2) == 10;
+	close(both[0]);
+	close(pp[1]);
+	client = start("sockc", ip, -1, -1);
+	g = 0;
+	ok = ok && read(pp[0], &g, 1) == 1 && g == 'P' && read(pp[0], &g, 1) == 0;
+	step("a child writes into the pipe end that was passed to it, and the pipe ends when the child closes it", ok, "errno %d", errno);
+	got[0] = -1;
+	n = recv_fds(sv[0], text, sizeof text, got, 4);
+	rs = finish(taker);
+	memset(buf, 0, sizeof buf);
+	ok = n == 1 && !strcmp(text, "a connection") && read(got[0], buf, sizeof buf) == 2 && !memcmp(buf, "hi", 2) && write(got[0], "pb:hi", 5) == 5;
+	close(got[0]);
+	rc = finish(client);
+	step("a child accepts on the listening socket passed to it and passes the connection back; the parent answers on it", ok && rs == 0 && rc == 'p', "child %d, client %d, %d descriptors, errno %d", rs, rc, n, errno);
+	close(sv[0]);
+	close(pp[0]);
+
+	/* Passed to a child that leaves without receiving: what was on its way is closed.
+	 * (First what no child could be started with either: a datagram socket is not
+	 * passed to another process, and nothing of that message is sent.) */
+	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pp) == 0;
+	taker = start("passdrop", "", sv[1], -1);
+	close(sv[1]);
+	u = socket(AF_INET, SOCK_DGRAM, 0);
+	ssize_t sent = send_fds(sv[0], "no", &u, 1);
+	int e = errno, bad = 999;
+	ssize_t sent2 = send_fds(sv[0], "no", &bad, 1);
+	step("a datagram socket is not passed to another process (EINVAL), nor a descriptor that is not open (EBADF)", ok && sent == -1 && e == EINVAL && sent2 == -1 && errno == EBADF, "%zd %d, %zd %d", sent, e, sent2, errno);
+	close(u);
+	ok = ok && send_fds(sv[0], "x", &pp[1], 1) == 1;
+	close(pp[1]);
+	rs = finish(taker);
+	struct pollfd pfd = { pp[0], POLLIN, 0 };
+	ok = ok && rs == 0 && poll(&pfd, 1, 5000) == 1 && read(pp[0], &g, 1) == 0;
+	step("what was passed to a child that left without receiving it is closed (the pipe ends)", ok, "child %d, errno %d", rs, errno);
+	close(sv[0]);
+	close(pp[0]);
+
 	close(l);
 }
 

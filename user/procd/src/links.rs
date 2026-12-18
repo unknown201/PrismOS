@@ -92,6 +92,37 @@ impl Pipe {
     }
 }
 
+/// A descriptor on its way from one process to whoever reads a pipe (`link::PASS`).
+struct Pass {
+    /// The pipe that carries it, and where in the pipe's bytes.
+    pipe: u64,
+    at: u32,
+    from: u64,
+    /// The sender's principal and its network at netd (None: it has none).
+    badge: Option<u64>,
+    net: Option<u64>,
+    words: [u64; link::PASS_WORDS],
+    /// Who holds it meanwhile: a holder of the pipe ends passed, and of the socket at
+    /// netd, that is no process (`FLIGHT` and a number of its own).
+    flight: u64,
+}
+
+/// Holders that are descriptors on their way, not processes.
+const FLIGHT: u64 = 1 << 62;
+
+impl Pass {
+    /// The pipe ends it carries: (pipe, end).
+    fn ends(&self) -> Vec<(u64, u64)> {
+        let w = &self.words;
+        match w[0] {
+            link::PASS_PIPE_READ => alloc::vec![(w[1], link::END_READ)],
+            link::PASS_PIPE_WRITE => alloc::vec![(w[1], link::END_WRITE)],
+            link::PASS_PAIR => alloc::vec![(w[1], link::END_READ), (w[2], link::END_WRITE)],
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// A file's pages as memory several processes of one principal map (`link::MAP_SHARE`).
 struct Mapping {
     id: u64,
@@ -157,6 +188,8 @@ struct Links {
     endpoint: CapSlot,
     procs: Vec<Linked>,
     pipes: Vec<Pipe>,
+    /// Descriptors passed and not taken yet, oldest first.
+    passes: Vec<Pass>,
     next_pipe: u64,
     locks: Table,
     /// The processes a lock kept waiting: told when one goes.
@@ -171,7 +204,7 @@ struct Links {
     tree_ntf: CapSlot,
 }
 
-static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0 });
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0 });
 
 impl Links {
     /// A lock went: whoever waited for one looks again.
@@ -201,6 +234,49 @@ impl Links {
         }
     }
 
+    /// The ends of pipe `id` that `pid` holds.
+    fn held(&self, id: u64, pid: u64) -> u64 {
+        self.pipes.iter().find(|p| p.id == id).and_then(|p| p.holders.iter().find(|(p, _)| *p == pid)).map_or(0, |(_, e)| *e)
+    }
+
+    /// `who` (a process, or a descriptor on its way) holds `ends` of pipe `id` too.
+    fn hold(&mut self, id: u64, who: u64, ends: u64) {
+        let Links { procs, pipes, .. } = self;
+        let Some(pipe) = pipes.iter_mut().find(|p| p.id == id) else { return };
+        match pipe.holders.iter_mut().find(|(p, _)| *p == who) {
+            Some(h) => h.1 |= ends,
+            None => pipe.holders.push((who, ends)),
+        }
+        pipe.recount(procs, who);
+    }
+
+    /// The header's count of what is on its way on pipe `id`.
+    fn count_passes(&self, id: u64) {
+        if let Some(pipe) = self.pipes.iter().find(|p| p.id == id) {
+            pipe.header().passes.store(self.passes.iter().filter(|p| p.pipe == id).count() as u32, Ordering::Release);
+        }
+    }
+
+    /// A descriptor on its way is given up: what held it for the pipe lets go.
+    fn drop_pass(&mut self, pass: &Pass) {
+        for (id, end) in pass.ends() {
+            self.close_ends(id, pass.flight, end);
+        }
+        if pass.words[0] == link::PASS_TCP {
+            let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pass.flight).call(crate::NET);
+        }
+    }
+
+    /// What is on its way on a pipe nobody can read any more is given up (which may
+    /// close the last reading end of another pipe: until nothing changes).
+    fn sweep(&mut self) {
+        while let Some(at) = self.passes.iter().position(|p| !self.pipes.iter().any(|x| x.id == p.pipe && x.holders.iter().any(|(_, e)| e & link::END_READ != 0))) {
+            let pass = self.passes.remove(at);
+            self.drop_pass(&pass);
+            self.count_passes(pass.pipe);
+        }
+    }
+
     /// A listener is closed: its name is free, and what waited at it ends.
     fn close_listener(&mut self, at: usize) {
         let listener = self.listeners.swap_remove(at);
@@ -208,6 +284,16 @@ impl Links {
             self.close_ends(reads, listener.pid, link::END_READ);
             self.close_ends(writes, listener.pid, link::END_WRITE);
         }
+    }
+}
+
+/// A process's principal and its network at netd (None: it has none; 0: the node's
+/// address), from procd's table (taken before this module's lock).
+fn who_of(pid: u64) -> (Option<u64>, Option<u64>) {
+    let t = crate::TABLE.lock();
+    match t.procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING) {
+        Some(p) => (Some(p.badge), (p.vif.is_some() || p.services.iter().any(|s| s == "net")).then(|| p.vif.map_or(0, |v| v.0))),
+        None => (None, None),
     }
 }
 
@@ -361,6 +447,7 @@ pub fn gone(pid: u64) {
         }
         _ => procs.retain(|p| p.pid != pid),
     }
+    l.sweep();
 }
 
 fn error(errno: u64) -> ipc::Message<'static> {
@@ -574,8 +661,112 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 }
             }
             link::PIPE_CLOSE => {
-                LINKS.lock().close_ends(words[0], caller, words[1]);
+                let mut l = LINKS.lock();
+                l.close_ends(words[0], caller, words[1]);
+                l.sweep();
                 ipc::Message::new(0)
+            }
+            link::PASS => {
+                let n = words[2] as usize;
+                let items: Vec<[u64; link::PASS_WORDS]> = (0..n.min(link::PASS_MAX)).map(|i| core::array::from_fn(|k| msg.word(3 + i * link::PASS_WORDS + k))).collect();
+                let (badge, net) = who_of(caller);
+                let mut l = LINKS.lock();
+                // Only what the caller holds, on a pipe it writes.
+                let mine = |l: &Links, w: &[u64; link::PASS_WORDS]| match w[0] {
+                    link::PASS_PIPE_READ => l.held(w[1], caller) & link::END_READ != 0,
+                    link::PASS_PIPE_WRITE => l.held(w[1], caller) & link::END_WRITE != 0,
+                    link::PASS_PAIR => w[1] != w[2] && l.held(w[1], caller) & link::END_READ != 0 && l.held(w[2], caller) & link::END_WRITE != 0,
+                    link::PASS_TCP => net.is_some(),
+                    link::PASS_CONSOLE | link::PASS_NULL | link::PASS_FILE => true,
+                    _ => false,
+                };
+                if n == 0 || n > link::PASS_MAX || badge.is_none() || l.held(words[0], caller) & link::END_WRITE == 0 || !items.iter().all(|w| mine(&l, w)) {
+                    error(EINVAL)
+                } else {
+                    let mut made: Vec<Pass> = Vec::new();
+                    let mut refused = false;
+                    for w in items {
+                        let pass = Pass { pipe: words[0], at: words[1] as u32, from: caller, badge, net, words: w, flight: FLIGHT | l.next_id };
+                        l.next_id += 1;
+                        for (id, end) in pass.ends() {
+                            l.hold(id, pass.flight, end);
+                        }
+                        // netd is told by procd that the socket is held on (it stays
+                        // though the sender closes its own).
+                        if w[0] == link::PASS_TCP && !ipc::Message::new(prism_abi::net::TCP_HOLD).word(net.unwrap_or(0)).word(w[1]).word(pass.flight).word(caller).call(crate::NET).is_ok_and(|r| r.label() == 0) {
+                            refused = true;
+                            break;
+                        }
+                        made.push(pass);
+                    }
+                    if refused {
+                        // (No such socket on the caller's network: nothing is passed.)
+                        for pass in &made {
+                            l.drop_pass(pass);
+                        }
+                        error(EINVAL)
+                    } else {
+                        if made.iter().any(|p| p.words[0] == link::PASS_TCP) && !l.net_pids.contains(&caller) {
+                            l.net_pids.push(caller);
+                        }
+                        l.passes.append(&mut made);
+                        l.count_passes(words[0]);
+                        ipc::Message::new(0)
+                    }
+                }
+            }
+            link::TAKE => {
+                let (badge, net) = who_of(caller);
+                let mut l = LINKS.lock();
+                let upto = words[1] as u32;
+                let due = if l.held(words[0], caller) & link::END_READ == 0 { None } else { l.passes.iter().position(|p| p.pipe == words[0] && (upto.wrapping_sub(p.at) as i32) > 0) };
+                match due {
+                    None => ipc::Message::new(2),
+                    Some(at) => {
+                        let pass = l.passes.remove(at);
+                        l.count_passes(pass.pipe);
+                        let mut w = pass.words;
+                        let mut frames: Vec<CapSlot> = Vec::new();
+                        // The taker is the sender's principal (a pipe is shared among one
+                        // principal's processes only: by `spawn` and by a named socket).
+                        let same = badge.is_some() && badge == pass.badge;
+                        match w[0] {
+                            link::PASS_TCP if same && net.is_some() && net == pass.net => {
+                                let held = ipc::Message::new(prism_abi::net::TCP_HOLD).word(net.unwrap_or(0)).word(w[1]).word(caller).word(pass.from).call(crate::NET).is_ok_and(|r| r.label() == 0);
+                                if held {
+                                    for p in [caller, pass.from] {
+                                        if !l.net_pids.contains(&p) {
+                                            l.net_pids.push(p);
+                                        }
+                                    }
+                                } else {
+                                    w[0] = link::PASS_LOST;
+                                }
+                                l.drop_pass(&pass);
+                            }
+                            link::PASS_PIPE_READ | link::PASS_PIPE_WRITE | link::PASS_PAIR if same => {
+                                for (id, end) in pass.ends() {
+                                    l.hold(id, caller, end);
+                                    frames.extend(l.pipes.iter().find(|p| p.id == id).map(|p| p.frame));
+                                }
+                                l.drop_pass(&pass);
+                            }
+                            link::PASS_CONSOLE | link::PASS_NULL | link::PASS_FILE if same => {}
+                            _ => {
+                                l.drop_pass(&pass);
+                                w[0] = link::PASS_LOST;
+                            }
+                        }
+                        let mut reply = ipc::Message::new(0);
+                        for word in w {
+                            reply = reply.word(word);
+                        }
+                        for frame in frames {
+                            reply = reply.cap(frame);
+                        }
+                        reply
+                    }
+                }
             }
             link::PIPE_WAKE => {
                 let l = LINKS.lock();
