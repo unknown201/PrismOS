@@ -7,7 +7,9 @@
  *
  * Attributes: POSIX_SPAWN_SETSIGMASK, _SETSIGDEF and _RESETIDS are accepted (a new
  * process has no handlers and one identity anyway; the mask is not carried yet). Process
- * groups, sessions and scheduling are refused with ENOSYS: nothing pretends.
+ * groups, sessions and scheduling are refused with ENOSYS: nothing pretends. One flag
+ * is PrismOS's own, PRISM_SPAWN_DETACHED (<prism/spawn.h>): the child is marked at procd
+ * as one that goes on after its parent, which any process of its tree may signal.
  * docs/proposals/2026-11-29-native-node.md, "Processes". */
 #include <spawn.h>
 #include <errno.h>
@@ -25,6 +27,8 @@ struct fdop {
 };
 
 #define PRISM_SPAWN 0x1000
+/* <prism/spawn.h>; told to the bottom half above the count of actions. */
+#define PRISM_SPAWN_DETACHED 0x4000
 
 struct action {
 	int cmd, fd, srcfd, oflag;
@@ -42,7 +46,7 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 	long count = 0, i = 0, r;
 	pid_t pid = 0;
 
-	if (attr && (attr->__flags & ~(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_RESETIDS)))
+	if (attr && (attr->__flags & ~(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_RESETIDS | PRISM_SPAWN_DETACHED)))
 		return ENOSYS;
 	/* The list is kept newest first; the actions are done oldest first. */
 	if (fa) for (op = fa->__actions; op; op = op->next) {
@@ -59,7 +63,7 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 		actions[i].mode = op->mode;
 		actions[i].path = (op->cmd == FDOP_OPEN || op->cmd == FDOP_CHDIR) ? op->path : 0;
 	}
-	r = __syscall(PRISM_SPAWN, &pid, path, actions, count, argv, envp);
+	r = __syscall(PRISM_SPAWN, &pid, path, actions, count | (attr && (attr->__flags & PRISM_SPAWN_DETACHED) ? 1L << 32 : 0), argv, envp);
 	free(actions);
 	if (r < 0) return -r;
 	if (res) *res = pid;

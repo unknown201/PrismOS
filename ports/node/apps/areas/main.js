@@ -186,6 +186,30 @@ const areas = {
     return `/json/list names ${list.length} target ("${list[0].title}"); Runtime.evaluate over the WebSocket gave ${answer}`;
   },
 
+  async inspector_self() {
+    // The process as its own debugger over the WebSocket (ended Node on 2026-12-18).
+    if (!process.features.inspector) return ['absent', 'built --without-inspector'];
+    const inspector = require('inspector');
+    inspector.open(0, '127.0.0.1');
+    const how = inspector.url();
+    const answer = await within(10000, new Promise((resolve, reject) => {
+      const ws = new WebSocket(how);
+      ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: '6*7' } }));
+      let value;
+      ws.onmessage = m => { const r = JSON.parse(m.data); if (r.id === 1) { value = r.result.result.value; ws.close(); } };
+      // The closing handshake is waited for: see below.
+      ws.onclose = () => resolve(value);
+      ws.onerror = e => reject(new Error(`websocket: ${e.message || e.error || e.type}`));
+    }));
+    // inspector.close() while the client's close frame is being answered ends Node with
+    // "Pure virtual function called" (the server sends two close frames and the second
+    // one's write callback finds its handler deleted: src/inspector_socket.cc,
+    // WsHandler::OnCloseFrameWritten; not a fault of the port).
+    inspector.close();
+    assert.strictEqual(answer, 42);
+    return `Runtime.evaluate over a WebSocket to the process's own inspector gave ${answer}`;
+  },
+
   async sqlite() {
     let sqlite;
     try { sqlite = require('node:sqlite'); } catch (e) { return ['absent', `built --without-sqlite: ${e.code}`]; }

@@ -381,6 +381,7 @@ pub fn recover() {
         done.push(id);
         match commit(&nodes) {
             Ok(()) => {
+                let _ = crate::store::retire_others(name, version);
                 finished += 1;
                 dprintln!("pkgd: {name} {version}: the install a restart interrupted is finished ({} files)", nodes.len() - 1);
             }

@@ -714,7 +714,11 @@ pub mod link {
     /// the start block (a frame the child's C library reads: arguments, environment,
     /// descriptors), cap[1] = the console for the child (the caller's own; without one the
     /// child gets the node's). Reply: data[0] = the child's process id.
+    /// `SPAWN_DETACHED` in data[0] marks the child as one that goes on after its parent:
+    /// `KILL` and `SIGNAL` of it are open to every process of its tree. It ends with the
+    /// tree like any other.
     pub const SPAWN: u64 = 2;
+    pub const SPAWN_DETACHED: u64 = 1 << 32;
     /// The caller ends: data[0] = its wait status (`exit code << 8`, or the signal that
     /// ended it). Kept for its parent's `WAIT`.
     pub const EXIT: u64 = 3;
@@ -723,7 +727,8 @@ pub mod link {
     /// killed: the signal's number); the child is forgotten. Label 2: none has ended yet.
     /// Label 1 with ECHILD: no such child.
     pub const WAIT: u64 = 4;
-    /// End a child: data[0] = its process id, data[1] = the signal to report as its end.
+    /// End a child, or a detached process of the caller's tree: data[0] = its process
+    /// id, data[1] = the signal to report as its end.
     pub const KILL: u64 = 5;
     /// Share a pipe with children to come: cap[0] = its frame (`PIPE_PAGES` pages, a
     /// `PipeHeader` first), data[0] = the ends the caller holds. procd keeps the header's
@@ -747,7 +752,8 @@ pub mod link {
     /// The most sockets one `SPAWN` hands over.
     pub const SPAWN_SOCKETS: usize = 64;
 
-    /// A signal for a child: data[0] = its process id, data[1] = the signal. The child's
+    /// A signal for a child, or for a detached process of the caller's tree: data[0] =
+    /// its process id, data[1] = the signal. The child's
     /// C library takes it with `SIGNALS` and acts on it (its handler, or the default).
     pub const SIGNAL: u64 = 9;
     /// Reply: data[0] = the signals sent to the caller since it last asked, bit `n - 1`
@@ -814,6 +820,42 @@ pub mod link {
     /// archive and no other's: procd reads the name from the caller's manifest, never
     /// from the request. Label 1 with ENOENT: its manifest carries none.
     pub const APP_OPEN: u64 = 25;
+    /// Hand descriptors to whoever reads a shared pipe (`sendmsg` with SCM_RIGHTS on a
+    /// socket pair): data[0] = the pipe the caller writes (it must hold that end),
+    /// data[1] = the pipe's `tail` where the bytes that carry them start, data[2] = n (at
+    /// most `PASS_MAX`), then `PASS_WORDS` words a descriptor: its kind (`PASS_*`), two
+    /// words procd checks (ends of shared pipes the caller holds: their ids; a TCP socket:
+    /// its handle at netd) and three it hands on as they are (the sender's description:
+    /// flags, a listener's port and address, a file's position). Nothing is passed that
+    /// a child could not be started with: pipe ends the caller holds, and its TCP
+    /// sockets, for a taker on the caller's network and of its principal (procd tells
+    /// netd who holds a socket, as for a child). Until taken, what was passed is held
+    /// for the pipe: its ends stay open and its sockets stay at netd though the sender
+    /// closes its own, and all of it goes when the pipe's last reader does.
+    pub const PASS: u64 = 26;
+    /// The next descriptor passed on a pipe the caller reads: data[0] = the pipe,
+    /// data[1] = its `head` after the caller's read (what was passed with bytes before
+    /// that is due). Reply label 0: data[0..PASS_WORDS] as in `PASS`, with the kind
+    /// `PASS_LOST` for one the caller may not have (a socket of another network); for a
+    /// pipe end, cap[0] (and cap[1], a socket pair's second pipe) = its frame, and the
+    /// caller holds those ends from now on. Label 2: nothing more is due.
+    pub const TAKE: u64 = 27;
+    pub const PASS_MAX: usize = 8;
+    pub const PASS_WORDS: usize = 6;
+    pub const PASS_PIPE_READ: u64 = 0;
+    pub const PASS_PIPE_WRITE: u64 = 1;
+    pub const PASS_PAIR: u64 = 2;
+    pub const PASS_TCP: u64 = 3;
+    /// Kinds procd only hands on (the taker opens them itself, with its own rights): the
+    /// console, /dev/null, a file of the store by its node.
+    pub const PASS_CONSOLE: u64 = 4;
+    pub const PASS_NULL: u64 = 5;
+    pub const PASS_FILE: u64 = 6;
+    /// A TCP socket that neither listens nor is connected: nothing of it is at netd yet,
+    /// only the address it was bound to (words 4 and 5: port, address). The taker gets a
+    /// socket bound the same way; each listens for itself.
+    pub const PASS_TCP_NEW: u64 = 7;
+    pub const PASS_LOST: u64 = u64::MAX;
     pub const LOCK_UNLOCK: u64 = 0;
     pub const LOCK_SHARED: u64 = 1;
     pub const LOCK_EXCLUSIVE: u64 = 2;
@@ -852,6 +894,9 @@ pub mod link {
         pub tail: core::sync::atomic::AtomicU32,
         pub readers: core::sync::atomic::AtomicU32,
         pub writers: core::sync::atomic::AtomicU32,
+        /// Descriptors passed on this pipe and not taken yet (`PASS`, `TAKE`): procd's
+        /// alone to write. A reader asks procd only while it is not 0.
+        pub passes: core::sync::atomic::AtomicU32,
     }
 }
 

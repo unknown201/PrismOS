@@ -94,21 +94,22 @@ index 80fe41f..e70e259 100644
  #endif
  
 diff --git a/src/unix/process.c b/src/unix/process.c
-index 539e7d9..0f9ec0c 100644
+index 539e7d9..885e1b6 100644
 --- a/src/unix/process.c
 +++ b/src/unix/process.c
-@@ -55,6 +55,10 @@
+@@ -55,6 +55,11 @@
  extern char **environ;
  #endif
  
 +#if defined(__prismos__)
 +# include <spawn.h>
++# include <prism/spawn.h>
 +#endif
 +
  #if defined(__linux__) || \
      defined(__GNU__)
  # include <grp.h>
-@@ -816,6 +820,118 @@ error:
+@@ -816,6 +821,122 @@ error:
  }
  #endif
  
@@ -117,7 +118,9 @@ index 539e7d9..0f9ec0c 100644
 + * carries the file actions out before main and then closes what is close-on-exec, so
 + * the parent needs no pipe to learn that the program has started: posix_spawn returns
 + * when it has, or with the reason it could not. No users or groups exist to switch to (EPERM, as to a
-+ * user who may not) and no child can leave its tree (detached: ENOTSUP). */
++ * user who may not). A detached child is marked as one that goes on after this process,
++ * which others of the tree may then signal; there is no session for it to lead, and it
++ * ends with the workload all the same (<prism/spawn.h>). */
 +static int uv__spawn_prismos(const uv_process_options_t* options,
 +                             int stdio_count,
 +                             int (*pipes)[2],
@@ -131,8 +134,8 @@ index 539e7d9..0f9ec0c 100644
 +  int err;
 +  int fd;
 +
-+  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID | UV_PROCESS_DETACHED))
-+    return (options->flags & UV_PROCESS_DETACHED) ? UV_ENOTSUP : UV_EPERM;
++  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID))
++    return UV_EPERM;
 +
 +  err = posix_spawnattr_init(&attrs);
 +  if (err != 0)
@@ -153,6 +156,8 @@ index 539e7d9..0f9ec0c 100644
 +  if (err == 0)
 +    err = posix_spawnattr_setflags(&attrs,
 +                                   POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
++  if (err == 0 && (options->flags & UV_PROCESS_DETACHED))
++    err = prism_spawnattr_setdetached(&attrs, 1);
 +  if (err == 0 && options->cwd != NULL)
 +    err = posix_spawn_file_actions_addchdir_np(&actions, options->cwd);
 +  if (err != 0)
@@ -227,7 +232,7 @@ index 539e7d9..0f9ec0c 100644
  static int uv__spawn_and_init_child_fork(const uv_process_options_t* options,
                                           int stdio_count,
                                           int (*pipes)[2],
-@@ -869,6 +985,12 @@ static int uv__spawn_and_init_child(
+@@ -869,6 +990,12 @@ static int uv__spawn_and_init_child(
    int exec_errorno;
    ssize_t r;
  
@@ -254,6 +259,27 @@ index 0a41391..4cb9ef4 100644
    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)))
      return UV__ERR(errno);
  #else
+diff --git a/test/run-tests.c b/test/run-tests.c
+index 9c2574e..8632d24 100644
+--- a/test/run-tests.c
++++ b/test/run-tests.c
+@@ -82,6 +82,16 @@ int main(int argc, char **argv) {
+   case 3: return run_test_part(argv[1], argv[2]);
+   case 4: return maybe_run_test(argc, argv);
+   default:
++#ifdef __prismos__
++    /* Several tests by name, one after the other in this runner: what a full run does
++     * with a part of the list (a test that fails only after another one). */
++    if (strcmp(argv[1], "--these") == 0) {
++      int i, failed = 0;
++      for (i = 2; i < argc; i++)
++        failed += run_test(argv[i], 0, i - 1) == 0;
++      return failed != 0;
++    }
++#endif
+     fprintf(stderr, "Too many arguments.\n");
+     fflush(stderr);
+     return EXIT_FAILURE;
 diff --git a/test/runner-unix.c b/test/runner-unix.c
 index 3d14cb6..49b64b8 100644
 --- a/test/runner-unix.c

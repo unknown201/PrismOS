@@ -9,7 +9,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use prism_abi::CapSlot;
 use prism_abi::link::{self, PipeHeader};
@@ -102,16 +102,33 @@ pub struct Timer {
 
 pub struct Pipe {
     buf: Mutex<Bytes>,
-    /// This program holds its reading end, its writing end.
-    reader: AtomicBool,
-    writer: AtomicBool,
+    /// How many open descriptions of this program hold its reading end, its writing end
+    /// (more than one: an end that was passed to this program which it held already).
+    reader: AtomicU32,
+    writer: AtomicU32,
+    /// Descriptors passed over it inside this program and not received yet (`sendmsg`
+    /// with SCM_RIGHTS on a socket pair of the program's own): where in its bytes, and
+    /// the open descriptions. Between processes procd keeps them (`link::PASS`).
+    rights: Mutex<Vec<(u32, Vec<Passed>)>>,
     wake: Wake,
 }
 
-/// Where a pipe's bytes are: in the program, or, once a child was given an end of it, in
-/// a frame every holder maps (`prism_abi::link::PipeHeader`, `proc.rs`).
+/// An open description on its way through a pipe.
+pub(crate) type Passed = Arc<Mutex<crate::fs::Desc>>;
+
+/// Passed descriptors nobody can receive any more (the reading end closed): the file
+/// layer closes them at its next release (`dropped`).
+static DROPPED: Mutex<Vec<Passed>> = Mutex::new(Vec::new());
+
+pub(crate) fn dropped() -> Option<Passed> {
+    DROPPED.lock().pop()
+}
+
+/// Where a pipe's bytes are: in the program (with how many were ever taken out, which
+/// places a byte as `head` and `tail` do in a shared pipe), or, once a child was given an
+/// end of it, in a frame every holder maps (`prism_abi::link::PipeHeader`, `proc.rs`).
 enum Bytes {
-    Local(VecDeque<u8>),
+    Local(VecDeque<u8>, u32),
     Shared(Shared),
 }
 
@@ -155,19 +172,28 @@ const SHARED_BYTES: usize = link::PIPE_BYTES as usize;
 impl Bytes {
     fn len(&self) -> usize {
         match self {
-            Bytes::Local(q) => q.len(),
+            Bytes::Local(q, _) => q.len(),
             Bytes::Shared(s) => s.header().tail.load(Ordering::Acquire).wrapping_sub(s.header().head.load(Ordering::Acquire)) as usize,
+        }
+    }
+
+    /// How many bytes were ever taken out (wrapping).
+    fn head(&self) -> u32 {
+        match self {
+            Bytes::Local(_, taken) => *taken,
+            Bytes::Shared(s) => s.header().head.load(Ordering::Acquire),
         }
     }
 
     /// Take up to `out.len()` bytes.
     fn take(&mut self, out: &mut [u8]) -> usize {
         match self {
-            Bytes::Local(q) => {
+            Bytes::Local(q, taken) => {
                 let n = q.len().min(out.len());
                 for (o, b) in out.iter_mut().zip(q.drain(..n)) {
                     *o = b;
                 }
+                *taken = taken.wrapping_add(n as u32);
                 n
             }
             Bytes::Shared(s) => s.locked(|h, ring| {
@@ -185,31 +211,54 @@ impl Bytes {
 
     /// Add what fits of `data`; all of it or nothing when `whole`.
     fn put(&mut self, data: &[u8], whole: bool) -> usize {
+        self.put_with(data, whole, &mut |_, _| Ok(())).unwrap_or(0)
+    }
+
+    /// `put`; before bytes go in, `attach` is told where they start (the shared pipe's
+    /// id, the position) with the pipe held still, and nothing goes in if it refuses.
+    fn put_with(&mut self, data: &[u8], whole: bool, attach: &mut dyn FnMut(Option<u64>, u32) -> Result<(), i64>) -> Result<usize, i64> {
         match self {
-            Bytes::Local(q) => {
+            Bytes::Local(q, taken) => {
                 let room = PIPE_BYTES.saturating_sub(q.len());
                 let n = if whole && room < data.len() { 0 } else { room.min(data.len()) };
+                if n != 0 {
+                    attach(None, taken.wrapping_add(q.len() as u32))?;
+                }
                 q.extend(&data[..n]);
-                n
+                Ok(n)
             }
-            Bytes::Shared(s) => s.locked(|h, ring| {
-                let (head, tail) = (h.head.load(Ordering::Acquire), h.tail.load(Ordering::Acquire));
-                let room = SHARED_BYTES - tail.wrapping_sub(head) as usize;
-                let n = if whole && room < data.len() { 0 } else { room.min(data.len()) };
-                let at = tail as usize % SHARED_BYTES;
-                let first = n.min(SHARED_BYTES - at);
-                ring[at..at + first].copy_from_slice(&data[..first]);
-                ring[..n - first].copy_from_slice(&data[first..n]);
-                h.tail.store(tail.wrapping_add(n as u32), Ordering::Release);
-                n
-            }),
+            Bytes::Shared(s) => {
+                let id = s.id;
+                s.locked(|h, ring| {
+                    let (head, tail) = (h.head.load(Ordering::Acquire), h.tail.load(Ordering::Acquire));
+                    let room = SHARED_BYTES - tail.wrapping_sub(head) as usize;
+                    let n = if whole && room < data.len() { 0 } else { room.min(data.len()) };
+                    if n != 0 {
+                        attach(Some(id), tail)?;
+                    }
+                    let at = tail as usize % SHARED_BYTES;
+                    let first = n.min(SHARED_BYTES - at);
+                    ring[at..at + first].copy_from_slice(&data[..first]);
+                    ring[..n - first].copy_from_slice(&data[first..n]);
+                    h.tail.store(tail.wrapping_add(n as u32), Ordering::Release);
+                    Ok(n)
+                })
+            }
         }
     }
 
     fn shared(&self) -> Option<u64> {
         match self {
-            Bytes::Local(_) => None,
+            Bytes::Local(..) => None,
             Bytes::Shared(s) => Some(s.id),
+        }
+    }
+
+    /// A shared pipe on which procd holds passed descriptors: its id.
+    fn passes(&self) -> Option<u64> {
+        match self {
+            Bytes::Shared(s) if s.header().passes.load(Ordering::Acquire) != 0 => Some(s.id),
+            _ => None,
         }
     }
 }
@@ -234,17 +283,39 @@ pub enum Obj {
 
 impl Pipe {
     fn new() -> Arc<Pipe> {
-        Arc::new(Pipe { buf: Mutex::new(Bytes::Local(VecDeque::new())), reader: AtomicBool::new(true), writer: AtomicBool::new(true), wake: Wake::new() })
+        Arc::new(Pipe { buf: Mutex::new(Bytes::Local(VecDeque::new(), 0)), reader: AtomicU32::new(1), writer: AtomicU32::new(1), rights: Mutex::new(Vec::new()), wake: Wake::new() })
     }
 
     /// A pipe another process shared, its frame mapped; this program holds `ends` of it.
     pub(crate) fn attached(shared: Shared, ends: u64) -> Arc<Pipe> {
-        Arc::new(Pipe { buf: Mutex::new(Bytes::Shared(shared)), reader: AtomicBool::new(ends & link::END_READ != 0), writer: AtomicBool::new(ends & link::END_WRITE != 0), wake: Wake::new() })
+        Arc::new(Pipe {
+            buf: Mutex::new(Bytes::Shared(shared)),
+            reader: AtomicU32::new((ends & link::END_READ != 0) as u32),
+            writer: AtomicU32::new((ends & link::END_WRITE != 0) as u32),
+            rights: Mutex::new(Vec::new()),
+            wake: Wake::new(),
+        })
     }
 
     /// The ends this program holds.
     pub(crate) fn ends(&self) -> u64 {
-        (if self.reader.load(Ordering::Acquire) { link::END_READ } else { 0 }) | (if self.writer.load(Ordering::Acquire) { link::END_WRITE } else { 0 })
+        (if self.reader.load(Ordering::Acquire) != 0 { link::END_READ } else { 0 }) | (if self.writer.load(Ordering::Acquire) != 0 { link::END_WRITE } else { 0 })
+    }
+
+    /// One more open description of this program holds `ends` (they were passed to it).
+    pub(crate) fn hold(&self, ends: u64) {
+        if ends & link::END_READ != 0 {
+            self.reader.fetch_add(1, Ordering::AcqRel);
+        }
+        if ends & link::END_WRITE != 0 {
+            self.writer.fetch_add(1, Ordering::AcqRel);
+        }
+        self.wake.notify();
+    }
+
+    /// Its id as a shared pipe, if it is one.
+    pub(crate) fn shared_id(&self) -> Option<u64> {
+        self.buf.lock().shared()
     }
 
     /// Its id as a shared pipe. A pipe of this program alone becomes one first: its bytes
@@ -255,10 +326,15 @@ impl Pipe {
             return Ok(id);
         }
         let mut shared = Bytes::Shared(make(self.ends())?);
-        if let Bytes::Local(q) = &mut *buf {
+        if let Bytes::Local(q, taken) = &mut *buf {
             let (a, b) = q.as_slices();
             shared.put(a, false);
             shared.put(b, false);
+            // (What was passed over it inside this program stays for a reader here: its
+            // place among the bytes, which start at 0 in the frame.)
+            for r in self.rights.lock().iter_mut() {
+                r.0 = r.0.wrapping_sub(*taken);
+            }
         }
         let id = shared.shared().unwrap();
         *buf = shared;
@@ -268,14 +344,14 @@ impl Pipe {
     /// Somebody can still write to it (in this program, or in another holding that end).
     fn writers(&self, buf: &Bytes) -> bool {
         match buf {
-            Bytes::Local(_) => self.writer.load(Ordering::Acquire),
+            Bytes::Local(..) => self.writer.load(Ordering::Acquire) != 0,
             Bytes::Shared(s) => s.header().writers.load(Ordering::Acquire) != 0,
         }
     }
 
     fn readers(&self, buf: &Bytes) -> bool {
         match buf {
-            Bytes::Local(_) => self.reader.load(Ordering::Acquire),
+            Bytes::Local(..) => self.reader.load(Ordering::Acquire) != 0,
             Bytes::Shared(s) => s.header().readers.load(Ordering::Acquire) != 0,
         }
     }
@@ -303,11 +379,15 @@ impl Pipe {
 
     /// This program's `ends` of it are closed.
     pub(crate) fn close_ends(&self, ends: u64) {
+        // (An end goes with the last open description that held it.)
+        let last = |count: &AtomicU32| count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1);
         let mut closed = 0;
-        if ends & link::END_READ != 0 && self.reader.swap(false, Ordering::AcqRel) {
+        if ends & link::END_READ != 0 && last(&self.reader) {
             closed |= link::END_READ;
+            // Nobody here receives what was passed over it any more.
+            DROPPED.lock().extend(self.rights.lock().drain(..).flat_map(|r| r.1));
         }
-        if ends & link::END_WRITE != 0 && self.writer.swap(false, Ordering::AcqRel) {
+        if ends & link::END_WRITE != 0 && last(&self.writer) {
             closed |= link::END_WRITE;
         }
         let shared = self.buf.lock().shared();
@@ -349,16 +429,34 @@ impl Pipe {
 
     fn write(&self, nonblock: bool, data: &[u8]) -> R {
         // This end was shut down for writing.
-        if !self.writer.load(Ordering::Acquire) {
+        self.send(nonblock, data, &mut |_, _| Ok(()))
+    }
+
+    /// `write`, with `attach` told once, before the first byte goes in and with the pipe
+    /// held still, where the bytes start: (the pipe's id if it is shared, the position).
+    /// Nothing is written if it refuses.
+    fn send(&self, nonblock: bool, data: &[u8], attach: &mut dyn FnMut(Option<u64>, u32) -> Result<(), i64>) -> R {
+        if self.writer.load(Ordering::Acquire) == 0 {
             return Err(EPIPE);
         }
         let mut sent = 0;
+        let mut told = false;
         while sent < data.len() {
             let seen = self.wake.version();
             let (took, open, shared) = {
                 let mut buf = self.buf.lock();
                 let open = self.readers(&buf);
-                (if open { buf.put(&data[sent..], data.len() <= PIPE_ATOMIC) } else { 0 }, open, buf.shared())
+                let took = if !open {
+                    0
+                } else {
+                    buf.put_with(&data[sent..], data.len() <= PIPE_ATOMIC, &mut |id, at| {
+                        if !core::mem::replace(&mut told, true) {
+                            attach(id, at)?;
+                        }
+                        Ok(())
+                    })?
+                };
+                (took, open, buf.shared())
             };
             // No signal exists to deliver for a write nobody will read: the error alone.
             if !open {
@@ -377,6 +475,67 @@ impl Pipe {
             }
         }
         Ok(sent as i64)
+    }
+
+    /// `write` of `data` with descriptors passed along (`sendmsg` with SCM_RIGHTS). A
+    /// reader in this program gets `local`, the open descriptions themselves; for a
+    /// shared pipe `pass` hands them to procd (the pipe's id, where the bytes start).
+    pub(crate) fn send_rights(&self, nonblock: bool, data: &[u8], local: &[Passed], pass: &mut dyn FnMut(u64, u32) -> Result<(), i64>) -> R {
+        if data.is_empty() {
+            return Err(EINVAL);
+        }
+        self.send(nonblock, data, &mut |shared, at| match shared {
+            Some(id) => pass(id, at),
+            None => {
+                self.rights.lock().push((at, local.to_vec()));
+                Ok(())
+            }
+        })
+    }
+
+    /// `read`, with what was passed along with the bytes read (`recvmsg`): the open
+    /// descriptions passed inside this program, and, if procd holds any for this pipe,
+    /// the pipe's id and how far it has been read, for the caller to ask procd with.
+    pub(crate) fn recv_rights(&self, nonblock: bool, out: &mut [u8], got: &mut Vec<Passed>, ask: &mut Option<(u64, u32)>) -> R {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let seen = self.wake.version();
+            let (n, open, shared) = {
+                let mut buf = self.buf.lock();
+                let open = self.writers(&buf);
+                let n = buf.take(out);
+                if n > 0 {
+                    let head = buf.head();
+                    // Due: what was passed with a byte that has been read now.
+                    let mut rights = self.rights.lock();
+                    let mut i = 0;
+                    while i < rights.len() {
+                        if (head.wrapping_sub(rights[i].0) as i32) > 0 {
+                            got.append(&mut rights.remove(i).1);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    *ask = buf.passes().map(|id| (id, head));
+                }
+                (n, open, buf.shared())
+            };
+            if n > 0 {
+                self.changed(shared);
+                return Ok(n as i64);
+            }
+            if !open {
+                return Ok(0);
+            }
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            if self.wake.sleep(seen, 0) {
+                return Err(EINTR);
+            }
+        }
     }
 
     fn readable(&self) -> bool {

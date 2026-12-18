@@ -365,7 +365,8 @@ before. What is new is a second endpoint at procd, the **link** (`prism_abi::lin
   start block (a frame), the parent's own console, and the pipes it hands over, and for each pipe only ends the
   caller holds itself (procd checks its own record of the pipe's holders).
 - `link::WAIT` and `link::KILL` act only on processes whose recorded parent is the
-  caller. (procd's older `KILL`, for the `procd` service, still ends any process of the
+  caller. (One exception since 2026-12-18: a detached process may be signalled and
+  ended by any process of its own tree; section "Detached children".) (procd's older `KILL`, for the `procd` service, still ends any process of the
   caller's principal; that is unchanged.)
 - A linked process is not moved to another node (its link, children and pipes are this
   node's).
@@ -392,9 +393,10 @@ stopped or ended, its workload ended it with another component):
 The first process itself is ended as before (at once on `stop`; it gets no SIGTERM).
 Before this rule a child stayed, with no parent, until the node restarted: a stopped
 service left its workers running, and a restarted one ran beside them. There is no way
-for a child to leave its tree (no sessions, no `setsid`): libuv's `UV_PROCESS_DETACHED`
-is refused, ENOTSUP, since a detached child could not do what the word promises, to
-stay when the program that started it is gone. A workload whose components are a group
+for a child to leave its tree (no sessions, no `setsid`). libuv's `UV_PROCESS_DETACHED`
+was refused at first (ENOTSUP); since 2026-12-18 it is taken, with a narrower meaning
+than on Linux: the child goes on after its parent's process, not after its workload
+(section "Detached children"). A workload whose components are a group
 ends each component's tree (`end_group` told the links nothing before; it does now).
 
 Check: `python tools/test_process_tree.py` (QEMU). A service with a child that leaves on
@@ -2748,6 +2750,244 @@ did not say or was not looked at.
 The first download to ask for is the source alone: with it the pinned commits, the Rust
 date and the remaining sizes can be read, and the list above made exact before anything
 else is fetched.
+
+## Fifth round (2026-12-18, on aaa85c4)
+
+No kernel change in this round: the kernel table is as it was. One line the kernel
+prints was traced to a caller (below); the kernel was read there, not changed.
+
+### "is mapped already … nothing mapped": the heap, not the kernel (ef1f84d)
+
+The line comes from `kernel/src/mm/addrspace.rs:448` (`map_at`), which refuses a mapping
+over pages that are present and, in the lines after it (455 to 460, read, not tested
+apart), takes back what the call had mapped so far: the kernel leaves nothing half done.
+The caller was prism-rt's heap (`user/prism-rt/src/mem.rs`, `grow` and `map_slab`). It
+maps a 256 KiB block or a group of slabs in runs of frames; when the budget gave out
+after some runs it returned "no memory" and left the runs it had mapped in place, at
+addresses it would hand out again. The next growth at that address, once memory was
+back, ran into its own pages: the kernel's line, and from then on that part of the heap
+could not grow at all. It needs several allocations failing for lack of budget, which
+is why it came with the stretch of 12-18 where several Node processes ran out at once.
+It is not from master's 890e20b (how addresses wrap): the two loops are from 2026-11-06
+and 2026-11-14.
+
+Fixed in prism-rt: one `map_fresh` for both, which on "mapped already" steps over the
+pages that are present and maps the rest. Test: `run hello --heap-partial` (in
+`tools/test_linux_loader.py`), which fills the heap's free blocks, plays an empty budget
+after 9 pages (`STARVE_AFTER`, a test hook that is otherwise without effect), expects
+the refusal, lifts the limit and expects the same block to be given. With the fix
+switched off the test prints the kernel's line and fails; with it, `heap-partial: OK`.
+Not built: the case as several real processes (the console's budget is the node's
+whole memory, so a small case cannot starve them at once).
+
+The kernel's line can be made to appear by any program that maps over its own pages. It
+is printed once a refusal, which a program could repeat; whether to keep, drop or limit
+it is the kernel's owner's choice and nothing was changed.
+
+### libuv's six "address in use": a killed program did not close its sockets (b8f1e3e)
+
+netd releases a socket when the C library closes it; a socket shared by `posix_spawn`
+also goes with its holders' ends (`HOLDER_GONE`), an unshared one only with its
+workload's network. The C library's `end` (an exit, or a signal's default action)
+closed the program's files only if their lock was free at that moment. A libuv helper
+ended by SIGTERM while another of its threads was inside a call ended without closing,
+and its listener on the test port stayed until the workload stopped: the six tests
+after it could not listen. (On 12-07 the same helper happened to be between calls.)
+
+`end` now waits for the lock, at most 500 ms (`StateLock::lock_within`; the holder's call
+is short), and says so on the console if it still could not close. libuv's suite: 349
+pass, 31 skipped, 70 fail (76 before); the six pass and nothing new fails.
+
+Left as it is, and said here: a program that ends with the lock held for longer than
+that (a fault inside the file layer) still leaves its unshared sockets to the
+workload's end. The whole answer would be netd knowing each socket's process, told of
+every end by procd; that is a change to netd's records for all sockets and was not
+made.
+
+libuv's runner takes `--these NAME…` to run several tests in one runner (the port's
+patch), which is how the sequence was tried in short.
+
+### fs_event_watch_dir: a created file was two events (ea262be)
+
+`open(O_CREAT)` with a mode other than 0644 created the file in the store and then set
+its `posix.mode` attribute: a watcher of the folder saw IN_CREATE and IN_ATTRIB. libuv's
+test creates sixteen files with 0600 and counts events until 32; it got 48 and never
+saw the count it waits for. casd's `CREATE` now takes one attribute after the name (set
+before watchers are told of the creation; the right is the same as setting it on one's
+own new node), the store client has `create_with`, and the C library creates the file
+with its mode in one request. The store's format is untouched. The eight directory and
+file watch tests run together pass.
+
+### Node as its own debugger over a WebSocket: a race in Node, not the port (69b6714)
+
+A program that ends by SIGABRT now prints the return addresses up its stack (frame
+pointers; each word is checked to be mapped before it is read). With that the abort of
+12-18 was placed: `__cxa_pure_virtual`, called from `uv__write_callbacks` on the
+inspector's thread. `src/inspector_socket.cc` sends a WebSocket close frame when the
+client closes and another when `inspector.close()` shuts the session down; the first
+frame's write callback deletes the handler and the second's calls `OnEof` on it. The
+check had closed the socket and the inspector in the same turn. With the client's close
+waited for, the session works (`inspector_self` in the areas app, now 13 areas). It is
+a race between two closes in Node's own code and nothing of the port's; it was not
+tried on Linux, where the same order of calls would do the same.
+
+### Installs that go wrong, an update and a rollback (632704d)
+
+`python tools/test_pkg_faults.py` (QEMU, three starts on one disk; the package is 24 MiB
+of noise, a note and, from version 2, one more file):
+
+| case | what was seen |
+|---|---|
+| a package the index says is 1 TiB | refused from the size alone (`do not fit the store`), its archive never asked for |
+| an update whose connection ends half way | `failed pkgtest: short body`; nothing tagged `incoming`; version 1 reads as before; segments in use as before |
+| the machine killed (QEMU's process) with half of an update stored | next start: `pkgd: interrupted installs: 0 finished, 3 unverified node(s) deleted`; nothing tagged `incoming`; version 1 restored and reads as before; segments in use as before |
+| the update, whole | version 2's note, noise and extra file read |
+| `pkg rollback` | version 1's note and noise; version 2's extra file no longer installed; the same after a restart |
+
+A fault was found by the last row: a file only the newer version has kept `installed`
+after a rollback (and one only the older version had kept it after an update), so procd
+went on finding it. `store::retire_others` takes the tag from files of the package's
+other versions (the boot image's copy takes over, if there is one), after a rollback, a
+streamed install and an install that `recover` finishes at boot.
+
+What the test does not show: space is counted in the store's 32 MiB segments, so "as
+before" means no segment more, not no byte more. pkgd alone ending in the middle was
+not tried (nothing at the console ends a system service, and a hook for it would be
+code in init or pkgd for a test). A stop between the archive's verification and the
+last tag (which `recover` finishes) was not hit: the window is a few store requests.
+
+### Descriptors passed over a socket pair (SCM_RIGHTS; e9f421d)
+
+`sendmsg` on a socket pair takes SCM_RIGHTS control messages and `recvmsg` gives the
+descriptors out as new ones. Node's `child.send(message, handle)` and `cluster` need it.
+
+- **Inside one process** the open descriptions themselves are queued on the pipe, at
+  the position of the bytes they are sent with, and come out with the `recvmsg` that
+  reads those bytes. Anything open can be passed this way.
+- **To another process** procd carries them (`link::PASS`, `link::TAKE`), under the rule
+  of `spawn`: nothing is passed that a child could not be started with.
+  - Pipe ends and socket-pair ends the sender holds (procd checks its own record of the
+    pipe's holders), on a pipe whose writing end the sender holds.
+  - The sender's TCP sockets, listeners and connections, for a taker **on the sender's
+    network** and **of its principal**. procd tells netd who holds the socket
+    (`TCP_HOLD`), neither process does; a taker on another network gets nothing for
+    that descriptor.
+  - The console, `/dev/null` and store files are named to the taker, which opens them
+    itself with its own rights (a file's position is then each one's own, as after
+    `spawn`).
+  - A TCP socket that is bound but neither listens nor is connected has nothing at netd
+    yet, only its address: the taker gets a socket bound the same way
+    (`PASS_TCP_NEW`). Node's cluster with `SCHED_NONE` sends its workers such a socket.
+    Each process then listens for itself, so a second listener on the same port gets
+    EADDRINUSE where Linux would share one queue.
+  - A datagram socket, a folder, an epoll instance and the like: EINVAL, and nothing of
+    the message is sent.
+- **On the way** a descriptor is held for the pipe: procd is a holder of the pipe ends
+  and, at netd, of the socket, under an id that is no process. So the sender may close
+  its own copy at once (Node does). What nobody received goes when the pipe's last
+  reader does.
+- A descriptor comes out no later than the bytes it was sent with: it is attached to
+  the pipe's write position, and a reader asks procd only while the pipe's header says
+  something is on its way (`PipeHeader::passes`).
+
+Limits, as built: at most 8 descriptors a message; a `read` that is not a `recvmsg`
+leaves them for the next `recvmsg` (Linux would discard them); as with `spawn`, a TCP
+socket's handle is taken on the sender's word within its own network (one workload's);
+a listener several processes hold wakes only the process that asked for its events
+last (netd keeps one subscriber a socket), so one of them should do the accepting, as
+Node's default cluster scheduling does.
+
+`listen` on a TCP socket that listens already is no error now (a process that was
+passed a listener calls it, as Node's `server.listen(handle)` does).
+
+Check: `run c-sock-check`, five more steps (inside a process; a listener and a pipe end
+to a child, the sender's copies closed first; the child's accepted connection passed
+back and answered on by the parent; what cannot be passed; what nobody received is
+closed).
+
+Node's tests with it and with detached children (child-process, cluster and net, four
+at a time, 383 tests): **293 ok, 64 FAIL, 9 TIMEOUT, 17 skip**. Of the 295 that were
+also in the run of 12-18, none that passed then fails now.
+
+| group | tests | ok | FAIL | TIMEOUT | skip | on 12-18 |
+|---|---|---|---|---|---|---|
+| child-process | 121 | 69 | 44 | 3 | 5 | 58 ok, 46, 12, 5 |
+| net | 174 | 152 | 14 | 2 | 6 | 150 ok, 14, 4, 6 |
+| cluster (not run before) | 88 | 72 | 6 | 4 | 6 | |
+
+Turned to pass: fork-net, fork-net-server, fork-net-socket, fork-getconnections,
+fork-closed-channel-segfault, recv-handle, http-socket-leak, send-returns-boolean,
+detached, fork-detached, kill-spawn-error, and in net listen-handle-in-cluster-1 and
+listen-shared-ports. What is left of the handle tests: fork-dgram, send-boundsocket and
+the six cluster dgram tests (a datagram socket is not passed), send-keep-open (times
+out, not looked into), sequential pass-fd (80 Node children, as before), and
+spawnsync-validation-errors (wants ENOENT for a uid, gets EPERM). The other cluster
+failures: two want a privileged port refused (there are none), two want a local
+socket's file in the work folder or its mode changed.
+
+Seen in these runs and not explained further: `sequential/test-net-GH-5504` passed,
+timed out and failed in three runs; `sequential/test-net-localport` and, once,
+`test-net-reconnect-error` and `test-net-server-bind` failed on the fixed port 12346,
+which several sequential tests use while four run at once; and in one run two Node
+processes ended by SIGSEGV in `malloc` and `memset` on heap addresses while pass-fd had
+its 80 children (out of memory, as on 12-18; `test-net-listen-shared-ports` was one of
+them and passes otherwise).
+
+### Detached children (Josh's rule of 2026-12-18)
+
+The rule as given: **a detached child still ends when its workload stops; "detached"
+only means it outlives its parent process.** Nothing leaves a tree.
+
+What that comes to in procd: a child already went on when the process that started it
+ended, unless that process was the tree's first (whose end is the workload's or the
+command's end, and ends everything). So the tree rule is unchanged, and a detached
+child differs from a plain one in a single point: **who may signal it**. A plain child
+can be signalled, ended and waited for by its parent only; when the parent is gone,
+by nobody. A detached child is started to be left behind, so somebody else has to be
+able to stop it: `link::KILL` and `link::SIGNAL` of a detached, running process are
+open to every process **of its own tree** (so of its workload and principal; never
+across workloads). Waiting for it stays its parent's.
+
+- **procd**: `link::SPAWN_DETACHED` in the request's count word, kept as
+  `Linked::detached`; `Linked::reached_by` is the one place that decides who may signal.
+- **C library**: no sessions and no process groups exist, so `setsid` and
+  `POSIX_SPAWN_SETSID` stay refused (ENOSYS). The mark is PrismOS's own:
+  `prism_spawnattr_setdetached` in `<prism/spawn.h>` (a flag in the attributes that
+  `posix_spawn` passes on).
+- **libuv**: `UV_PROCESS_DETACHED` sets it (was ENOTSUP). Node's `detached: true` works
+  through that.
+
+What a program moving from Linux will notice: a detached child does **not** survive
+`stop` of its workload, the end of the command that started its tree, or a restart of
+the service; `process.kill(-pid)` (a process group) is still refused.
+
+Checks: `run c-spawn-check` (a detached child goes on after its parent and takes
+SIGTERM from its grandparent, a plain grandchild takes none; a new session is ENOSYS);
+`python tools/test_process_tree.py` (the service's detached child is asked to leave and
+is gone with the others, both runs).
+
+### Results on the fifth round's head (run 2026-12-18 at be255be, on master 1a1612d)
+
+No kernel change in this round. Local master moved to 4c06fc7 meanwhile and holds this
+branch up to ef1f84d; the branch was not rebased (a trial merge shows no conflict), so
+these runs are without master's newer commits.
+
+- `sh tools/regress_native.sh`: all six parts pass.
+- `python tools/test_app_install.py`: PASS. `python tools/test_pkg_faults.py`: PASS at
+  632704d; pkgd has not changed since and it was not run again.
+- `python tools/test_process_tree.py`: PASS. `run c-spawn-check`, `run c-sock-check`: OK.
+- **libuv's suite**: **356 pass, 31 skipped, 63 fail** of 450 (12-18: 343, 31, 76).
+  Beyond the six of the "address in use" run and `fs_event_watch_dir`, these pass now:
+  `ipc_send_recv_tcp`, `ipc_send_recv_tcp_inprocess`, `ipc_send_recv_pipe_inprocess`,
+  `pipe_sendmsg`, `poll_duplex`, `spawn_detached`. Nothing that passed fails.
+- **Node's tests**, child-process, cluster and net: the table in "Descriptors passed
+  over a socket pair". The other groups (fs, http, stream, crypto, zlib, worker and the
+  rest, 1,664 tests) were not run again in this round.
+- `run node-areas`: 13 areas at 69b6714; not run again on the last head.
+- `sh tools/regress_linux.sh`: build, both probes, the Python loader, isolation, redis,
+  site, the servers and Node pass. `stress` stops at `exitbusy` and `node-bun` fails on
+  bun without `-cpu max`, both as before; the stress cases after `exitbusy` and bun with
+  `-cpu max` were not run again.
 
 ## Where the work stands (2026-11-30, third session)
 

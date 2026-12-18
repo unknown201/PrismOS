@@ -1291,7 +1291,8 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
             r
         })),
         // `sendmsg` and `recvmsg`: the pieces as one send or receive, with the address.
-        // Control messages (passing descriptors, credentials) are not there.
+        // The one control message there is passes descriptors over a socket pair
+        // (SCM_RIGHTS); credentials are not there.
         nr::SENDMSG | nr::RECVMSG => {
             let desc = match with(|st| st.files.get(a[0])) {
                 Ok(d) => d,
@@ -1375,16 +1376,90 @@ fn message(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
     let pieces = crate::fs::iovecs(iov, count)?;
     let total: i64 = pieces.iter().map(|(_, len)| *len).sum();
     let mut all = alloc::vec![0u8; total as usize];
+    let control = word(32);
+    // The control data's length is a `socklen_t` (the word's upper half is padding).
+    let control_len = control_len & 0xFFFF_FFFF;
+    // One end of a socket pair: descriptors can go with the bytes (SCM_RIGHTS).
+    let pair = match &desc.lock().kind {
+        Kind::Net(Sock::Local(o @ Obj::Pair { .. })) => Some(o.clone()),
+        _ => None,
+    };
     if num == nr::SENDMSG {
-        if control_len != 0 {
-            return Err(ENOSYS);
-        }
         let mut at = 0;
         for (p, len) in &pieces {
             all[at..at + *len as usize].copy_from_slice(unsafe { bytes(*p, *len)? });
             at += *len as usize;
         }
-        return on(nr::SENDTO, [a[0], all.as_ptr() as i64, total, a[2], name, if name == 0 { 0 } else { name_len }], desc);
+        let fds = if control_len != 0 && control != 0 { rights_sent(control, control_len)? } else { Vec::new() };
+        if fds.is_empty() {
+            return on(nr::SENDTO, [a[0], all.as_ptr() as i64, total, a[2], name, if name == 0 { 0 } else { name_len }], desc);
+        }
+        // Passing descriptors is a socket pair's alone (no other AF_UNIX socket exists
+        // that carries them, and no TCP or UDP socket does anywhere).
+        let Some(o @ Obj::Pair { tx, .. }) = &pair else { return Err(EINVAL) };
+        let passed: Vec<Arc<Mutex<Desc>>> = with(|st| fds.iter().map(|fd| st.files.get(*fd)).collect::<Result<_, _>>())?;
+        // For a reader in another process: what procd is told (pipes become shared here,
+        // before this pipe is held still for the send).
+        let items = if tx.shared_id().is_some() { Some(crate::proc::passable(&passed)?) } else { None };
+        return local_io(desc, o, EPOLLOUT, |nonblock| {
+            tx.send_rights(nonblock || a[2] & MSG_DONTWAIT != 0, &all, &passed, &mut |id, at| match &items {
+                Some(items) => crate::proc::pass(id, at, items),
+                // (It became shared since it was asked: the caller sends again.)
+                None => Err(EAGAIN),
+            })
+        })
+        .inspect_err(|e| {
+            if *e == EPIPE && a[2] & 0x4000 == 0 {
+                crate::signal::send_self(crate::signal::SIGPIPE);
+            }
+        });
+    }
+    if let (Some(o @ Obj::Pair { rx, .. }), true) = (&pair, control != 0 && control_len >= 20 && a[2] & MSG_PEEK == 0) {
+        let mut got: Vec<Arc<Mutex<Desc>>> = Vec::new();
+        let mut held = None;
+        let n = local_io(desc, o, EPOLLIN, |nonblock| rx.recv_rights(nonblock || a[2] & MSG_DONTWAIT != 0, &mut all, &mut got, &mut held))?;
+        // What procd holds for this pipe, passed with bytes that have been read now.
+        if let Some((id, upto)) = held {
+            while let Some(passed) = crate::proc::take(id, upto) {
+                got.extend(passed);
+            }
+        }
+        let mut at = 0usize;
+        for (p, len) in &pieces {
+            let take = (*len as usize).min(n as usize - at);
+            unsafe { bytes_mut(*p, take as i64)? }.copy_from_slice(&all[at..at + take]);
+            at += take;
+        }
+        // One SCM_RIGHTS message with a new descriptor for each that fits; the others
+        // are closed and the message is marked cut short, as Linux does.
+        let out = unsafe { bytes_mut(control, control_len)? };
+        let room = (out.len() - 16) / 4;
+        let cloexec = a[2] & MSG_CMSG_CLOEXEC != 0;
+        let mut count = 0usize;
+        let mut cut = false;
+        for passed in got {
+            let fd = if count < room { with(|st| st.files.install(passed.clone(), cloexec, 0)).ok() } else { None };
+            match fd {
+                Some(fd) => {
+                    out[16 + count * 4..20 + count * 4].copy_from_slice(&(fd as i32).to_le_bytes());
+                    count += 1;
+                }
+                None => {
+                    cut = true;
+                    let _ = with(|st| st.files.release(passed));
+                }
+            }
+        }
+        let used = if count == 0 { 0 } else { 16 + count * 4 };
+        if count != 0 {
+            out[0..8].copy_from_slice(&(used as u64).to_le_bytes());
+            out[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+            out[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+        }
+        header[8..12].fill(0);
+        header[40..48].copy_from_slice(&(used.next_multiple_of(8).min(out.len()) as u64).to_le_bytes());
+        header[48..52].copy_from_slice(&(if cut { MSG_CTRUNC } else { 0 }).to_le_bytes());
+        return Ok(n);
     }
     let mut got_len = (name_len as u32).to_le_bytes();
     let n = on(nr::RECVFROM, [a[0], all.as_mut_ptr() as i64, total, a[2], name, if name == 0 { 0 } else { got_len.as_mut_ptr() as i64 }], desc)?;
@@ -1399,6 +1474,36 @@ fn message(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
     header[40..48].fill(0);
     header[48..52].fill(0);
     Ok(n)
+}
+
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+const MSG_PEEK: i64 = 0x2;
+const MSG_CTRUNC: i32 = 0x8;
+const MSG_DONTWAIT: i64 = 0x40;
+const MSG_CMSG_CLOEXEC: i64 = 0x4000_0000;
+
+/// The descriptors a `sendmsg` passes: its control data's SCM_RIGHTS messages (`struct
+/// cmsghdr`: the length, padding, the level, the type; then the descriptors). Any other
+/// control message (credentials) is not there: ENOSYS.
+fn rights_sent(control: i64, len: i64) -> Result<Vec<i64>, i64> {
+    // SAFETY: the C library's control buffer for the call.
+    let c = unsafe { bytes(control, len)? };
+    let mut fds = Vec::new();
+    let mut at = 0usize;
+    while at + 16 <= c.len() {
+        let size = u32::from_le_bytes(c[at..at + 4].try_into().unwrap()) as usize;
+        if size < 16 || at + size > c.len() {
+            return Err(EINVAL);
+        }
+        let (level, kind) = (i32::from_le_bytes(c[at + 8..at + 12].try_into().unwrap()), i32::from_le_bytes(c[at + 12..at + 16].try_into().unwrap()));
+        if level != SOL_SOCKET || kind != SCM_RIGHTS {
+            return Err(ENOSYS);
+        }
+        fds.extend(c[at + 16..at + size].chunks_exact(4).map(|fd| i32::from_le_bytes(fd.try_into().unwrap()) as i64));
+        at += size.next_multiple_of(8);
+    }
+    Ok(fds)
 }
 
 fn vectored(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
@@ -1515,8 +1620,9 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     d.kind = Kind::Net(Sock::Local(Obj::Listener(listener)));
                     return Ok(0);
                 }
-                // Listening again changes nothing.
-                Kind::Net(Sock::Local(Obj::Listener(_))) => return Ok(0),
+                // Listening again changes nothing (so does a process that was passed a
+                // listening socket and listens on it, as Node's `server.listen(handle)`).
+                Kind::Net(Sock::Local(Obj::Listener(_))) | Kind::Net(Sock::Listener { .. }) => return Ok(0),
                 // Not bound: there is no name to listen at.
                 Kind::Net(Sock::Unix(None)) => return Err(EINVAL),
                 _ => {}

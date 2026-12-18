@@ -11,7 +11,9 @@
 //! A name is not a file: nothing appears in the store at the path, `stat` does not find
 //! it, and it is free again when the listener is closed or its process ends (no `unlink`
 //! is needed, and one of the path finds nothing). Datagram sockets (SOCK_DGRAM), abstract
-//! names, descriptor passing (SCM_RIGHTS) and peer credentials are not done.
+//! names and peer credentials are not done. Descriptors are passed over any socket pair,
+//! a connection made here included (SCM_RIGHTS: `net.rs` `message`, `local.rs`, and
+//! between processes `link::PASS`).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;

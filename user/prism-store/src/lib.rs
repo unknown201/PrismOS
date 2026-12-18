@@ -313,7 +313,16 @@ impl Store {
 
     /// A new node with tags and an optional alias (`replace` takes the alias over).
     pub fn create(&self, tags: &[&str], alias: Option<&str>, replace: bool) -> R<u64> {
-        let body = alloc::format!("{}\0{}", tags.join("\n"), alias.unwrap_or(""));
+        self.create_with(tags, alias, replace, None)
+    }
+
+    /// `create`, the node born with one attribute (text): no change of attributes is
+    /// told to watchers after the creation.
+    pub fn create_with(&self, tags: &[&str], alias: Option<&str>, replace: bool, attr: Option<(&str, &str)>) -> R<u64> {
+        let mut body = alloc::format!("{}\0{}", tags.join("\n"), alias.unwrap_or(""));
+        if let Some((key, value)) = attr {
+            body = alloc::format!("{body}\0{key}\0{value}");
+        }
         let r = self.call(ipc::Message::new(s::CREATE).word(if replace { s::CREATE_REPLACE } else { 0 }).bytes(body.as_bytes()))?;
         Ok(r.word(0))
     }
