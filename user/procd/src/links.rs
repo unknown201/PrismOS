@@ -224,6 +224,9 @@ struct Segment {
     key: u64,
     cap: CapSlot,
     pages: u64,
+    /// A semaphore set (`link::SEG_SEM`): where its page is mapped here, for as long
+    /// as the segment lives (0: not a set).
+    set: u64,
 }
 
 struct Links {
@@ -266,18 +269,10 @@ impl Links {
     /// new process's to give back; a set it held for a moment is free again.
     fn sem_undo(&self, pid: u64, heir: Option<u64>) {
         let tree = self.tree_of(pid);
-        for s in self.segments.iter().filter(|s| tree != 0 && s.tree == tree && s.pages == 1) {
-            // (Looked at read-only first: only a set is mapped writable here.)
-            let Ok(look) = mem::map_anywhere(s.cap, Rights::READ, 0, 1) else { continue };
-            // SAFETY: a page just mapped readable; one atomic word of it is read.
-            let is_set = unsafe { &*(look as *const link::SemSet) }.magic.load(Ordering::Acquire) == link::SEM_MAGIC;
-            let _ = mem::unmap_from(0, look, 1);
-            if !is_set {
-                continue;
-            }
-            let Ok(at) = mem::map_anywhere(s.cap, Rights::RW, 0, 1) else { continue };
-            // SAFETY: a page just mapped; every field is an atomic, and nothing is read
-            // or written outside the page whatever it holds.
+        for s in self.segments.iter().filter(|s| tree != 0 && s.tree == tree && s.set != 0) {
+            let at = s.set;
+            // SAFETY: a page mapped for the segment's life; every field is an atomic, and
+            // nothing is read or written outside the page whatever it holds.
             let set = unsafe { &*(at as *const link::SemSet) };
             if set.magic.load(Ordering::Acquire) == link::SEM_MAGIC {
                 let _ = set.lock.compare_exchange(pid as u32, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -309,7 +304,6 @@ impl Links {
                     let _ = prism_rt::thread::futex_wake(0, &set.changes as *const _ as u64, u32::MAX);
                 }
             }
-            let _ = mem::unmap_from(0, at, 1);
         }
     }
 
@@ -592,6 +586,9 @@ pub fn gone(pid: u64, net: bool) {
     if !l.procs.iter().any(|p| p.running && (p.pid == tree || p.root == tree)) {
         l.segments.retain(|s| {
             if s.tree == tree {
+                if s.set != 0 {
+                    let _ = mem::unmap_from(0, s.set, 1);
+                }
                 let _ = cap::delete(s.cap);
             }
             s.tree != tree
@@ -894,7 +891,10 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         Ok(kept) => {
                             let id = l.next_id;
                             l.next_id += 1;
-                            l.segments.push(Segment { id, tree, key, cap: kept, pages });
+                            // (Mapped once, here: a plain shared page of a workload is never
+                            // mapped in procd.)
+                            let set = if flags & link::SEG_SEM != 0 && pages == 1 { mem::map_anywhere(kept, Rights::RW, 0, 1).unwrap_or(0) } else { 0 };
+                            l.segments.push(Segment { id, tree, key, cap: kept, pages, set });
                             ipc::Message::new(0).word(id).word(pages).word(1)
                         }
                         Err(_) => error(ENOMEM),
