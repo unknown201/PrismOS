@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -206,6 +207,54 @@ static int socket_child(const char *what, const char *arg)
 		close(c);
 		return 0;
 	}
+	if (!strcmp(what, "udptake")) {
+		/* Takes a datagram socket over the socket pair it has as input and answers
+		 * the first datagram that arrives on it. */
+		int u = -1;
+		struct sockaddr_in from;
+		socklen_t fl = sizeof from;
+		struct timeval tv = { 10, 0 };
+		if (recv_fds(0, buf, sizeof buf, &u, 1) != 1) return 67;
+		if (write(1, "T", 1) != 1) return 68;
+		setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		if (recvfrom(u, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) != 4 || memcmp(buf, "ping", 4)) return 69;
+		return sendto(u, "pong", 4, 0, (struct sockaddr *)&from, fl) == 4 ? 0 : 70;
+	}
+	if (!strcmp(what, "inhacc") && listen(0, 16)) return 74;
+	if (!strcmp(what, "passacc") || !strcmp(what, "epacc") || !strcmp(what, "inhacc")) {
+		/* Waits at a listener with epoll, beside its siblings, and answers each
+		 * connection it gets with its letter. epacc: the listener it inherited.
+		 * passacc: a bound socket that comes over the socket pair it has as input,
+		 * on which it listens itself, as its siblings do. inhacc: a bound socket it
+		 * inherited as its input, on which it has just listened. */
+		if (!strcmp(what, "passacc")) {
+			int s = -1;
+			if (recv_fds(0, buf, sizeof buf, &s, 1) != 1) return 71;
+			if (listen(s, 16)) return 72;
+			if (dup2(s, 0) != 0) return 73;
+		}
+		int ep = epoll_create1(0);
+		struct epoll_event ev = { .events = EPOLLIN }, got;
+		fcntl(0, F_SETFL, O_NONBLOCK);
+		if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, 0, &ev)) return 63;
+		if (write(1, "R", 1) != 1) return 64;
+		for (;;) {
+			if (epoll_wait(ep, &got, 1, 20000) != 1) return 65;
+			int c = accept(0, NULL, NULL);
+			if (c < 0) continue;
+			if (write(c, arg, 1) != 1) return 66;
+			close(c);
+		}
+	}
+	if (!strcmp(what, "ownsock")) {
+		/* Sockets of its own, a listener and a datagram socket on port `arg`: says so
+		 * and waits to be ended, never closing them. */
+		struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(atoi(arg)) };
+		int l = socket(AF_INET, SOCK_STREAM, 0), d = socket(AF_INET, SOCK_DGRAM, 0);
+		int ok = bind(l, (struct sockaddr *)&at, sizeof at) == 0 && listen(l, 4) == 0 && bind(d, (struct sockaddr *)&at, sizeof at) == 0;
+		if (write(1, ok ? "L" : "x", 1) != 1) return 62;
+		for (;;) sleep(60);
+	}
 	if (!strcmp(what, "passdrop")) {
 		/* Leaves without receiving what was passed to it. */
 		return read(0, buf, 1) == 1 ? 0 : 61;
@@ -233,6 +282,39 @@ static int socket_child(const char *what, const char *arg)
 static int child(char **argv)
 {
 	const char *what = argv[1], *arg = argv[2] ? argv[2] : "";
+	if (!strcmp(what, "oomchild")) {
+		/* Memory from malloc, a MiB at a time and every byte written, until malloc
+		 * says there is none. What it gave must be there: a fault here ends the
+		 * program by SIGSEGV, which the parent sees. */
+		enum { MAX = 4096 };
+		static char *got[MAX];
+		int n = 0;
+		while (n < MAX && (got[n] = malloc(1 << 20)) != NULL) {
+			memset(got[n], 0x5a, 1 << 20);
+			n++;
+		}
+		int e = errno;
+		/* Small blocks too, until they are refused. */
+		int small = 0;
+		void *chain = NULL, *q;
+		while (small < 1000000 && (q = malloc(4000)) != NULL) {
+			memset(q, 0x5a, 4000);
+			*(void **)q = chain;
+			chain = q;
+			small++;
+		}
+		while (chain) {
+			q = *(void **)chain;
+			free(chain);
+			chain = q;
+		}
+		for (int i = 0; i < n; i++) free(got[i]);
+		/* With it all given back there is memory again. */
+		char *again = malloc(1 << 20);
+		if (again) memset(again, 1, 1 << 20);
+		printf("c-posix-check: oomchild %s: malloc gave NULL after %d MiB (errno %d) and %d small blocks; after free: %s\n", arg, n, e, small, again ? "memory again" : "none");
+		return n < MAX && e == ENOMEM && again ? 0 : 3;
+	}
 	if (!strcmp(what, "locktry")) {
 		/* What a second process finds of the parent's lock on bytes 0 to 99. */
 		int fd = open(arg, O_RDWR);
@@ -832,11 +914,11 @@ static void sockets(void)
 	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pp) == 0;
 	taker = start("passdrop", "", sv[1], -1);
 	close(sv[1]);
-	u = socket(AF_INET, SOCK_DGRAM, 0);
+	u = epoll_create1(0);
 	ssize_t sent = send_fds(sv[0], "no", &u, 1);
 	int e = errno, bad = 999;
 	ssize_t sent2 = send_fds(sv[0], "no", &bad, 1);
-	step("a datagram socket is not passed to another process (EINVAL), nor a descriptor that is not open (EBADF)", ok && sent == -1 && e == EINVAL && sent2 == -1 && errno == EBADF, "%zd %d, %zd %d", sent, e, sent2, errno);
+	step("an epoll instance is not passed to another process (EINVAL), nor a descriptor that is not open (EBADF)", ok && sent == -1 && e == EINVAL && sent2 == -1 && errno == EBADF, "%zd %d, %zd %d", sent, e, sent2, errno);
 	close(u);
 	ok = ok && send_fds(sv[0], "x", &pp[1], 1) == 1;
 	close(pp[1]);
@@ -848,6 +930,170 @@ static void sockets(void)
 	close(pp[0]);
 
 	close(l);
+
+	/* A process ended without closing anything (SIGKILL: its C library never runs
+	 * again): netd is told by procd and closes the sockets it made, at once. */
+	int op[2];
+	struct sockaddr_in own = { .sin_family = AF_INET, .sin_port = htons(PORT + 7) };
+	ok = pipe(op) == 0;
+	pid_t owner = start("ownsock", "7107", -1, op[1]);
+	close(op[1]);
+	ok = ok && owner > 0 && read(op[0], &g, 1) == 1 && g == 'L';
+	int l2 = socket(AF_INET, SOCK_STREAM, 0), d2 = socket(AF_INET, SOCK_DGRAM, 0);
+	int busy = bind(l2, (struct sockaddr *)&own, sizeof own) == 0 && listen(l2, 4) == -1 && errno == EADDRINUSE;
+	int busy2 = bind(d2, (struct sockaddr *)&own, sizeof own) == -1 && errno == EADDRINUSE;
+	long k0 = ms_now(), took = -1;
+	kill(owner, SIGKILL);
+	finish(owner);
+	for (int i = 0; i < 100 && took < 0; i++) {
+		if (listen(l2, 4) == 0) took = ms_now() - k0;
+		else usleep(10000);
+	}
+	int freed2 = bind(d2, (struct sockaddr *)&own, sizeof own) == 0;
+	step("a killed process's own listener and datagram socket are closed by netd: their port can be taken again", ok && busy && busy2 && took >= 0 && freed2, "held before: %d %d; listening again %ld ms after the kill; datagram port free: %d (errno %d)", busy, busy2, took, freed2, errno);
+	close(d2);
+	close(op[0]);
+
+	/* Three processes wait at one listener, each with its own epoll: every
+	 * connection is accepted, and they take turns. (Over the loopback address: a
+	 * workload does not reach its own interface's address from inside.) */
+	enum { WAITERS = 3, CONNS = 30 };
+	pid_t w[WAITERS];
+	int rp[2], n_by[WAITERS] = {0}, lost = 0;
+	char letter[2] = "a";
+	ok = pipe(rp) == 0;
+	struct sockaddr_in at3 = { .sin_family = AF_INET, .sin_port = htons(PORT + 8) };
+	int l3 = socket(AF_INET, SOCK_STREAM, 0);
+	ok = ok && bind(l3, (struct sockaddr *)&at3, sizeof at3) == 0 && listen(l3, 16) == 0;
+	for (int i = 0; i < WAITERS; i++, letter[0]++) w[i] = start("epacc", letter, l3, rp[1]);
+	close(rp[1]);
+	for (int i = 0; i < WAITERS; i++) ok = ok && w[i] > 0 && read(rp[0], &g, 1) == 1 && g == 'R';
+	long a0 = ms_now();
+	for (int i = 0; i < CONNS; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in to = at3;
+		to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		struct timeval tv = { 5, 0 };
+		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		char who = 0;
+		if (connect(c, (struct sockaddr *)&to, sizeof to) == 0 && read(c, &who, 1) == 1 && who >= 'a' && who < 'a' + WAITERS) n_by[who - 'a']++;
+		else lost++;
+		close(c);
+	}
+	long all = ms_now() - a0;
+	for (int i = 0; i < WAITERS; i++) {
+		kill(w[i], SIGKILL);
+		finish(w[i]);
+	}
+	step("three processes wait at one listener: every connection is accepted, and each gets its share", ok && lost == 0 && n_by[0] >= 5 && n_by[1] >= 5 && n_by[2] >= 5, "%d %d %d of %d, %d lost, %ld ms", n_by[0], n_by[1], n_by[2], CONNS, lost, all);
+	close(rp[0]);
+	close(l2);
+	close(l3);
+
+	/* A datagram socket goes to another process over a socket pair and stays when
+	 * the sender closes its own: the child answers what is sent to it. */
+	struct sockaddr_in ua = { .sin_family = AF_INET, .sin_port = htons(PORT + 9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int us = socket(AF_INET, SOCK_DGRAM, 0), uc = socket(AF_INET, SOCK_DGRAM, 0), up[2];
+	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(up) == 0 && bind(us, (struct sockaddr *)&ua, sizeof ua) == 0;
+	pid_t ut = start("udptake", "", sv[1], up[1]);
+	close(sv[1]);
+	close(up[1]);
+	ok = ok && send_fds(sv[0], "u", &us, 1) == 1 && read(up[0], &g, 1) == 1 && g == 'T';
+	close(us);
+	struct timeval utv = { 5, 0 };
+	setsockopt(uc, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
+	char pong[8] = "";
+	ssize_t us_sent = sendto(uc, "ping", 4, 0, (struct sockaddr *)&ua, sizeof ua), ur = recv(uc, pong, sizeof pong, 0);
+	rs = finish(ut);
+	step("a datagram socket is passed to another process and stays when the sender closes its own", ok && us_sent == 4 && ur == 4 && !memcmp(pong, "pong", 4) && rs == 0, "sent %zd, answer %zd, child %d, errno %d", us_sent, ur, rs, errno);
+	close(uc);
+	close(sv[0]);
+	close(up[0]);
+
+	/* A bound socket that does not listen yet goes to two processes, and each
+	 * listens on it: one listener, as on Linux, and both accept. */
+	struct sockaddr_in ba = { .sin_family = AF_INET, .sin_port = htons(PORT + 10) };
+	int bs = socket(AF_INET, SOCK_STREAM, 0), bp[2], by[2] = {0}, blost = 0, pairs[2][2];
+	pid_t bw[2];
+	ok = bind(bs, (struct sockaddr *)&ba, sizeof ba) == 0 && pipe(bp) == 0;
+	letter[0] = 'a';
+	for (int i = 0; i < 2; i++, letter[0]++) {
+		ok = ok && socketpair(AF_UNIX, SOCK_STREAM, 0, pairs[i]) == 0;
+		bw[i] = start("passacc", letter, pairs[i][1], bp[1]);
+		close(pairs[i][1]);
+		ok = ok && send_fds(pairs[i][0], "b", &bs, 1) == 1;
+	}
+	close(bp[1]);
+	close(bs);
+	for (int i = 0; i < 2; i++) ok = ok && read(bp[0], &g, 1) == 1 && g == 'R';
+	ba.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	for (int i = 0; i < 20 && ok; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct timeval tv = { 5, 0 };
+		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		char who = 0;
+		if (connect(c, (struct sockaddr *)&ba, sizeof ba) == 0 && read(c, &who, 1) == 1 && (who == 'a' || who == 'b')) by[who - 'a']++;
+		else blost++;
+		close(c);
+	}
+	for (int i = 0; i < 2; i++) {
+		kill(bw[i], SIGKILL);
+		finish(bw[i]);
+		close(pairs[i][0]);
+	}
+	step("a bound socket passed to two processes before it listens is one listener: both listen and both accept", ok && blost == 0 && by[0] >= 3 && by[1] >= 3, "%d %d of 20, %d lost, errno %d", by[0], by[1], blost, errno);
+	close(bp[0]);
+
+	/* The same for a bound socket two children inherit at their start; and the
+	 * workload reaches its own listener by its interface's address as well as by
+	 * the loopback address (every second connection goes that way). */
+	struct sockaddr_in ia = { .sin_family = AF_INET, .sin_port = htons(PORT + 11) };
+	int is = socket(AF_INET, SOCK_STREAM, 0), ip2[2], iby[2] = {0}, ilost = 0, own_ok = 0;
+	pid_t iw[2];
+	ok = bind(is, (struct sockaddr *)&ia, sizeof ia) == 0 && pipe(ip2) == 0;
+	letter[0] = 'a';
+	for (int i = 0; i < 2; i++, letter[0]++) iw[i] = start("inhacc", letter, is, ip2[1]);
+	close(ip2[1]);
+	close(is);
+	for (int i = 0; i < 2; i++) ok = ok && iw[i] > 0 && read(ip2[0], &g, 1) == 1 && g == 'R';
+	for (int i = 0; i < 20 && ok; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct timeval tv = { 5, 0 };
+		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		char who = 0;
+		ia.sin_addr.s_addr = i & 1 ? mine.sin_addr.s_addr : htonl(INADDR_LOOPBACK);
+		if (connect(c, (struct sockaddr *)&ia, sizeof ia) == 0 && read(c, &who, 1) == 1 && (who == 'a' || who == 'b')) {
+			iby[who - 'a']++;
+			own_ok += i & 1;
+		} else {
+			ilost++;
+			close(c);
+			break;
+		}
+		close(c);
+	}
+	for (int i = 0; i < 2; i++) {
+		kill(iw[i], SIGKILL);
+		finish(iw[i]);
+	}
+	step("a bound socket two children inherit is one listener, reached by the loopback and by the interface's own address", ok && ilost == 0 && iby[0] >= 3 && iby[1] >= 3 && own_ok == 10, "%d %d of 20, %d by its own address, %d lost, errno %d", iby[0], iby[1], own_ok, ilost, errno);
+	close(ip2[0]);
+
+	/* What this workload sends to its own address stays in its own interface: a port
+	 * nobody here listens on is refused at once by both of its local addresses, also
+	 * while another workload (c-sock-peer, if it runs) listens on that port. */
+	int refused[2] = {0}, errs[2] = {0};
+	long r0 = ms_now();
+	for (int i = 0; i < 2; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(PORT + 12) };
+		to.sin_addr.s_addr = i ? mine.sin_addr.s_addr : htonl(INADDR_LOOPBACK);
+		refused[i] = connect(c, (struct sockaddr *)&to, sizeof to) == -1;
+		errs[i] = errno;
+		close(c);
+	}
+	long rt = ms_now() - r0;
+	step("a port nobody in this workload listens on is refused by its loopback and its own address", refused[0] && refused[1] && errs[0] == ECONNREFUSED && errs[1] == ECONNREFUSED && rt < 3000, "loopback %d (errno %d), own address %d (errno %d), %ld ms", refused[0], errs[0], refused[1], errs[1], rt);
 }
 
 /* `run c-app-check`: the archive the manifest carries, read-only at /app
@@ -1125,6 +1371,44 @@ int main(int argc, char **argv)
 		app_folder();
 		puts(failed ? "c-posix-check: app FAILED" : "c-posix-check: app OK");
 		return failed != 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "oom")) {
+		/* Four children at once, in this workload's budget. */
+		pid_t kids[4];
+		int ok = 1, status[4] = {0};
+		char name[2] = "a";
+		for (int i = 0; i < 4; i++, name[0]++) kids[i] = start("oomchild", name, -1, -1);
+		for (int i = 0; i < 4; i++) {
+			int waited = kids[i] > 0 && waitpid(kids[i], &status[i], 0) == kids[i];
+			ok = ok && waited && WIFEXITED(status[i]) && WEXITSTATUS(status[i]) == 0;
+		}
+		step("four children use the budget up at once: malloc gives each NULL, none faults, and memory comes back", ok, "status %#x %#x %#x %#x", status[0], status[1], status[2], status[3]);
+		/* A mapping that asks for its memory at once is refused whole, not half given. */
+		void *m = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+		int e = errno;
+		void *l = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		void *s = mmap(NULL, 8 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+		step("MAP_POPULATE beyond the budget is ENOMEM; within it, given; address space without memory (MAP_NORESERVE) is not counted", m == MAP_FAILED && e == ENOMEM && l != MAP_FAILED && s != MAP_FAILED, "%p errno %d, %p, %p", m, e, l, s);
+		puts(failed ? "c-posix-check: oom FAILED" : "c-posix-check: oom OK");
+		return failed != 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "peer")) {
+		/* `run c-sock-peer`: another workload's listener, for c-sock-check's step. */
+		struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(PORT + 12) };
+		int l = socket(AF_INET, SOCK_STREAM, 0);
+		if (bind(l, (struct sockaddr *)&at, sizeof at) || listen(l, 8)) {
+			printf("c-posix-check: peer FAILED to listen (errno %d)\n", errno);
+			return 1;
+		}
+		printf("c-posix-check: peer listening on port %d\n", PORT + 12);
+		fflush(stdout);
+		for (;;) {
+			int c = accept(l, NULL, NULL);
+			if (c < 0) continue;
+			printf("c-posix-check: peer ACCEPTED a connection\n");
+			fflush(stdout);
+			close(c);
+		}
 	}
 	if (argc > 1 && !strcmp(argv[1], "sockets")) {
 		service_home();

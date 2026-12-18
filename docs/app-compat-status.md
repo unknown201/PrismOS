@@ -416,6 +416,165 @@ Milestones for (b), kept because native Node uses netd too:
 Revisit (a) only if, after 2, a profile on real hardware still shows linuxd as the main cost
 for a workload that matters.
 
+## Scoping: PostgreSQL natively, fork for native programs, Docker images (2026-12-18)
+
+Written from the code on branch `native-node-2`; nothing here was built, run or
+downloaded. PostgreSQL's needs are from knowledge of its source, not from a copy of it:
+check the list against the release that is ported.
+
+### What PostgreSQL needs, and what a native program has
+
+| Need | What PostgreSQL does | Native today |
+|---|---|---|
+| `fork` without `exec` | The postmaster forks every backend and every helper (checkpointer, WAL writer, autovacuum). The child goes on with the parent's whole memory: configuration, catalog caches, the attached shared memory | Missing: the C library has `posix_spawn` only, and `fork` answers ENOSYS |
+| Memory shared by fork | The main area (`shared_buffers`, lock tables) is `mmap(MAP_SHARED \| MAP_ANONYMOUS)` in the postmaster, inherited by every child at the same address | Missing with fork. A shared mapping of one file by two linked processes of one principal is the same frame (`link::MAP_SHARE`), but only whole, never at a fixed address, 64 MiB at most |
+| System V shared memory | A small segment (`shmget`, `shmat`, `shmctl`) even when the main area is mmap: its attach count tells a new postmaster whether backends of a dead one still live | Missing (ENOSYS) |
+| POSIX shared memory | `shm_open` and `mmap` for parallel-query segments (`dynamic_shared_memory_type = posix`) | `/dev/shm` is a store folder and two linked processes share the frame; held back by the 64 MiB and whole-mapping limits. `dynamic_shared_memory_type = mmap` has the same limits |
+| Semaphores | One per backend: unnamed POSIX semaphores (`sem_init` with pshared) in the shared area by default on Linux, System V (`semget`, `semop`) otherwise | Process-shared futexes work across linked processes (K8; `c-posix-check` tests a semaphore in a shared mapping). System V semaphores are missing; PostgreSQL does not need them when built for POSIX ones |
+| Signals between processes | The postmaster signals children; children signal the postmaster (`kill(getppid(), SIGUSR1)`); backends signal each other (`SIGURG` for latches, `SIGINT` to cancel a query, `SIGUSR1`) | `kill` reaches the caller itself and its own children only (`proc::kill_child`); anything else is EPERM. Needed: any process of one workload tree may signal another of it. procd knows the tree (`Links::tree_of`), so the rule is procd's and no kernel change |
+| `setsid`, process groups | Each backend calls `setsid`; the postmaster signals groups (`kill(-pid)`) | `setsid` is ENOSYS (round five); `kill` with a negative pid is EPERM |
+| fsync | WAL and data files: `fsync`/`fdatasync` per file, `fsync` of a folder after a rename, `O_DSYNC` or `open_datasync` as `wal_sync_method`, `sync_file_range` hints | `fsync` and `fdatasync` are one call to the store for the file (`store().fsync`); on a folder they answer 0 without a call. What the store promises at that point (the file's bytes and its name durable, or only the bytes) has to be read in casd and stated before PostgreSQL's durability can be claimed; `O_DSYNC` and `sync_file_range` are not looked at. Related measurement: linuxd's fsync finding in `docs/sqlite-native.md` |
+| Not being root | Refuses to start as uid 0 | `getuid` answers 1000: fine |
+| Locale, time zones, `getpwuid`, `/proc` | `initdb` wants a locale and the user's name; `/proc/self/oom_score_adj` is optional | musl's C locale; no `/etc/passwd`, so `initdb` needs `--username` and may need a passwd entry in its app folder. Not checked further |
+| Named sockets and TCP | Listens on both | Both there (named sockets, round four; TCP) |
+
+### Two ways to get there
+
+1. `fork` for native programs (below). PostgreSQL then builds as it does on any Unix,
+   and the remaining work is the shared-memory limits, System V `shmget` for the small
+   interlock segment (or a patch that uses a lock file's `flock` instead), and signals
+   inside a tree.
+2. Without fork: PostgreSQL's `EXEC_BACKEND` build (the Windows design, selectable on
+   Unix) starts each backend as a new program that attaches the shared area again at the
+   same address and reads the postmaster's variables from a file. Its Unix code still calls
+   `fork` then `execv`, so it needs a patch to use `posix_spawn`, and the shared area needs
+   a mapping at a fixed address, which shared mappings do not have today. It is a test
+   configuration upstream, slower at connection start, and every extension that keeps
+   state in the postmaster breaks. Only worth it if fork turns out to be expensive.
+
+Recommendation: fork. It is also what Python's `multiprocessing`, Redis's background
+save, nginx's workers and most Unix servers want, and the kernel half exists.
+
+### Proposal: fork for native programs
+
+What exists, from the linuxd work (docs/proposals/2026-11-16-forked-memory.md): anonymous
+memory objects filled lazily in 4 KiB pages; `AnonClone` gives a second object that
+shares every page copy-on-write, with a share count per frame and a 4 KiB copy on the
+first write by either side (`kernel/src/mm/anon.rs`, `share.rs`; `mem::anon_clone` in
+prism-rt); `AnonAttach` puts a program image's frames into such an object so that the
+image is shared until written. linuxd forks Linux programs this way. So copy-on-write at
+4 KiB is in the kernel and is not Linux-specific: nothing in it knows about linuxd.
+
+What a native process's memory is today: the C library's arena (one anonymous object,
+`mm.rs`, 1 TiB of addresses) which holds malloc's memory, `mmap`s and thread stacks; the
+prism-rt heap of the library's Rust half (frames mapped eagerly, not an anonymous
+object); the program image, whose writable data is private frames; shared file mappings
+(frames two processes map on purpose).
+
+The design:
+
+- A fork is a request to procd on the process's link, as `spawn` is: procd alone makes
+  processes. The parent stops its other threads at a safe point, hands procd its
+  anonymous objects with their addresses, and procd makes a process of the same program,
+  principal, budget (the pool the principal already has; the rule of round six) and
+  network, maps a clone of each object at the same address, maps the image at the same
+  address, and starts one thread at a library entry point that restores the registers
+  the parent saved. `fork` returns 0 there and the child's id in the parent.
+- For that, everything a process may write privately has to live in anonymous objects:
+  the Rust half's heap and the image's writable data move onto them (the image through
+  `AnonAttach`, as linuxd's loader does it). That is library and loader work.
+- Descriptors: the child gets what a spawned child gets when it inherits everything
+  (shared pipes and socket pairs, held TCP and datagram sockets, files by id, the
+  console), which procd and netd do already. The descriptor table itself arrives with
+  the memory. File locks are not inherited, as POSIX says.
+- What the library holds per process is made again in the child: its capabilities
+  (procd installs a new link, store and network session at the same slots), its process
+  id, its timers and notifications. Only the forking thread exists in the child; the
+  library's own locks are taken across the fork so that none is left held by a thread
+  that is not there (`pthread_atfork` for the program's).
+- Shared anonymous memory (`MAP_SHARED | MAP_ANONYMOUS`) is the one kind that must not be
+  cloned: procd maps the same object in the child. The library marks such mappings.
+
+Cost in the kernel: none for the copy-on-write itself. Expected small additions, each to
+be recorded in the proposal's kernel table when built: mapping an anonymous object that
+another process made at a chosen address in a new process (procd does this for linuxd's
+children; whether the call serves a native child as it is has to be read), and starting
+a thread with a full register set if the restore cannot be done in the library (it
+probably can: the child's first thread starts at a trampoline with one argument, the
+address of the saved registers). No capability rule changes: the child is the parent's
+principal with the parent's rights or fewer, made by procd, counted in the parent's
+budget; a page is charged when it is copied, to the same pool.
+
+What fork costs a program: the clone is a walk of the parent's page tables to write-
+protect them, as on Linux, so a parent with gigabytes mapped pays milliseconds per fork;
+every thread of the parent is stopped for that walk. Open questions: fork from a process
+with several running threads while they hold library locks (the rule above has to be
+tested hard), a forked child of a workload that is being moved to another node (linuxd
+refuses to move copy-on-write memory today), and `vfork` (make it `fork`; the memory is
+not copied anyway).
+
+Order to build in: signals inside a tree and `setsid` (small, procd only); private
+memory onto anonymous objects; fork itself with a test like c-posix-check's (pipes,
+sockets, memory written on both sides, a hundred children); shared anonymous mappings
+across fork; System V `shmget` as a thin layer over shared mappings; then PostgreSQL.
+PostgreSQL's source is a download and needs Josh's yes.
+
+### Importing a Docker image
+
+An image is a manifest, a configuration and layers; each layer is a tar of files, with
+whiteout entries (`.wh.name`, `.wh..wh..opq`) for what it removes from the layers below.
+PrismOS already has both targets an import can produce:
+
+- A Linux program with a root archive: `rootfs = "<name>-rootfs.tar"` in the manifest,
+  pinned by its BLAKE3 digest, unpacked for the process by linuxd (this is how Frigate
+  and the Python and Node probes are packaged).
+- A native program with an app archive: `app = "<name>-app.tar"`, read-only at `/app`
+  (regular files and folders, read into memory at first use).
+
+What an importer does, on the build PC or in pkgd, with no change to the node:
+
+1. Read the image from a registry or from `docker save` (a tar of layers): a download, so
+   an explicit act by an administrator, never something a program triggers.
+2. Apply the layers in order into one tree, honouring whiteouts, and write one sorted tar
+   with times zeroed, so that the same image gives the same bytes and digest.
+3. Turn the configuration into a manifest: `Entrypoint` and `Cmd` into the binary and
+   its arguments, `Env`, `WorkingDir`, `ExposedPorts` into the network and the policy
+   lines to propose, `Volumes` into store folders, `User` into nothing (a PrismOS
+   program is its principal, not a uid). Memory and CPU limits come from the person who
+   installs it, not from the image.
+4. Offer the manifest for review. An image is someone else's program: it gets no service
+   beyond what the manifest lists, and nothing in the image can add one.
+
+What the image's format has that the archives do not yet: symbolic and hard links (most
+images use them, `/bin/sh` first of all), device nodes, ownership and set-uid bits.
+Neither archive keeps links today: linuxd's unpacker takes regular files only
+(`user/linuxd/src/vfs.rs`), and so does the native app archive. Until they learn links,
+the importer writes a copy of the target in place of each link (a busybox image grows
+by its applet count; a Debian image by little). Size: an image of
+hundreds of megabytes is read into a private RAM tree per process by linuxd and into
+memory by the native archive; both need to become paged from the store before large
+images are practical.
+
+Which workloads stay on the Linux layer:
+
+- Images whose program is a Linux binary with no source build for PrismOS: anything on
+  glibc (most Debian and Ubuntu images), programs with compiled extension modules for
+  Linux (Python wheels, Node add-ons with `.node` files), and closed binaries. Frigate
+  (Python, ffmpeg, go2rtc, the detector libraries) is the example: it stays on linuxd.
+- Go programs: static Linux binaries that make Linux system calls directly; there is no
+  libc to replace under them. They stay on linuxd until Go has a PrismOS port.
+- .NET: dropped (below).
+
+Which can move to native programs, as the runtime exists natively: an image that is "a
+runtime plus an app folder". For Node images the importer takes the app folder
+(`WORKDIR`, usually `/app` or `/usr/src/app`) as the app archive and names the native
+`node` as the binary, if the folder has no `.node` add-ons; it falls back to the Linux
+root archive when it does. The same holds for Lua now, and for Rust and C programs only
+by rebuilding from source, which an image does not carry. So in practice the importer's
+first version produces Linux root archives for everything and marks the images that
+could be native; the win of native (no linuxd in the path) is per program and measured
+for Node in docs/proposals/2026-11-29-native-node.md.
+
 ## Could not do
 
 - No Linux reference numbers for Node and bun (no WSL here; no benchmark in a production

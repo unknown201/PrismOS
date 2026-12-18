@@ -46,6 +46,9 @@ const FD_FILE: u32 = 6;
 /// A TCP connection or listener: its handle at netd, good in a child that procd put on
 /// this process's network and made a holder of it (`link::NET_OFFER`, `link::NET_HELD`).
 const FD_TCP: u32 = 7;
+/// A bound TCP socket that does not listen yet: its port, its address and the token
+/// that makes it one listener for every process that has it (`net::share_of`).
+const FD_TCP_NEW: u32 = 8;
 
 /// The spawn's file actions, as musl numbers them (src/process/fdop.h).
 const FDOP_CLOSE: u32 = 1;
@@ -183,8 +186,8 @@ pub(crate) fn attach_pipe(id: u64, frame: prism_abi::CapSlot, ends: u64) -> Resu
 
 /// What procd is told of descriptors that go to another process over a socket pair
 /// (`sendmsg` with SCM_RIGHTS; `link::PASS`): a child could be started with each of
-/// them. A pipe among them becomes a shared one here. Anything else (a UDP socket, a
-/// folder, an epoll instance) is not passed: EINVAL.
+/// them, and a datagram socket besides. A pipe among them becomes a shared one here.
+/// Anything else (a folder, an epoll instance) is not passed: EINVAL.
 pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PASS_WORDS]>, i64> {
     if descs.len() > link::PASS_MAX {
         return Err(EINVAL);
@@ -192,8 +195,17 @@ pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PAS
     descs
         .iter()
         .map(|desc| {
-            let d = desc.lock();
+            let mut d = desc.lock();
             let flags = d.flags as u64;
+            if let Kind::Net(sock) = &mut d.kind {
+                if let Some((port, addr, share)) = crate::net::share_of(sock) {
+                    return Ok([link::PASS_TCP_NEW, share, 0, flags, port as u64, addr as u64]);
+                }
+                if let Some(u) = crate::net::udp_passed(sock) {
+                    let [handle, peer, port, addr] = u?;
+                    return Ok([link::PASS_UDP, handle, peer, flags, port, addr]);
+                }
+            }
             Ok(match &d.kind {
                 Kind::Console => [link::PASS_CONSOLE, 0, 0, flags, 0, 0],
                 Kind::Null => [link::PASS_NULL, 0, 0, flags, 0, 0],
@@ -203,7 +215,6 @@ pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PAS
                     let (port, addr) = listener.unwrap_or((0, 0));
                     [link::PASS_TCP, handle, 0, flags, (listener.is_some() as u64) << 16 | port as u64, addr as u64]
                 }
-                Kind::Net(Sock::Fresh { port, addr }) => [link::PASS_TCP_NEW, 0, 0, flags, *port as u64, *addr as u64],
                 Kind::Net(Sock::Local(Obj::PipeRead(p))) => [link::PASS_PIPE_READ, share_pipe(p)?, 0, flags, 0, 0],
                 Kind::Net(Sock::Local(Obj::PipeWrite(p))) => [link::PASS_PIPE_WRITE, share_pipe(p)?, 0, flags, 0, 0],
                 Kind::Net(Sock::Local(Obj::Pair { rx, tx })) => [link::PASS_PAIR, share_pipe(rx)?, share_pipe(tx)?, flags, 0, 0],
@@ -252,7 +263,8 @@ pub(crate) fn take(id: u64, upto: u32) -> Option<Option<Arc<Mutex<Desc>>>> {
     let kind = match w[0] {
         link::PASS_CONSOLE => Some(Kind::Console),
         link::PASS_NULL => Some(Kind::Null),
-        link::PASS_TCP_NEW => Some(Kind::Net(Sock::Fresh { port: w[4] as u16, addr: w[5] as u32 })),
+        link::PASS_TCP_NEW => Some(Kind::Net(Sock::Fresh { port: w[4] as u16, addr: w[5] as u32, share: w[1] })),
+        link::PASS_UDP => Some(Kind::Net(crate::net::udp_taken(w[1], w[2], w[4] as u16, w[5] as u32))),
         link::PASS_FILE => return Some(Files::open_node(w[4], w[3] as i64, w[5]).ok()),
         link::PASS_TCP => Some(Kind::Net(crate::net::inherited(w[1], (w[4] >> 16 != 0).then_some((w[4] as u16, w[5] as u32))))),
         link::PASS_PIPE_READ => pipe(w[1], link::END_READ).map(|p| Kind::Net(Sock::Local(Obj::PipeRead(p)))),
@@ -381,7 +393,11 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
             if cloexec && !named.contains(&(fd as i64)) {
                 continue;
             }
-            let d = desc.lock();
+            let mut d = desc.lock();
+            // (A bound socket gets its token now: parent and child listen on one listener.)
+            if let Kind::Net(sock) = &mut d.kind {
+                let _ = crate::net::share_of(sock);
+            }
             let mut hand = |pipe: &Arc<Pipe>, ends: u64| -> Result<u32, i64> {
                 let id = pipe.share(make_shared)?;
                 let mut shared = SHARED.lock();
@@ -404,6 +420,7 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
                 Kind::Console => (FD_CONSOLE, 0, 0, 0, 0),
                 Kind::Null => (FD_NULL, 0, 0, 0, 0),
                 Kind::File { id, pos, .. } => (FD_FILE, *id as u32, (*id >> 32) as u32, *pos as u32, (*pos >> 32) as u32),
+                Kind::Net(Sock::Fresh { port, addr, share }) => (FD_TCP_NEW, *port as u32, *addr, *share as u32, (*share >> 32) as u32),
                 Kind::Net(sock) if crate::net::tcp_of(sock).is_some() => {
                     let (handle, listener) = crate::net::tcp_of(sock).unwrap();
                     if !sockets.contains(&handle) {
@@ -560,6 +577,7 @@ fn parse(block: &'static [u8]) -> Parsed {
             }
             None => Some({
                 let kind = match kind {
+                    FD_TCP_NEW => Kind::Net(Sock::Fresh { port: a as u16, addr: b, share: c as u64 | (e as u64) << 32 }),
                     FD_CONSOLE => Kind::Console,
                     FD_NULL => Kind::Null,
                     k => match pipe(a).and_then(|pa| Obj::from_pipes(k.wrapping_sub(FD_PIPE), pa, pipe(b))) {

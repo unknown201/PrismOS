@@ -756,11 +756,20 @@ extern "C" fn fault_entry(frame: *mut u64) -> ! {
     let action = ACTIONS.lock()[sig as usize];
     // No handler, or the signal is blocked or ignored: a fault cannot be waited out.
     if action.handler <= SIG_IGN || t.mask.load(Ordering::Acquire) & bit(sig) != 0 {
-        let mut detail = [0u8; 96];
+        let mut detail = [0u8; 224];
         let text = {
             use core::fmt::Write;
             let mut s = Text(&mut detail, 0);
             let _ = write!(s, " (exception {} at {:#x}, address {:#x})", w[f::VECTOR], w[f::RIP], w[f::ADDRESS]);
+            // A page of the mapping arena that was to be given at this touch, with the
+            // budget used up: the program is out of memory, which the bare fault does not
+            // say. (Whether the address is mapped is not looked up: the file state's lock
+            // may be held by the thread that faulted.)
+            if w[f::VECTOR] == 14 && w[f::ERROR] & f::ERROR_PRESENT == 0 && crate::mm::lazy_at(w[f::ADDRESS]) {
+                if let Some(left) = prism_rt::mem::pool_remaining().ok().map(|p| p * 4).filter(|k| *k < 256) {
+                    let _ = write!(s, ": out of memory (the budget has {left} KiB left; memory mapped by the program itself is given at the first touch)");
+                }
+            }
             s.1
         };
         terminate(sig, core::str::from_utf8(&detail[..text]).unwrap_or(""));

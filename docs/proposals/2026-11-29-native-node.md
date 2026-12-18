@@ -2989,6 +2989,254 @@ these runs are without master's newer commits.
   bun without `-cpu max`, both as before; the stress cases after `exitbusy` and bun with
   `-cpu max` were not run again.
 
+## Sixth round (2026-12-18, on 9a35089)
+
+### Out of memory: malloc gives NULL; what still faults, and the rule proposed
+
+**What was wrong.** A native program's anonymous memory (`mmap`, and so everything
+`malloc` hands out) is one kernel object mapped lazily: a page is taken from the
+workload's budget when it is first touched (`user/prism-posix/src/mm.rs`, top of the
+file; the kernel fills it in the page fault). When the budget has no page left, the
+fault cannot be served and the program ends by SIGSEGV at the instruction that touched
+the page: inside `memset`, or inside `malloc` itself when it writes its own
+bookkeeping. `mmap` only refused a single mapping larger than the whole budget.
+Neither musl's malloc nor prism-rt's heap handed out anything wrong; the memory was
+promised by the mapping and never checked.
+
+**The case.** `run c-oom-check` (a workload with `memory = "64M"`): four children at
+once take 1 MiB blocks from `malloc` and write every byte until `malloc` returns NULL,
+then small blocks, then free everything and take a block again. Before the fix: the
+children end by SIGSEGV in `memset` (seen: 5 of 5 runs). After: each prints where it
+got NULL (errno ENOMEM), none faults, memory comes back.
+
+**The fix (C library only, no kernel change).**
+
+- `mmap` with `MAP_POPULATE` makes every page present before it returns
+  (`mem::touch`, the kernel call that reports an empty budget as an error instead of
+  a fault); if the budget cannot pay for all of them the mapping is not made and the
+  answer is ENOMEM. `madvise` takes `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE`
+  the same way.
+- musl's malloc is compiled with `libc/musl/malloc_commit.h` in front
+  (`tools/build_musl.py`): every mapping malloc makes for itself asks with
+  `MAP_POPULATE`, and the pages it opens in its own tables with `mprotect` are asked
+  for with `MADV_POPULATE_WRITE`. malloc's own code is unchanged; a refused mapping
+  is the failure it already handles (NULL, ENOMEM).
+- A fault on a page of the mapping arena with the budget used up now says so:
+  `ends by SIGSEGV (exception 14 at …, address …): out of memory (the budget has N KiB
+  left; …)`.
+
+**A second fault the test found, in procd.** The children of a workload with a declared
+budget did not draw on it: a child was given the principal's default budget (a quarter
+of the node), a second pool beside its parent's, which also took the parent's place in
+procd's table. The four children of the 64 MiB workload got NULL only after 1.6 GiB
+together. A child now draws on the pool its parent's principal already has
+(`spawn_local_with`); with that the four stop inside 64 MiB.
+
+**What it costs.** Memory malloc gives is charged when given, not when written: a
+program that takes a large block and writes a little of it is charged all of it (a
+`calloc` of 100 MiB costs 100 MiB at once, and the time to zero it). Node's 13 areas
+pass with it; Node's memory with and without was not measured.
+
+**What still faults at first touch, and where.** Everything a program maps itself
+without `MAP_POPULATE`:
+
+| memory | who maps it | what happens when the budget is empty |
+|---|---|---|
+| V8's heap and code space | V8: address space reserved without access, opened in pieces with `mprotect` | SIGSEGV at the first write to a piece, instead of V8's own "heap out of memory" |
+| thread stacks | musl's `pthread_create` (`mmap`, then `mprotect` past the guard), 8 MiB a thread by default in Node | SIGSEGV when the stack grows into a page not yet given |
+| a program's own `mmap` | the program | SIGSEGV at the touch, as on Linux with overcommit (there: the OOM killer) |
+| the C library's own state | prism-rt's heap (frames, mapped at once) | no fault: the allocation fails and the Rust half aborts the program (`memory allocation of N bytes failed`). Not fixed here: every allocation in the library's Rust half would have to be fallible |
+
+**The rule proposed for these (not built; it is a kernel change and Josh's to
+decide).** Committing at map, as malloc now does, is wrong for them: V8 and thread
+stacks map far more than they touch (a Node process with ten threads would be charged
+80 MiB of stacks it never uses). What fits is a **reservation counted at map time**:
+the budget (the kernel's pool) keeps, beside the pages given, a count of pages
+*promised*. A writable private mapping adds its pages to the promise, or is refused
+with ENOMEM when promise plus given would pass the budget; a fault then always finds
+its page; unmapping or `MADV_DONTNEED` gives the promise back. Address space without
+access and `MAP_NORESERVE` promise nothing (V8's reservations), and `mprotect` to
+writable is where V8's pieces would be counted, so V8 would see its own allocation
+fail and report it. The cost is the same as Linux with overcommit off: budgets must
+cover what programs map writable, not what they touch, so declared budgets for Node
+workloads would have to grow (by the stacks, mostly), or stacks get their own
+exemption (`MAP_STACK`, which musl would have to pass). In the kernel: one counter a
+pool and two calls (promise, release), or a flag on the anonymous object's mappings;
+a row for the kernel table when decided.
+
+### Sockets: who holds them, and sharing them as on Linux (7d0768a, 29a0b3f)
+
+The four limits the fifth round left. No kernel change; the kernel table is as it was.
+
+**netd knows the process behind every socket.** A program says its process id in every
+request that makes a socket (`TCP_LISTEN` data[4], `TCP_CONNECT` data[4], `TCP_ACCEPT`
+data[1], `UDP_OPEN` data[2]); netd keeps it as the socket's first holder. procd tells
+netd of every native process with a network that ends, however it ended (`HOLDER_GONE`;
+before, only of processes that had shared a socket), and netd closes what that process
+made and lets go of what it was handed. So a killed process's listener and datagram
+socket are closed by netd about 50 ms after the kill (measured 41 to 54 ms in three
+runs), and nothing waits on the dead program's own library or on the 500 ms lock wait.
+The id is the program's own word. It is believed inside the caller's network only, where
+any process can already close any socket by its handle (a handle is an index in the
+network's table), so a false id can undo nothing a true request could not. A program
+without a link to procd does not know its id and says none: its sockets go with its
+workload's interface, as before.
+
+**A listener several processes wait at wakes one of them per connection, in turn.** A
+socket can now be in several watch sets at netd, one per process that waits for it with
+epoll (before, the last process to register replaced the others, which then never heard
+of a connection: the cluster time-outs). A connection's change wakes every waiter. A
+listener's wakes one, the next in turn; the others see the change when they next take
+their changes, without being woken for it. If a connection has waited a second for
+`accept`, every waiter is woken (the one whose turn it was is busy or gone). This is
+what Linux does with EPOLLEXCLUSIVE, made the rule, because a process woken for a
+connection another has taken finds nothing. Limits: the turn is per wake, not per
+accepted connection, so a waiter that takes two connections on one wake gets ahead; a
+blocking `accept` or `poll` on a shared listener (no epoll) still has one subscriber at
+netd, so of several processes blocked in `accept` on one listener only the last to
+block is woken at once and the others by the one-second nudge only if they use epoll.
+Node and libuv use epoll.
+
+**A bound socket passed before it listens is one listener.** The socket carries a token
+from the moment it is first passed (`PASS_TCP_NEW` data[1]: the sender's process id and
+a counter). The first process to call `listen` makes the listener at netd with that
+token; each later one gets the same listener back (`TCP_LISTEN` data[5], answer data[1]
+= 1) and holds it too. Before, the second got EADDRINUSE. Port 0 works: the first
+listener's port is the others'. The same holds for a bound socket a child inherits at
+`posix_spawn` (added after the round's test runs: before, a child was not given such a
+descriptor at all); the token is made when the socket is first passed or inherited.
+
+**Datagram sockets are passed over SCM_RIGHTS** (`link::PASS_UDP`). netd keeps holders
+for a datagram socket as for a TCP one (`TCP_HOLD` with `HOLD_UDP` in the handle word,
+from procd only), each holder has its own place to be woken at, and the socket closes
+with its last holder. A datagram on an empty socket wakes every holder and the first to
+read gets it: no datagram is lost or delivered twice, but there is no turn among them.
+A connected datagram socket keeps its peer when passed. Not passed at `posix_spawn`
+(inheriting a datagram socket was not possible before either).
+
+Found on the way, and fixed: `connect` called again after a signal interrupted it
+returned EINVAL (the C library restarts it under SA_RESTART); it now waits for the
+connection it began, answers EISCONN once connected and EALREADY on a non-blocking
+socket. Found, and fixed after the round's test runs: a workload could not connect to
+its own interface's address from inside (the request timed out after 30 s; only
+127.0.0.1 reached its own listeners). netd now turns round what an interface sends to
+its own address (an IPv4 packet whose source is its destination, and the ARP question
+before it), as it does for 127.0.0.0/8 (`user/netd/src/loopback.rs`); nothing of it
+reaches the wire.
+
+Tests, in `run c-sock-check` (all pass, run on 29a0b3f's code): a child with a listener
+and a datagram socket of its own is ended by SIGKILL and the parent takes both ports;
+three processes wait at one listener and get 10, 10 and 10 of 30 connections (9, 10, 11
+in an earlier run); a datagram socket is passed and answers after the sender closed its
+own; a bound socket is passed to two processes that both listen and get 11 and 9 of 20;
+a bound socket is inherited by two children that both listen and get 9 and 11 of 20,
+ten of those connections made to the interface's own address.
+
+### Rust programs on the native C library (d9fef83)
+
+The Rust toolchain on the PC (stable 1.99.0) has the `rust-src` component, and rust-src
+carries the crates std depends on in `library/vendor`, so nothing was downloaded.
+
+- `ports/rust/x86_64-unknown-prismos.json`: the target. It is the `x86_64-unknown-linux-
+  musl` configuration (`os = "linux"`, `env = "musl"`, so std and the `libc` crate
+  compile their linux-musl code unchanged) with these differences: the linker is the
+  SDK's compiler driver (`x86_64-prismos-cc`), which brings the SDK's start files and C
+  library, so rustc's own musl start files and `libc.a` are not used (the three
+  `*-fallback` entries are gone); no dynamic linking and no rpath (a native program is a
+  static PIE); no sanitizers.
+- `python tools/build_rust.py [DIR]` builds a cargo project for it with
+  `-Zbuild-std=std,panic_abort -Zjson-target-spec --offline`, the crates.io source
+  replaced by rust-src's vendor folder, and `RUSTC_BOOTSTRAP=1` for that build only
+  (building std and a JSON target are unstable; the UEFI loader's build uses the same
+  switch). PrismOS itself stays on stable without it.
+- What had to change in the tree: `libprism_crt.a` keeps its Rust symbols local (its
+  allocator shims, `rust_begin_unwind` and `__rust_probestack` have the very names a
+  program's own std defines, and the link failed on the duplicates). Each half keeps
+  its own allocator and panic handler: the library's Rust half on the prism-rt heap,
+  the program's std on malloc. And `ioctl` takes FIONBIO, FIOCLEX and FIONCLEX (std
+  sets pipes non-blocking with FIONBIO; it answered ENOTTY).
+
+`run rust-std-check` (ports/rust/std-check, 1.7 MiB stripped; needs `policy allow run
+program:rust-std-child to svc:rust-std-check`) passes all six steps in QEMU: threads
+(eight with a mutex, a condition variable, a channel, thread-locals and names; a scoped
+thread; `available_parallelism` 2), `std::fs` (create_dir_all, write, append, sync_all,
+buffered lines, metadata and modified time, rename, copy, read_dir, remove_dir_all),
+`std::net` (a TCP server on 127.0.0.1:0 answering three clients, read time-out, nodelay,
+peer address, a closed listener refusing), `std::process::Command` (a child with
+arguments, an environment variable and three pipes, exit code 7; a child killed, which
+reports SIGKILL; a missing program, NotFound), time (sleep 50.5 ms of 50, a timed wait
+30.0 ms of 30, the wall clock) and env (arguments, set and remove, HOME, temp_dir,
+current_dir).
+
+What std asked for that is not there, answered honestly and survived: `prctl`
+(PR_SET_NAME for thread names; ENOSYS, the name is kept by std itself) and
+`copy_file_range` (ENOSYS; `fs::copy` falls back to read and write). Not tried: panics
+that unwind (the test aborts on panic; `libunwind.a` is in the sysroot, so
+`-Zbuild-std=std,panic_unwind` should link, untested), a program with crates from
+crates.io (a download each), `std::os::unix::net`, UDP, `std::env::current_exe` (reads
+`/proc/self/exe`, which is not there), async runtimes (tokio's epoll use is libuv's, but
+untested). One thing seen and not explained: the program's first argument is its cargo
+build name (`rust_std_check-<hash>`), not the name it was installed under.
+
+For bun: bun 1.4.5's own code is Rust, so this step is the first half of a native bun
+(the plan above). That rests on two things. Read on 2026-12-18 from bun's public pages:
+its CONTRIBUTING.md and the build scripts' file list. Read on this PC the same day, in
+the Linux bun binary that the linuxd tests use (`out/linux/bun-probe`, 107,394,952
+bytes, "Bun v1.4.5"): the string `rustc version 1.100.0-nightly (574ff7d98
+2026-09-14)`, Rust source paths (`src/bundler/bundle_v2.rs`, `src/bundler/
+LinkerGraph.rs`, `src/jsc/sizes.rs`) and no `.zig` path at all. (An earlier wording of
+this paragraph called bun "Zig and C++": that was from memory of older releases, checked
+against nothing, and wrong for 1.4.5.) Still unverified until the source is fetched: the
+exact pinned nightly (`rust-toolchain.toml` was not read; the binary names the compiler
+that built that release), whether any Zig is left in the build, and the crate list.
+What differs from this step for bun: its pinned nightly instead of stable with
+RUSTC_BOOTSTRAP, crates from its `Cargo.lock` (downloads), and JavaScriptCore as a
+prebuilt musl archive linked against this C library.
+
+### Scoping written into docs/app-compat-status.md (402a415)
+
+"Scoping: PostgreSQL natively, fork for native programs, Docker images": what PostgreSQL
+needs against what a native program has (fork, shared memory by fork, a System V
+segment, signals inside a tree, `setsid`, what `fsync` promises on the store), a
+proposal for fork on the kernel's existing 4 KiB copy-on-write (`AnonClone`, from the
+linuxd work; expected kernel cost none to small, the work is moving a process's private
+memory onto anonymous objects and a fork request to procd), and what importing a Docker
+image takes (layers to one root archive, the configuration to a manifest; which
+workloads stay on the Linux layer). Read from the code; nothing built.
+
+### Results on the sixth round's head (run 2026-12-18)
+
+Run once, on the code of d9fef83 (Node, libuv and the test volume rebuilt on it):
+
+| Run | Result | Before |
+|---|---|---|
+| Node's tests, four at a time, 4 CPUs, 60 s each | 1,959 tests: **1,786 ok, 125 FAIL, 4 TIMEOUT, 44 skip** | 1,774 ok, 123 FAIL, 18 TIMEOUT, 44 skip |
+| libuv's suite | 450 tests: **359 pass, 31 skip, 60 fail** | 356 / 31 / 63 |
+| `tools/regress_native.sh` | all six parts pass | the same |
+| `tools/regress_linux.sh` | all pass but `stress` (stops at exitbusy) and `node-bun` (bun without `-cpu max`) | the same two, known |
+
+Node by module (ok of tests): child-process 70 of 121, fs 325 of 389, net 153 of 174,
+http 424 of 429, stream 228 of 232, worker 142 of 152, crypto 158 of 169, buffer 70 of
+75, zlib 89 of 90, dns 31 of 32, timers 61, event-emitter 26 and events 9 all.
+
+libuv: newly passing `ipc_listen_after_write`, `ipc_listen_before_write`,
+`ipc_tcp_connection`, `multiple_listen`; newly failing `poll_duplex` (a poll callback
+got EBADF, test-poll.c line 212; it passed in round five and failed before that: not
+looked into, may be a race rather than this round's change).
+
+Faults in the Node run: six Node processes ended by SIGSEGV, five of them now with the
+library's line "out of memory (the budget has 0 KiB left; memory mapped by the program
+itself is given at the first touch)" (V8's own mappings, the case the table above
+leaves open), one by a general-protection fault at address 0 that is not explained.
+
+After those runs, on c054880 (netd and the C library changed again: own-address
+connections and the inherited bound socket): `run c-sock-check` and
+`tools/regress_native.sh` pass. Not run on c054880: Node's tests, the libuv suite,
+`regress_linux.sh`; Node was not relinked on it. Not run this round at all: Node's
+cluster tests (not among the 1,959; they are what the shared listener is for and were
+72 of 88 in round five), `test_process_tree.py`, `test_app_install.py`,
+`test_pkg_faults.py`, `run c-oom-check` on the final head (it passed on bc494ee).
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

@@ -1,0 +1,4 @@
+# The child rust-std-check starts (the same program).
+[program]
+name = "rust-std-child"
+services = ["store"]

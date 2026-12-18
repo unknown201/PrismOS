@@ -76,6 +76,20 @@ struct TcpConn {
     /// handles holds it already.
     set: Option<u16>,
     listed: bool,
+    /// More watch sets it is in, each with its `listed`: a socket several processes hold
+    /// is in the set of each that waits for it. For a listener, `turn` is whose turn it
+    /// is to be woken for the next connection, and `pending_ms` when a connection began
+    /// to wait for `accept` (uptime ms; 0: none waits).
+    also: Vec<(u16, bool)>,
+    turn: u8,
+    pending_ms: u64,
+    /// A listener made from a bound socket that was passed to other processes before it
+    /// listened: the token they all have (0: none). The next of them to listen gets
+    /// this listener (`TCP_LISTEN`), as on Linux, where they hold one socket.
+    share: u64,
+    /// The peer's FIN was seen while the connection was up: once it is Closed it ended
+    /// in order, which is not an error to whoever still polls it (a reset is).
+    finished: bool,
     /// Last state reported, to signal only on change.
     last: (bool, bool, bool), // (can_recv, can_send, open)
     /// Listener this socket was created for (one of its backlog), until accepted.
@@ -103,8 +117,11 @@ struct TcpConn {
     /// is aborted after a minute, as Linux's tcp_fin_timeout does.
     closed_ms: u64,
     /// The processes that hold it besides the one that made it (children that inherited
-    /// the socket; `net::TCP_HOLD`, told by procd), that one's id once procd named it,
-    /// and whether that one has closed it. It closes with its last holder.
+    /// the socket; `net::TCP_HOLD`, told by procd), the id of the one that made it (it
+    /// says so when it makes the socket, or procd names it; 0: not known), and whether
+    /// that one has closed it. It closes with its last holder, and a holder that ends
+    /// (`net::HOLDER_GONE`, told by procd for every process with a network) is one that
+    /// has closed it.
     holders: Vec<u64>,
     first_holder: u64,
     first_closed: bool,
@@ -147,20 +164,135 @@ struct WatchSet {
 
 /// Connection `idx`'s readiness changed: its watch set lists it, and with `signal` wakes
 /// its owner.
+///
+/// A socket in several sets (several processes wait for it) is listed in each. A
+/// connection's change wakes them all. A listener's wakes **one**, in turn: a connection
+/// to accept is work for one process, and waking all of them for it (what Linux does
+/// without EPOLLEXCLUSIVE) would have each but one find nothing. The others learn of
+/// it when they next take their changes. Should the one that was woken not accept,
+/// `nudge` wakes all of them a second later.
 fn mark(c: &mut TcpConn, idx: usize, sets: &mut [Option<WatchSet>], signal: bool) {
-    let Some(set) = c.set.and_then(|s| sets.get_mut(s as usize)).and_then(|s| s.as_mut()) else { return };
-    if !c.listed {
-        c.listed = true;
-        set.changed.push_back(idx as u32);
+    mark_with(c, idx, sets, signal, &mut |ntf, bits| {
+        let _ = ipc::signal(ntf, bits);
+    });
+}
+
+/// `mark`, with the wake-ups handed to `send` (a poll pass collects them in `Wakes`).
+fn mark_with(c: &mut TcpConn, idx: usize, sets: &mut [Option<WatchSet>], signal: bool, send: &mut dyn FnMut(CapSlot, u64)) {
+    let count = c.set.is_some() as usize + c.also.len();
+    let one = if signal && count > 1 && c.listening_port.is_some() {
+        c.turn = ((c.turn as usize + 1) % count) as u8;
+        Some(c.turn as usize)
+    } else {
+        None
+    };
+    let mut at = 0;
+    let mut each = |id: u16, listed: &mut bool| {
+        if let Some(set) = sets.get_mut(id as usize).and_then(|s| s.as_mut()) {
+            if !*listed {
+                *listed = true;
+                set.changed.push_back(idx as u32);
+            }
+            if signal && one.is_none_or(|k| k == at) {
+                send(set.ntf, set.bits);
+            }
+        }
+        at += 1;
+    };
+    if let Some(id) = c.set {
+        each(id, &mut c.listed);
     }
-    if signal {
+    for (id, listed) in c.also.iter_mut() {
+        each(*id, listed);
+    }
+}
+
+/// Socket `idx` is listed in the one set `id` it is in, and that set's owner woken.
+fn mark_in(c: &mut TcpConn, idx: usize, sets: &mut [Option<WatchSet>], id: u16) {
+    let listed = if c.set == Some(id) { Some(&mut c.listed) } else { c.also.iter_mut().find(|(s, _)| *s == id).map(|(_, l)| l) };
+    if let (Some(listed), Some(set)) = (listed, sets.get_mut(id as usize).and_then(|s| s.as_mut())) {
+        if !*listed {
+            *listed = true;
+            set.changed.push_back(idx as u32);
+        }
         let _ = ipc::signal(set.ntf, set.bits);
+    }
+}
+
+/// A listener several processes wait at, with a connection nobody has accepted for a
+/// second: every one of them is woken (the one whose turn it was is busy, or gone).
+fn nudge(c: &mut TcpConn, sets: &mut [Option<WatchSet>]) {
+    if c.pending_ms == 0 || c.also.is_empty() || !c.last.0 || sys::uptime_ms().saturating_sub(c.pending_ms) < 1000 {
+        return;
+    }
+    c.pending_ms = sys::uptime_ms().max(1);
+    for id in c.set.into_iter().chain(c.also.iter().map(|(id, _)| *id)) {
+        if let Some(set) = sets.get_mut(id as usize).and_then(|s| s.as_mut()) {
+            let _ = ipc::signal(set.ntf, set.bits);
+        }
+    }
+}
+
+impl UdpConn {
+    /// `pid` (0: the one that made it) lets go. Whether another still holds it.
+    fn release(&mut self, pid: u64) -> bool {
+        match self.holders.iter().position(|p| *p == pid) {
+            Some(at) if pid != 0 => {
+                self.holders.swap_remove(at);
+            }
+            _ => self.first_closed = true,
+        }
+        self.unsubscribe(pid);
+        !(self.first_closed && self.holders.is_empty())
+    }
+
+    fn unsubscribe(&mut self, pid: u64) {
+        self.also.retain(|(p, ntf, _)| {
+            if *p == pid {
+                let _ = cap::delete(*ntf);
+            }
+            *p != pid
+        });
+    }
+
+    fn free(self, sockets: &mut SocketSet<'static>) {
+        for ntf in self.subscriber.iter().map(|(n, _)| *n).chain(self.also.iter().map(|(_, n, _)| *n)) {
+            let _ = cap::delete(ntf);
+        }
+        sockets.remove(self.handle);
+    }
+}
+
+impl TcpConn {
+    fn in_set(&self, id: u16) -> bool {
+        self.set == Some(id) || self.also.iter().any(|(s, _)| *s == id)
+    }
+
+    /// Out of watch set `id` (another it is in takes the first place).
+    fn leave_set(&mut self, id: u16) {
+        if self.set == Some(id) {
+            (self.set, self.listed) = match self.also.is_empty() {
+                true => (None, false),
+                false => {
+                    let (s, l) = self.also.remove(0);
+                    (Some(s), l)
+                }
+            };
+        } else {
+            self.also.retain(|(s, _)| *s != id);
+        }
+        self.turn = 0;
+    }
+
+    fn leave_sets(&mut self) {
+        (self.set, self.listed) = (None, false);
+        self.also.clear();
     }
 }
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, set: None, listed: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, keep: (0, 0), closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
+        TcpConn { handle, subscriber: None, set: None, listed: false, also: Vec::new(), turn: 0, pending_ms: 0, share: 0, finished: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, keep: (0, 0), closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
     }
 
     /// A holder closes it (`pid`: which, 0 or unknown: the process that made it). True
@@ -174,6 +306,27 @@ impl TcpConn {
         }
         !(self.first_closed && self.holders.is_empty())
     }
+
+    /// The process `pid` ended. `None`: it held nothing of this socket; else whether
+    /// another still holds it.
+    fn gone(&mut self, pid: u64) -> Option<bool> {
+        let before = self.holders.len();
+        self.holders.retain(|p| *p != pid);
+        let made = self.first_holder == pid && !self.first_closed;
+        if before == self.holders.len() && !made {
+            return None;
+        }
+        self.first_closed |= made;
+        Some(!(self.first_closed && self.holders.is_empty()))
+    }
+}
+
+/// The process a socket's maker says it is (a word past the request's own; 0 or absent:
+/// not said). It is believed within the caller's network only, where every process can
+/// close every socket by its handle anyway: a wrong id can undo nothing a right request
+/// could not.
+fn maker(msg: &ipc::Reply, word: usize) -> u64 {
+    if msg.len() > word { msg.word(word) } else { 0 }
 }
 
 /// Close connection `h` of a network: its program is done with it.
@@ -218,7 +371,7 @@ fn close_tcp(net: &mut Net, h: usize, unread: bool) {
                 c.closing = true;
                 c.closed_ms = sys::uptime_ms().max(1);
                 c.subscriber = None;
-                (c.set, c.listed) = (None, false);
+                c.leave_sets();
                 tcp[h] = Some(c);
             } else {
                 // The reset goes out with the next poll: removed now, it never
@@ -231,7 +384,7 @@ fn close_tcp(net: &mut Net, h: usize, unread: bool) {
                 let mut c = c;
                 c.closing = true;
                 c.subscriber = None;
-                (c.set, c.listed) = (None, false);
+                c.leave_sets();
                 tcp[h] = Some(c);
             }
         }
@@ -282,6 +435,15 @@ struct UdpConn {
     last: bool,
     port: u16,
     owner: u32,
+    /// The process that made it, if it said (`maker`) or procd named it; whether that one
+    /// has closed it; and the processes it was handed to (`net::TCP_HOLD` with
+    /// `HOLD_UDP`). It closes with its last holder, as a TCP socket does.
+    maker: u64,
+    first_closed: bool,
+    holders: Vec<u64>,
+    /// Who else waits for datagrams on it: (process, notification, bits). Every one is
+    /// woken for a datagram on an empty socket, and the first to ask gets it.
+    also: Vec<(u64, CapSlot, u64)>,
 }
 
 fn new_udp_socket() -> udp::Socket<'static> {
@@ -492,7 +654,10 @@ fn readiness(sockets: &mut SocketSet<'static>, tcp: &[Option<TcpConn>], idx: usi
     if peer_finished(s) {
         bits |= net::READY_FINISHED;
     }
-    if matches!(s.state(), tcp::State::Closed) && !c.closing {
+    // Closed without the program's close: a reset or a refusal, unless both sides
+    // finished in order (the program shut its side down and the peer sent its FIN), which
+    // Linux shows as end of data and hang-up, not as an error.
+    if matches!(s.state(), tcp::State::Closed) && !c.closing && !c.finished {
         bits |= net::READY_ERROR;
     }
     bits
@@ -1176,13 +1341,6 @@ impl Wakes {
         }
     }
 
-    /// A connection's watch set is owed a wake-up (it was listed by `mark`).
-    fn add_set(&mut self, c: &TcpConn, sets: &[Option<WatchSet>]) {
-        if let Some(set) = c.set.and_then(|s| sets.get(s as usize)).and_then(|s| s.as_ref()) {
-            self.add(set.ntf, set.bits);
-        }
-    }
-
     fn send(&mut self) {
         for (ntf, bits) in self.0.drain(..) {
             let _ = ipc::signal(ntf, bits);
@@ -1191,6 +1349,9 @@ impl Wakes {
 }
 
 fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>, sets: &mut [Option<WatchSet>], wakes: &mut Wakes) {
+    if let Some(c) = tcp[i].as_mut().filter(|c| c.listening_port.is_some()) {
+        nudge(c, sets);
+    }
     let Some(c) = &tcp[i] else { return };
     // A backlog socket whose connection was reset before the program accepted it is
     // Closed (one the peer finished is CloseWait and still accepted): it listens again.
@@ -1247,7 +1408,12 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         let s = sockets.get::<tcp::Socket>(c.handle);
         (s.can_recv() || peer_finished(s), s.can_send(), s.is_open())
     };
+    let seen_fin = {
+        let s = sockets.get::<tcp::Socket>(tcp[i].as_ref().unwrap().handle);
+        matches!(s.state(), tcp::State::CloseWait | tcp::State::LastAck | tcp::State::Closing | tcp::State::TimeWait)
+    };
     let c = tcp[i].as_mut().unwrap();
+    c.finished |= seen_fin;
     if now != c.last {
         c.last = now;
         if let Some(port) = c.listening_port
@@ -1258,8 +1424,7 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         if let Some((ntf, bits)) = c.subscriber {
             wakes.add(ntf, bits);
         }
-        mark(c, i, sets, false);
-        wakes.add_set(c, sets);
+        mark_with(c, i, sets, true, &mut |n, b| wakes.add(n, b));
     }
     // A traced listener's backlog socket: remember when it became acceptable.
     if let Some(l) = c.listener_of
@@ -1281,11 +1446,11 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         && !lc.last.0
     {
         lc.last.0 = true;
+        lc.pending_ms = sys::uptime_ms().max(1);
         if let Some((ntf, bits)) = lc.subscriber {
             wakes.add(ntf, bits);
         }
-        mark(lc, l, sets, false);
-        wakes.add_set(lc, sets);
+        mark_with(lc, l, sets, true, &mut |n, b| wakes.add(n, b));
     }
     let c = tcp[i].as_ref().unwrap();
     if c.closing && !sockets.get::<tcp::Socket>(c.handle).is_open() {
@@ -1369,8 +1534,10 @@ fn continue_udp(udp: &mut [Option<UdpConn>], sockets: &mut SocketSet<'static>) {
         let now = sockets.get::<udp::Socket>(c.handle).can_recv();
         if now != c.last {
             c.last = now;
-            if now && let Some((ntf, bits)) = c.subscriber {
-                let _ = ipc::signal(ntf, bits);
+            if now {
+                for (ntf, bits) in c.subscriber.iter().copied().chain(c.also.iter().map(|(_, n, b)| (*n, *b))) {
+                    let _ = ipc::signal(ntf, bits);
+                }
             }
         }
     }
@@ -2056,7 +2223,7 @@ fn vif_down(st: &mut Stack, id: u64) {
         }
     }
     for c in v.net.udp.iter().flatten() {
-        if let Some((ntf, _)) = c.subscriber {
+        for ntf in c.subscriber.iter().map(|(n, _)| *n).chain(c.also.iter().map(|(_, n, _)| *n)) {
             let _ = cap::delete(ntf);
         }
     }
@@ -2179,7 +2346,7 @@ fn serve(ep: CapSlot) -> ! {
                     let addr = (bind_ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(bind_ip)));
                     sock.bind(IpListenEndpoint { addr, port }).map_err(|_| 1u64)?;
                     let handle = net.sockets.add(sock);
-                    let conn = UdpConn { handle, subscriber: None, last: false, port, owner: person };
+                    let conn = UdpConn { handle, subscriber: None, last: false, port, owner: person, maker: maker(&msg, 2), first_closed: false, holders: Vec::new(), also: Vec::new() };
                     let h = match net.udp.iter().position(|c| c.is_none()) {
                         Some(i) => {
                             net.udp[i] = Some(conn);
@@ -2290,13 +2457,13 @@ fn serve(ep: CapSlot) -> ! {
                 let h = msg.word(0) as usize;
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
+                // (data[1]: the closing process, for a socket several hold.)
+                let pid = maker(&msg, 1);
                 if let Some(Net { udp, sockets, .. }) = net_of(node, vifs, my_net)
+                    && !udp.get_mut(h).and_then(|c| c.as_mut()).is_some_and(|c| c.release(pid))
                     && let Some(c) = udp.get_mut(h).and_then(|c| c.take())
                 {
-                    if let Some((ntf, _)) = c.subscriber {
-                        let _ = cap::delete(ntf);
-                    }
-                    sockets.remove(c.handle);
+                    c.free(sockets);
                 }
                 drop(st);
                 kick();
@@ -2311,7 +2478,13 @@ fn serve(ep: CapSlot) -> ! {
                         let Stack { node, vifs, .. } = &mut *st;
                         match net_of(node, vifs, my_net).and_then(|n| n.udp.get_mut(h)).and_then(|c| c.as_mut()) {
                             Some(c) => {
-                                if let Some((old, _)) = c.subscriber.replace((cap, bits)) {
+                                // (data[2]: the process, for a socket several hold: each
+                                // has its own place. The one that made it has the first.)
+                                let pid = maker(&msg, 2);
+                                if c.holders.contains(&pid) && pid != 0 {
+                                    c.unsubscribe(pid);
+                                    c.also.push((pid, cap, bits));
+                                } else if let Some((old, _)) = c.subscriber.replace((cap, bits)) {
                                     let _ = cap::delete(old);
                                 }
                                 ipc::Message::new(0)
@@ -2357,6 +2530,7 @@ fn serve(ep: CapSlot) -> ! {
                     let handle = net.sockets.add(sock);
                     let mut conn = TcpConn::new(handle);
                     conn.owner = person;
+                    conn.first_holder = maker(&msg, 4);
                     Ok(tcp_insert(&mut net.tcp, &mut net.sockets, conn) as u64)
                 })();
                 drop(st);
@@ -2518,32 +2692,50 @@ fn serve(ep: CapSlot) -> ! {
                 let (id, h, holder, first) = (msg.word(0), msg.word(1) as usize, msg.word(2), msg.word(3));
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
-                match net_of(node, vifs, id).and_then(|n| n.tcp.get_mut(h)).and_then(|c| c.as_mut()).filter(|c| !c.closing) {
-                    Some(c) => {
-                        if c.first_holder == 0 && !c.holders.contains(&first) {
-                            c.first_holder = first;
+                if msg.word(1) & net::HOLD_UDP != 0 {
+                    let h = (msg.word(1) & !net::HOLD_UDP) as usize;
+                    let held = net_of(node, vifs, id).and_then(|n| n.udp.get_mut(h)).and_then(|c| c.as_mut()).map(|c| {
+                        if c.maker == 0 && !c.holders.contains(&first) {
+                            c.maker = first;
                         }
                         c.holders.push(holder);
-                        ipc::Message::new(0)
+                    });
+                    ipc::Message::new(if held.is_some() { 0 } else { 1 })
+                } else {
+                    match net_of(node, vifs, id).and_then(|n| n.tcp.get_mut(h)).and_then(|c| c.as_mut()).filter(|c| !c.closing) {
+                        Some(c) => {
+                            if c.first_holder == 0 && !c.holders.contains(&first) {
+                                c.first_holder = first;
+                            }
+                            c.holders.push(holder);
+                            ipc::Message::new(0)
+                        }
+                        None => ipc::Message::new(1),
                     }
-                    None => ipc::Message::new(1),
                 }
             }
             net::HOLDER_GONE if substrate => {
                 let pid = msg.word(0);
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
-                for net in node.iter_mut().chain(vifs.iter_mut().map(|v| &mut v.net)) {
+                // (No process is 0: that is "not said".)
+                for net in node.iter_mut().chain(vifs.iter_mut().map(|v| &mut v.net)).filter(|_| pid != 0) {
                     for h in 0..net.tcp.len() {
                         let Some(c) = net.tcp[h].as_mut().filter(|c| !c.closing) else { continue };
-                        let held = c.holders.contains(&pid);
-                        if !held && c.first_holder != pid {
-                            continue;
-                        }
                         // (What it had not read is lost with it: a reset, as for a process
                         // that dies on Linux with unread data.)
-                        if !c.release(if held { pid } else { 0 }) {
+                        if c.gone(pid) == Some(false) {
                             close_tcp(net, h, true);
+                        }
+                    }
+                    for h in 0..net.udp.len() {
+                        let Some(c) = net.udp[h].as_mut() else { continue };
+                        let held = c.holders.contains(&pid);
+                        if (held || (c.maker == pid && !c.first_closed))
+                            && !c.release(if held { pid } else { 0 })
+                            && let Some(c) = net.udp[h].take()
+                        {
+                            c.free(&mut net.sockets);
                         }
                     }
                 }
@@ -2574,6 +2766,20 @@ fn serve(ep: CapSlot) -> ! {
                     if my_net == NODE && port == FABRIC_PORT {
                         return Err(1);
                     }
+                    // A bound socket several processes were passed, listening already for
+                    // one of them: the caller holds that listener too (data[5]: the
+                    // token; the caller says who it is in data[4]).
+                    let (me, share) = (maker(&msg, 4), maker(&msg, 5));
+                    if share != 0
+                        && me != 0
+                        && let Some(at) = tcp.iter().position(|c| c.as_ref().is_some_and(|c| c.share == share && c.listening_port.is_some() && !c.closing))
+                    {
+                        let l = tcp[at].as_mut().unwrap();
+                        if l.first_holder != me && !l.holders.contains(&me) {
+                            l.holders.push(me);
+                        }
+                        return Ok(at as u64 | 1 << 32);
+                    }
                     let taken = |tcp: &Vec<Option<TcpConn>>, p: u16| tcp.iter().flatten().any(|c| c.listening_port == Some(p) && (c.listening_ip == 0 || bind_ip == 0 || c.listening_ip == bind_ip));
                     // Port 0: an ephemeral port of the listener's own (paho-mqtt's socketpair
                     // emulation listens on 127.0.0.1:0 and asks getsockname for the port).
@@ -2601,6 +2807,8 @@ fn serve(ep: CapSlot) -> ! {
                     l.backlog_base = backlog as u8;
                     l.backlog_limit = limit as u16;
                     l.last = (false, false, true);
+                    l.first_holder = me;
+                    l.share = share;
                     let lidx = tcp_insert(tcp, sockets, l);
                     for _ in 0..backlog {
                         if !add_backlog_socket(sockets, tcp, lidx, port) {
@@ -2612,7 +2820,8 @@ fn serve(ep: CapSlot) -> ! {
                 drop(st);
                 kick();
                 match result {
-                    Ok(h) => ipc::Message::new(0).word(h),
+                    // (data[1] = 1: a listener that was there, now held by the caller too.)
+                    Ok(h) => ipc::Message::new(0).word(h & 0xffff_ffff).word(h >> 32),
                     Err(e) => ipc::Message::new(e),
                 }
             }
@@ -2641,6 +2850,8 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     c.listener_of = None;
                     c.last = (false, false, true);
+                    // (data[1]: the accepting process; the connection is its own.)
+                    c.first_holder = maker(&msg, 1);
                     let s = sockets.get::<tcp::Socket>(c.handle);
                     let (rip, rport) = match s.remote_endpoint() {
                         Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => (u32::from_be_bytes(a.octets()), port),
@@ -2655,6 +2866,7 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     if let Some(Some(l)) = tcp.get_mut(lidx) {
                         l.last.0 = false;
+                        l.pending_ms = 0;
                         // What its watch set remembers of the listener is asked again.
                         mark(l, lidx, sets, false);
                     }
@@ -2806,7 +3018,12 @@ fn serve(ep: CapSlot) -> ! {
                                 if let Some((old, _)) = c.subscriber.replace((cap, bits)) {
                                     let _ = cap::delete(old);
                                 }
-                                (c.set, c.listed) = (None, false);
+                                // Out of its watch set for the call (the caller puts it back).
+                                // In several sets, they are several processes' and which
+                                // is the caller's is not known: all stay.
+                                if c.also.is_empty() {
+                                    (c.set, c.listed) = (None, false);
+                                }
                                 ipc::Message::new(0)
                             }
                             None => {
@@ -2851,15 +3068,22 @@ fn serve(ep: CapSlot) -> ! {
                 let done = net_of(node, vifs, my_net).and_then(|Net { tcp, sets, .. }| {
                     sets.get(id)?.as_ref()?;
                     let c = tcp.get_mut(h)?.as_mut().filter(|c| !c.closing)?;
+                    let id = id as u16;
                     if add {
                         if let Some((old, _)) = c.subscriber.take() {
                             let _ = cap::delete(old);
                         }
-                        (c.set, c.listed) = (Some(id as u16), false);
+                        // (A set it is in already keeps its place; another process's set
+                        // stays beside this one.)
+                        if c.set.is_none() {
+                            (c.set, c.listed) = (Some(id), false);
+                        } else if !c.in_set(id) && c.also.len() < 64 {
+                            c.also.push((id, false));
+                        }
                         // Listed at once: its owner learns what it is now, asleep or not.
-                        mark(c, h, sets, true);
-                    } else if c.set == Some(id as u16) {
-                        (c.set, c.listed) = (None, false);
+                        mark_in(c, h, sets, id);
+                    } else {
+                        c.leave_set(id);
                     }
                     Some(())
                 });
@@ -2879,8 +3103,12 @@ fn serve(ep: CapSlot) -> ! {
                         {
                             let h = h as usize;
                             // One that left the set or was closed since is not told.
-                            let Some(c) = tcp.get_mut(h).and_then(|c| c.as_mut()).filter(|c| c.set == Some(id as u16)) else { continue };
-                            c.listed = false;
+                            let Some(c) = tcp.get_mut(h).and_then(|c| c.as_mut()).filter(|c| c.in_set(id as u16)) else { continue };
+                            if c.set == Some(id as u16) {
+                                c.listed = false;
+                            } else if let Some((_, l)) = c.also.iter_mut().find(|(s, _)| *s == id as u16) {
+                                *l = false;
+                            }
                             pairs[n] = (h as u64, readiness(sockets, tcp, h));
                             n += 1;
                         }
@@ -2896,8 +3124,8 @@ fn serve(ep: CapSlot) -> ! {
                 match net_of(node, vifs, my_net).and_then(|n| n.sets.get_mut(id).and_then(|s| s.take()).map(|s| (s, &mut n.tcp))) {
                     Some((set, tcp)) => {
                         let _ = cap::delete(set.ntf);
-                        for c in tcp.iter_mut().flatten().filter(|c| c.set == Some(id as u16)) {
-                            (c.set, c.listed) = (None, false);
+                        for c in tcp.iter_mut().flatten() {
+                            c.leave_set(id as u16);
                         }
                         ipc::Message::new(0)
                     }

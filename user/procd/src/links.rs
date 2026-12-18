@@ -279,7 +279,7 @@ impl Links {
         for (id, end) in pass.ends() {
             self.close_ends(id, pass.flight, end);
         }
-        if pass.words[0] == link::PASS_TCP {
+        if matches!(pass.words[0], link::PASS_TCP | link::PASS_UDP) {
             let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pass.flight).call(crate::NET);
         }
     }
@@ -388,8 +388,15 @@ pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlo
 /// A process ended (it exited, was killed, or never started): out of its pipes, its
 /// parent told, its children on their own. Called with procd's table locked or not; takes
 /// only this module's lock.
-pub fn gone(pid: u64) {
+pub fn gone(pid: u64, net: bool) {
     let mut l = LINKS.lock();
+    // netd closes what the process held of its sockets: the ones it made (it told netd
+    // its id with each) and the ones it was handed. Told for every process that had a
+    // network, whatever way it ended.
+    let held = l.net_pids.iter().position(|p| *p == pid).map(|n| l.net_pids.swap_remove(n)).is_some();
+    if net || held {
+        let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pid).call(crate::NET);
+    }
     let Some(at) = l.procs.iter().position(|p| p.pid == pid) else { return };
     l.procs[at].running = false;
     let _ = cap::delete(core::mem::take(&mut l.procs[at].ntf));
@@ -413,10 +420,6 @@ pub fn gone(pid: u64) {
         }
     }
     l.offers.retain(|(p, _)| *p != pid);
-    if let Some(n) = l.net_pids.iter().position(|p| *p == pid) {
-        l.net_pids.swap_remove(n);
-        let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pid).call(crate::NET);
-    }
     if l.locks.drop_process(pid) {
         l.wake_lockers();
     }
@@ -697,7 +700,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     link::PASS_PIPE_READ => l.held(w[1], caller) & link::END_READ != 0,
                     link::PASS_PIPE_WRITE => l.held(w[1], caller) & link::END_WRITE != 0,
                     link::PASS_PAIR => w[1] != w[2] && l.held(w[1], caller) & link::END_READ != 0 && l.held(w[2], caller) & link::END_WRITE != 0,
-                    link::PASS_TCP => net.is_some(),
+                    link::PASS_TCP | link::PASS_UDP => net.is_some(),
                     link::PASS_CONSOLE | link::PASS_NULL | link::PASS_FILE | link::PASS_TCP_NEW => true,
                     _ => false,
                 };
@@ -714,7 +717,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         }
                         // netd is told by procd that the socket is held on (it stays
                         // though the sender closes its own).
-                        if w[0] == link::PASS_TCP && !ipc::Message::new(prism_abi::net::TCP_HOLD).word(net.unwrap_or(0)).word(w[1]).word(pass.flight).word(caller).call(crate::NET).is_ok_and(|r| r.label() == 0) {
+                        if matches!(w[0], link::PASS_TCP | link::PASS_UDP) && !ipc::Message::new(prism_abi::net::TCP_HOLD).word(net.unwrap_or(0)).word(at_netd(&w)).word(pass.flight).word(caller).call(crate::NET).is_ok_and(|r| r.label() == 0) {
                             refused = true;
                             break;
                         }
@@ -727,7 +730,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         }
                         error(EINVAL)
                     } else {
-                        if made.iter().any(|p| p.words[0] == link::PASS_TCP) && !l.net_pids.contains(&caller) {
+                        if made.iter().any(|p| matches!(p.words[0], link::PASS_TCP | link::PASS_UDP)) && !l.net_pids.contains(&caller) {
                             l.net_pids.push(caller);
                         }
                         l.passes.append(&mut made);
@@ -752,8 +755,8 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         // principal's processes only: by `spawn` and by a named socket).
                         let same = badge.is_some() && badge == pass.badge;
                         match w[0] {
-                            link::PASS_TCP if same && net.is_some() && net == pass.net => {
-                                let held = ipc::Message::new(prism_abi::net::TCP_HOLD).word(net.unwrap_or(0)).word(w[1]).word(caller).word(pass.from).call(crate::NET).is_ok_and(|r| r.label() == 0);
+                            link::PASS_TCP | link::PASS_UDP if same && net.is_some() && net == pass.net => {
+                                let held = ipc::Message::new(prism_abi::net::TCP_HOLD).word(net.unwrap_or(0)).word(at_netd(&w)).word(caller).word(pass.from).call(crate::NET).is_ok_and(|r| r.label() == 0);
                                 if held {
                                     for p in [caller, pass.from] {
                                         if !l.net_pids.contains(&p) {
@@ -1090,4 +1093,9 @@ pub fn init() {
     LINKS.lock().tree_ntf = ntf;
     prism_rt::thread::spawn(tree_thread, ntf as u64).expect("tree thread");
     prism_rt::thread::spawn(serve, 0).expect("link thread");
+}
+
+/// A passed socket's handle as `net::TCP_HOLD` names it.
+fn at_netd(w: &[u64; link::PASS_WORDS]) -> u64 {
+    if w[0] == link::PASS_UDP { w[1] | prism_abi::net::HOLD_UDP } else { w[1] }
 }

@@ -1381,6 +1381,24 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             }
             nr::IOCTL => {
                 const TIOCGWINSZ: i64 = 0x5413;
+                // FIONBIO: O_NONBLOCK on or off by an int, as F_SETFL does it (Rust's
+                // std makes a descriptor non-blocking this way). FIOCLEX and FIONCLEX:
+                // close-on-exec on and off.
+                match a[1] {
+                    0x5421 => {
+                        let on = i32::from_le_bytes(bytes_mut(a[2], 4)?[..4].try_into().unwrap()) != 0;
+                        let desc = f.get(a[0])?;
+                        let mut d = desc.lock();
+                        d.flags = (d.flags & !0x800) | if on { 0x800 } else { 0 };
+                        return Ok(0);
+                    }
+                    0x5451 | 0x5450 => {
+                        f.get(a[0])?;
+                        f.fds[a[0] as usize].as_mut().unwrap().1 = a[1] == 0x5451;
+                        return Ok(0);
+                    }
+                    _ => {}
+                }
                 let desc = f.get(a[0])?;
                 let d = desc.lock();
                 match (&d.kind, a[1]) {
