@@ -546,8 +546,11 @@ What an importer does, on the build PC or in pkgd, with no change to the node:
    beyond what the manifest lists, and nothing in the image can add one.
 
 What the image's format has that the archives do not yet: symbolic and hard links (most
-images use them, `/bin/sh` first of all), device nodes, ownership and set-uid bits. The
-Linux root archive keeps links today; the native app archive does not. Size: an image of
+images use them, `/bin/sh` first of all), device nodes, ownership and set-uid bits.
+Neither archive keeps links today: linuxd's unpacker takes regular files only
+(`user/linuxd/src/vfs.rs`), and so does the native app archive. Until they learn links,
+the importer writes a copy of the target in place of each link (a busybox image grows
+by its applet count; a Debian image by little). Size: an image of
 hundreds of megabytes is read into a private RAM tree per process by linuxd and into
 memory by the native archive; both need to become paged from the store before large
 images are practical.

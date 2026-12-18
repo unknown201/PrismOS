@@ -3064,6 +3064,130 @@ exemption (`MAP_STACK`, which musl would have to pass). In the kernel: one count
 pool and two calls (promise, release), or a flag on the anonymous object's mappings;
 a row for the kernel table when decided.
 
+### Sockets: who holds them, and sharing them as on Linux (7d0768a, 29a0b3f)
+
+The four limits the fifth round left. No kernel change; the kernel table is as it was.
+
+**netd knows the process behind every socket.** A program says its process id in every
+request that makes a socket (`TCP_LISTEN` data[4], `TCP_CONNECT` data[4], `TCP_ACCEPT`
+data[1], `UDP_OPEN` data[2]); netd keeps it as the socket's first holder. procd tells
+netd of every native process with a network that ends, however it ended (`HOLDER_GONE`;
+before, only of processes that had shared a socket), and netd closes what that process
+made and lets go of what it was handed. So a killed process's listener and datagram
+socket are closed by netd about 50 ms after the kill (measured 41 to 54 ms in three
+runs), and nothing waits on the dead program's own library or on the 500 ms lock wait.
+The id is the program's own word. It is believed inside the caller's network only, where
+any process can already close any socket by its handle (a handle is an index in the
+network's table), so a false id can undo nothing a true request could not. A program
+without a link to procd does not know its id and says none: its sockets go with its
+workload's interface, as before.
+
+**A listener several processes wait at wakes one of them per connection, in turn.** A
+socket can now be in several watch sets at netd, one per process that waits for it with
+epoll (before, the last process to register replaced the others, which then never heard
+of a connection: the cluster time-outs). A connection's change wakes every waiter. A
+listener's wakes one, the next in turn; the others see the change when they next take
+their changes, without being woken for it. If a connection has waited a second for
+`accept`, every waiter is woken (the one whose turn it was is busy or gone). This is
+what Linux does with EPOLLEXCLUSIVE, made the rule, because a process woken for a
+connection another has taken finds nothing. Limits: the turn is per wake, not per
+accepted connection, so a waiter that takes two connections on one wake gets ahead; a
+blocking `accept` or `poll` on a shared listener (no epoll) still has one subscriber at
+netd, so of several processes blocked in `accept` on one listener only the last to
+block is woken at once and the others by the one-second nudge only if they use epoll.
+Node and libuv use epoll.
+
+**A bound socket passed before it listens is one listener.** The socket carries a token
+from the moment it is first passed (`PASS_TCP_NEW` data[1]: the sender's process id and
+a counter). The first process to call `listen` makes the listener at netd with that
+token; each later one gets the same listener back (`TCP_LISTEN` data[5], answer data[1]
+= 1) and holds it too. Before, the second got EADDRINUSE. Port 0 works: the first
+listener's port is the others'. Limit: the sharing is by passing; a bound socket a child
+inherits at `posix_spawn` is still the address only, so a child that inherits one and
+listens while its parent also listens gets EADDRINUSE.
+
+**Datagram sockets are passed over SCM_RIGHTS** (`link::PASS_UDP`). netd keeps holders
+for a datagram socket as for a TCP one (`TCP_HOLD` with `HOLD_UDP` in the handle word,
+from procd only), each holder has its own place to be woken at, and the socket closes
+with its last holder. A datagram on an empty socket wakes every holder and the first to
+read gets it: no datagram is lost or delivered twice, but there is no turn among them.
+A connected datagram socket keeps its peer when passed. Not passed at `posix_spawn`
+(inheriting a datagram socket was not possible before either).
+
+Found on the way, and fixed: `connect` called again after a signal interrupted it
+returned EINVAL (the C library restarts it under SA_RESTART); it now waits for the
+connection it began, answers EISCONN once connected and EALREADY on a non-blocking
+socket. Found and not fixed: a workload cannot connect to its own interface's address
+from inside (the request times out after 30 s; only 127.0.0.1 reaches its own
+listeners). Linux answers on every local address.
+
+Tests, in `run c-sock-check` (all pass, run on 29a0b3f's code): a child with a listener
+and a datagram socket of its own is ended by SIGKILL and the parent takes both ports;
+three processes wait at one listener and get 10, 10 and 10 of 30 connections (9, 10, 11
+in an earlier run); a datagram socket is passed and answers after the sender closed its
+own; a bound socket is passed to two processes that both listen and get 11 and 9 of 20.
+
+### Rust programs on the native C library (d9fef83)
+
+The Rust toolchain on the PC (stable 1.99.0) has the `rust-src` component, and rust-src
+carries the crates std depends on in `library/vendor`, so nothing was downloaded.
+
+- `ports/rust/x86_64-unknown-prismos.json`: the target. It is the `x86_64-unknown-linux-
+  musl` configuration (`os = "linux"`, `env = "musl"`, so std and the `libc` crate
+  compile their linux-musl code unchanged) with these differences: the linker is the
+  SDK's compiler driver (`x86_64-prismos-cc`), which brings the SDK's start files and C
+  library, so rustc's own musl start files and `libc.a` are not used (the three
+  `*-fallback` entries are gone); no dynamic linking and no rpath (a native program is a
+  static PIE); no sanitizers.
+- `python tools/build_rust.py [DIR]` builds a cargo project for it with
+  `-Zbuild-std=std,panic_abort -Zjson-target-spec --offline`, the crates.io source
+  replaced by rust-src's vendor folder, and `RUSTC_BOOTSTRAP=1` for that build only
+  (building std and a JSON target are unstable; the UEFI loader's build uses the same
+  switch). PrismOS itself stays on stable without it.
+- What had to change in the tree: `libprism_crt.a` keeps its Rust symbols local (its
+  allocator shims, `rust_begin_unwind` and `__rust_probestack` have the very names a
+  program's own std defines, and the link failed on the duplicates). Each half keeps
+  its own allocator and panic handler: the library's Rust half on the prism-rt heap,
+  the program's std on malloc. And `ioctl` takes FIONBIO, FIOCLEX and FIONCLEX (std
+  sets pipes non-blocking with FIONBIO; it answered ENOTTY).
+
+`run rust-std-check` (ports/rust/std-check, 1.7 MiB stripped; needs `policy allow run
+program:rust-std-child to svc:rust-std-check`) passes all six steps in QEMU: threads
+(eight with a mutex, a condition variable, a channel, thread-locals and names; a scoped
+thread; `available_parallelism` 2), `std::fs` (create_dir_all, write, append, sync_all,
+buffered lines, metadata and modified time, rename, copy, read_dir, remove_dir_all),
+`std::net` (a TCP server on 127.0.0.1:0 answering three clients, read time-out, nodelay,
+peer address, a closed listener refusing), `std::process::Command` (a child with
+arguments, an environment variable and three pipes, exit code 7; a child killed, which
+reports SIGKILL; a missing program, NotFound), time (sleep 50.5 ms of 50, a timed wait
+30.0 ms of 30, the wall clock) and env (arguments, set and remove, HOME, temp_dir,
+current_dir).
+
+What std asked for that is not there, answered honestly and survived: `prctl`
+(PR_SET_NAME for thread names; ENOSYS, the name is kept by std itself) and
+`copy_file_range` (ENOSYS; `fs::copy` falls back to read and write). Not tried: panics
+that unwind (the test aborts on panic; `libunwind.a` is in the sysroot, so
+`-Zbuild-std=std,panic_unwind` should link, untested), a program with crates from
+crates.io (a download each), `std::os::unix::net`, UDP, `std::env::current_exe` (reads
+`/proc/self/exe`, which is not there), async runtimes (tokio's epoll use is libuv's, but
+untested). One thing seen and not explained: the program's first argument is its cargo
+build name (`rust_std_check-<hash>`), not the name it was installed under.
+
+For bun: bun is Zig and C++ on JavaScriptCore, not Rust, so this step does not carry it;
+what it gives is the pattern (a target on the musl configuration, the SDK's driver as
+linker) that a Zig target would follow, and every Rust program whose crates are at hand.
+
+### Scoping written into docs/app-compat-status.md (402a415)
+
+"Scoping: PostgreSQL natively, fork for native programs, Docker images": what PostgreSQL
+needs against what a native program has (fork, shared memory by fork, a System V
+segment, signals inside a tree, `setsid`, what `fsync` promises on the store), a
+proposal for fork on the kernel's existing 4 KiB copy-on-write (`AnonClone`, from the
+linuxd work; expected kernel cost none to small, the work is moving a process's private
+memory onto anonymous objects and a fork request to procd), and what importing a Docker
+image takes (layers to one root archive, the configuration to a manifest; which
+workloads stay on the Linux layer). Read from the code; nothing built.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
