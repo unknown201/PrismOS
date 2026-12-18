@@ -256,6 +256,24 @@ impl<T> StateLock<T> {
         }
         StateGuard(self)
     }
+
+    /// `lock`, giving up after `ms` (the holder may be a thread that will not come back).
+    fn lock_within(&self, ms: u64) -> Option<StateGuard<'_, T>> {
+        if let Some(guard) = self.try_lock() {
+            return Some(guard);
+        }
+        let end = prism_rt::sys::uptime_us() + ms * 1000;
+        while self.word.swap(2, Ordering::Acquire) != 0 {
+            let now = prism_rt::sys::uptime_us();
+            if now >= end {
+                // (The word stays at 2: the holder's release then wakes nobody, which
+                // costs it one call.)
+                return None;
+            }
+            let _ = prism_rt::thread::futex_wait(&self.word, 2, end - now);
+        }
+        Some(StateGuard(self))
+    }
 }
 
 impl<T> core::ops::Deref for StateGuard<'_, T> {
@@ -680,16 +698,24 @@ pub fn exit(status: i32) -> ! {
     end((status as u64 & 0xff) << 8)
 }
 
+const END_WAIT_MS: u64 = 500;
+
 /// End the program with a wait status: an exit code in bits 8 to 15, or the signal that
-/// ended it. (A signal may end it from a thread that interrupted the file layer: the
-/// files are closed if their lock is free.)
+/// ended it. A signal may end it while another thread is inside the file layer: that
+/// thread's call is waited for, since what is not closed here stays open in netd and
+/// the store until the workload ends (a killed server's port stayed taken for the
+/// programs started after it: libuv's tcp_write tests, 2026-12-18). The wait is bounded
+/// for the case that the holder is this thread (a fault inside the file layer) or will
+/// not come back; then the files are not closed, as before.
 pub(crate) fn end(wait_status: u64) -> ! {
-    if let Some(mut guard) = STATE.try_lock()
+    if let Some(mut guard) = STATE.lock_within(END_WAIT_MS)
         && let Some(st) = guard.as_mut()
     {
         // What shared mappings changed reaches their files, then every file is closed.
         st.mm.sync_all();
         st.files.close_all();
+    } else {
+        dprintln!("prism-posix: the program ends without closing its files (their lock stayed held)");
     }
     proc::report_exit(wait_status);
     // With other threads still alive the process must be ended as a whole.
