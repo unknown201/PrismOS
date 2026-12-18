@@ -2966,6 +2966,29 @@ SIGTERM from its grandparent, a plain grandchild takes none; a new session is EN
 `python tools/test_process_tree.py` (the service's detached child is asked to leave and
 is gone with the others, both runs).
 
+### Results on the fifth round's head (run 2026-12-18 at be255be, on master 1a1612d)
+
+No kernel change in this round. Local master moved to 4c06fc7 meanwhile and holds this
+branch up to ef1f84d; the branch was not rebased (a trial merge shows no conflict), so
+these runs are without master's newer commits.
+
+- `sh tools/regress_native.sh`: all six parts pass.
+- `python tools/test_app_install.py`: PASS. `python tools/test_pkg_faults.py`: PASS at
+  632704d; pkgd has not changed since and it was not run again.
+- `python tools/test_process_tree.py`: PASS. `run c-spawn-check`, `run c-sock-check`: OK.
+- **libuv's suite**: **356 pass, 31 skipped, 63 fail** of 450 (12-18: 343, 31, 76).
+  Beyond the six of the "address in use" run and `fs_event_watch_dir`, these pass now:
+  `ipc_send_recv_tcp`, `ipc_send_recv_tcp_inprocess`, `ipc_send_recv_pipe_inprocess`,
+  `pipe_sendmsg`, `poll_duplex`, `spawn_detached`. Nothing that passed fails.
+- **Node's tests**, child-process, cluster and net: the table in "Descriptors passed
+  over a socket pair". The other groups (fs, http, stream, crypto, zlib, worker and the
+  rest, 1,664 tests) were not run again in this round.
+- `run node-areas`: 13 areas at 69b6714; not run again on the last head.
+- `sh tools/regress_linux.sh`: build, both probes, the Python loader, isolation, redis,
+  site, the servers and Node pass. `stress` stops at `exitbusy` and `node-bun` fails on
+  bun without `-cpu max`, both as before; the stress cases after `exitbusy` and bun with
+  `-cpu max` were not run again.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
