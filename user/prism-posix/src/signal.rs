@@ -521,7 +521,35 @@ pub fn waiting() -> bool {
 /// The program ends with `sig` as its wait status.
 fn terminate(sig: u32, detail: &str) -> ! {
     const NAMES: [&str; 16] = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM"];
+    // An abort says nothing of where it came from: the return addresses up the stack,
+    // as far as frame pointers lead (code built without them ends the walk or misleads).
+    let mut trail = [0u8; 16 * 19];
+    let mut used = 0;
+    if sig == 6 {
+        use core::fmt::Write;
+        let mut fp: u64;
+        // SAFETY: reads a register.
+        unsafe { asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+        let mut s = Text(&mut trail, 0);
+        for _ in 0..16 {
+            // Two readable words at the frame pointer, in this process's own memory.
+            if fp == 0 || fp % 8 != 0 || prism_rt::mem::query(0, fp & !0xFFF).is_err() || prism_rt::mem::query(0, (fp + 15) & !0xFFF).is_err() {
+                break;
+            }
+            // SAFETY: the two words were just found mapped.
+            let (next, ret) = unsafe { ((fp as *const u64).read(), ((fp + 8) as *const u64).read()) };
+            let _ = write!(s, " {ret:#x}");
+            if next <= fp {
+                break;
+            }
+            fp = next;
+        }
+        used = s.1;
+    }
+    let trail = core::str::from_utf8(&trail[..used]).unwrap_or("");
+    let called = if trail.is_empty() { "" } else { "; called from" };
     match NAMES.get(sig as usize) {
+        Some(name) if !trail.is_empty() => dprintln!("prism-posix: the program ends by {name}{detail}{called}{trail}"),
         Some(name) => dprintln!("prism-posix: the program ends by {name}{detail}"),
         None => dprintln!("prism-posix: the program ends by signal {sig}{detail}"),
     }
