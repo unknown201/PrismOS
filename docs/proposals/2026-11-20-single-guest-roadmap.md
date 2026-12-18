@@ -524,11 +524,19 @@ They are three kinds of thing and want three homes, two of which exist already.
    no key (`tools/test_keyless.py`, `tools/test_cluster_setup.py`, both in QEMU). What it does not give is a
    machine that comes back by itself after a power cut, which the VM has today because
    Proxmox hands it the key. See the decision below.
-3. **Share credentials**: **in the store**, as system configuration (nodes with a machine
-   tag, which only the console may change and which the store encrypts with everything
-   else). procd reads them once the store is open, which is before any workload could
-   mount a share. fw_cfg stays as the source for a guest. They must not go in the host
-   record: it is plaintext.
+3. **Share credentials**: **in the host record, encrypted under the cluster secret**
+   (built 2026-12-17, branch `share-credentials-store`; `user/init/src/credentials.rs`).
+   The first plan here was a file of the store. Reading the store's rules changed it:
+   system files are readable by everyone and everything else by the admins, so a share's
+   password kept as a file would be readable by people it is not for, and a class of
+   file only the machine reads would be a change to the store's access rules for one
+   use. Instead the console gives them (`svc host credential <server/share> <user>
+   <password>`; `svc host credentials` lists shares and users, never a password), init
+   keeps them as one line of the host record sealed with ChaCha20-Poly1305 under a key
+   derived from the cluster secret and a fresh salt, and hands them to the share service
+   when it starts, as it does a hypervisor's. Whoever has only the disk reads nothing; a
+   node whose store is unlocked has them. fw_cfg stays the source for a guest.
+   `tools/test_share_credentials.py`.
 
 `host show` lists every setting with where its value came from (the hypervisor, the host
 record, the default), so that a machine moved from a VM to the metal shows at a glance
@@ -555,18 +563,36 @@ way is a setting the user can change.** So:
 - `unlock = file`: the key from a file on a removable disk, for a machine with no TPM.
 - With no TPM and no file the node behaves as `person` and says so.
 
-The setting is a line of the host record (`host set unlock tpm|person|file`), changed at
+The setting is a line of the host record (`svc host set unlock tpm|person`), changed at
 the console like the others; the unlock page and `store unlock` always work, whichever
 is set, so a machine whose TPM refuses is never stranded. What a self-unlocking machine
 gives up is stated where the setting is shown: someone who takes the whole machine can
 start it and reach its services (not read its disks elsewhere). A TPM PIN would close
 that and bring the person back; it is not planned.
 
-To build: a TPM 2.0 driver (the board's firmware TPM answers through the CRB interface
-in memory; QEMU with `swtpm` is the stand-in, and `swtpm` has to be found for this PC or
-the work tested in the Alpine VM first), the seal and unseal commands with a policy over
-the boot measurements, the slot in the unlock record, and the setting. This comes after
-`host_setting` itself, which it needs.
+**Built 2026-12-17** (branch `tpm-unlock`), and proven with a software TPM:
+
+- `crates/prism-tpm`: the TPM 2.0 commands (the owner hierarchy's standard ECC storage
+  key, a PCR policy, Create, Load, Unseal), checked against `swtpm` by
+  `cargo run -p prism-tpm --example swtpm`.
+- `user/init/src/tpm.rs`: the CRB interface (registers and buffer in memory at
+  0xFED40000, which a firmware TPM and QEMU's `tpm-crb` are), and the flow above. The
+  sealed secret is a line of the host record, not of the unlock record (`authd` rewrites
+  that one from its own state and would drop a line it does not know): `tpm-slot`, kept
+  by init and not settable from the console.
+- The setting is `svc host set unlock tpm|person` (the console's, like every host
+  setting). `unlock = file` is **not built**: a machine without a TPM waits for a person.
+- The PCRs are 0 (firmware), 4 (boot loader) and 7 (secure boot state). The firmware does
+  not measure PrismOS's kernel or ramdisk, so an update of PrismOS keeps the seal, and
+  what the seal protects is the disks taken out of the machine or the machine started by
+  another loader; it does not notice an edited boot partition.
+- Proven end to end by `tools/fixtures/tpm-unlock.sh` (PrismOS in QEMU with `swtpm`
+  behind `tpm-crb`, inside the Linux test VM, because QEMU for Windows has no software
+  TPM): the secret is sealed after an unlock; the next start, given no key by anyone,
+  opens its store from the TPM; with another TPM the node waits to be unlocked; with
+  `unlock = person` it does not ask the TPM. **Not run on the real board**: its firmware
+  TPM has to be switched on in the firmware setup (Intel PTT), and a TPM that speaks the
+  older FIFO interface is recognised and not driven.
 
 ## 7. Memory
 

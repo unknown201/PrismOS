@@ -1,0 +1,385 @@
+//! A TPM 2.0, as far as a machine needs it to unlock its own store (single-guest roadmap,
+//! Section 6.2): a secret is sealed to the machine's TPM under a policy over boot
+//! measurements (PCRs), and unsealed only by that TPM while those measurements are what
+//! they were. What is kept on disk (`Sealed`) is useless anywhere else.
+//!
+//! The commands are written out byte by byte (TPM 2.0 Library, Part 3); how they reach the
+//! TPM is the caller's (`Transport`: the CRB registers on a machine, a socket to a
+//! software TPM in tests). Sessions are plain: nothing is encrypted between here and the
+//! TPM, which for a firmware TPM is inside the same chip set; a discrete TPM on a bus
+//! someone can probe would want parameter encryption, which this does not do.
+//!
+//! The storage key the secret is sealed under is the owner hierarchy's primary key from the
+//! standard ECC template: the TPM derives the same key again at every start, so nothing
+//! of it is stored.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Commands and answers, whole: `command` goes to the TPM and its answer comes back.
+pub trait Transport {
+    fn transact(&mut self, command: &[u8]) -> core::result::Result<Vec<u8>, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The transport failed.
+    Io(String),
+    /// The TPM answered with this response code (Part 2, 6.6).
+    Tpm(u32),
+    /// The answer is not what the command's answer looks like.
+    Malformed,
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// The policy check failed: the measurements are not what the secret was sealed to.
+pub const RC_POLICY_FAIL: u32 = 0x99D;
+/// The PCR values changed (same meaning, raised by PolicyPCR itself in a real session).
+pub const RC_VALUE_PCR: u32 = 0x1C4;
+
+const ST_NO_SESSIONS: u16 = 0x8001;
+const ST_SESSIONS: u16 = 0x8002;
+const CC_CREATE_PRIMARY: u32 = 0x131;
+const CC_STARTUP: u32 = 0x144;
+const CC_CREATE: u32 = 0x153;
+const CC_LOAD: u32 = 0x157;
+const CC_UNSEAL: u32 = 0x15E;
+const CC_FLUSH_CONTEXT: u32 = 0x165;
+const CC_START_AUTH_SESSION: u32 = 0x176;
+const CC_GET_RANDOM: u32 = 0x17B;
+const CC_POLICY_PCR: u32 = 0x17F;
+const CC_PCR_EXTEND: u32 = 0x182;
+const CC_POLICY_GET_DIGEST: u32 = 0x189;
+const RH_OWNER: u32 = 0x4000_0001;
+const RH_NULL: u32 = 0x4000_0007;
+const RS_PW: u32 = 0x4000_0009;
+const ALG_AES: u16 = 0x0006;
+const ALG_KEYEDHASH: u16 = 0x0008;
+const ALG_SHA256: u16 = 0x000B;
+const ALG_NULL: u16 = 0x0010;
+const ALG_ECC: u16 = 0x0023;
+const ALG_CFB: u16 = 0x0043;
+const ECC_NIST_P256: u16 = 0x0003;
+const SE_POLICY: u8 = 0x01;
+const SE_TRIAL: u8 = 0x03;
+/// The TPM was started already (by the firmware): Startup's answer then.
+const RC_INITIALIZE: u32 = 0x100;
+
+/// A secret sealed to one TPM: the object's two parts as the TPM returned them, and the
+/// PCRs its policy names. Kept on disk; of no use without that TPM in that state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    /// Bit n: PCR n of the SHA-256 bank is part of the policy.
+    pub pcrs: u32,
+    pub public: Vec<u8>,
+    pub private: Vec<u8>,
+}
+
+struct Command(Vec<u8>);
+
+impl Command {
+    fn new(tag: u16, code: u32) -> Command {
+        let mut c = Command(Vec::with_capacity(128));
+        c.u16(tag);
+        c.u32(0);
+        c.u32(code);
+        c
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    /// A sized buffer (TPM2B): a 16-bit length and the bytes.
+    fn sized(&mut self, bytes: &[u8]) {
+        self.u16(bytes.len() as u16);
+        self.0.extend_from_slice(bytes);
+    }
+    /// The authorization area of a command whose one handle is authorized by an empty
+    /// password.
+    fn password(&mut self) {
+        self.session(RS_PW);
+    }
+    /// The authorization area naming `session`: no nonce, no attributes, no HMAC (a policy
+    /// session whose keys are empty needs none).
+    fn session(&mut self, session: u32) {
+        self.u32(9);
+        self.u32(session);
+        self.u16(0);
+        self.u8(0);
+        self.u16(0);
+    }
+    /// The list of one PCR selection: the SHA-256 bank, `pcrs` as a bit per PCR 0..23.
+    fn selection(&mut self, pcrs: u32) {
+        self.u32(1);
+        self.u16(ALG_SHA256);
+        self.u8(3);
+        self.0.extend_from_slice(&pcrs.to_le_bytes()[..3]);
+    }
+    fn run(mut self, t: &mut dyn Transport) -> Result<Answer> {
+        let len = self.0.len() as u32;
+        self.0[2..6].copy_from_slice(&len.to_be_bytes());
+        let bytes = t.transact(&self.0).map_err(Error::Io)?;
+        let mut a = Answer { bytes, at: 0 };
+        let (tag, size, code) = (a.u16()?, a.u32()?, a.u32()?);
+        if size as usize != a.bytes.len() {
+            return Err(Error::Malformed);
+        }
+        if code != 0 {
+            return Err(Error::Tpm(code));
+        }
+        let _ = tag;
+        Ok(a)
+    }
+}
+
+struct Answer {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Answer {
+    fn take(&mut self, n: usize) -> Result<&[u8]> {
+        let s = self.bytes.get(self.at..self.at + n).ok_or(Error::Malformed)?;
+        self.at += n;
+        Ok(s)
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn sized(&mut self) -> Result<Vec<u8>> {
+        let n = self.u16()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+}
+
+/// Start the TPM as after a power-on. A machine's firmware has done it; a software TPM
+/// in a test has nobody else to.
+pub fn startup(t: &mut dyn Transport) -> Result<()> {
+    let mut c = Command::new(ST_NO_SESSIONS, CC_STARTUP);
+    c.u16(0);
+    match c.run(t) {
+        Ok(_) | Err(Error::Tpm(RC_INITIALIZE)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `n` bytes from the TPM's random number generator (at most 32 a call).
+pub fn random(t: &mut dyn Transport, n: usize) -> Result<Vec<u8>> {
+    let mut c = Command::new(ST_NO_SESSIONS, CC_GET_RANDOM);
+    c.u16(n.min(32) as u16);
+    c.run(t)?.sized()
+}
+
+pub fn flush(t: &mut dyn Transport, handle: u32) {
+    let mut c = Command::new(ST_NO_SESSIONS, CC_FLUSH_CONTEXT);
+    c.u32(handle);
+    let _ = c.run(t);
+}
+
+/// The storage key: the owner hierarchy's primary key from the standard ECC P-256
+/// template (a restricted decryption key with AES-128-CFB for its children). Its handle.
+fn storage_key(t: &mut dyn Transport) -> Result<u32> {
+    let mut c = Command::new(ST_SESSIONS, CC_CREATE_PRIMARY);
+    c.u32(RH_OWNER);
+    c.password();
+    // No authorization value and no data of our own.
+    c.sized(&[0, 0, 0, 0]);
+    let mut public = Command(Vec::new());
+    public.u16(ALG_ECC);
+    public.u16(ALG_SHA256);
+    // fixedTPM, fixedParent, sensitiveDataOrigin, userWithAuth, noDA, restricted, decrypt.
+    public.u32(1 << 1 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 10 | 1 << 16 | 1 << 17);
+    public.u16(0);
+    public.u16(ALG_AES);
+    public.u16(128);
+    public.u16(ALG_CFB);
+    public.u16(ALG_NULL);
+    public.u16(ECC_NIST_P256);
+    public.u16(ALG_NULL);
+    public.u16(0);
+    public.u16(0);
+    c.sized(&public.0);
+    c.u16(0);
+    c.u32(0);
+    c.run(t)?.u32()
+}
+
+/// A session of `kind` (a policy session, or a trial one that only computes a policy's
+/// digest). Its handle.
+fn start_session(t: &mut dyn Transport, kind: u8) -> Result<u32> {
+    let mut c = Command::new(ST_NO_SESSIONS, CC_START_AUTH_SESSION);
+    c.u32(RH_NULL);
+    c.u32(RH_NULL);
+    // The caller's nonce: nothing is keyed by it in these sessions, but it must be there.
+    c.sized(&[0x50; 16]);
+    c.u16(0);
+    c.u8(kind);
+    c.u16(ALG_NULL);
+    c.u16(ALG_SHA256);
+    c.run(t)?.u32()
+}
+
+/// Add "these PCRs have the values they have now" to a session's policy.
+fn policy_pcr(t: &mut dyn Transport, session: u32, pcrs: u32) -> Result<()> {
+    let mut c = Command::new(ST_NO_SESSIONS, CC_POLICY_PCR);
+    c.u32(session);
+    c.u16(0);
+    c.selection(pcrs);
+    c.run(t).map(|_| ())
+}
+
+/// Seal `secret` (at most 128 bytes) to this TPM while PCRs `pcrs` (a bit per PCR of the
+/// SHA-256 bank) have the values they have now.
+pub fn seal(t: &mut dyn Transport, secret: &[u8], pcrs: u32) -> Result<Sealed> {
+    // The policy's digest, from a trial session over the current values.
+    let trial = start_session(t, SE_TRIAL)?;
+    let digest = policy_pcr(t, trial, pcrs).and_then(|_| {
+        let mut c = Command::new(ST_NO_SESSIONS, CC_POLICY_GET_DIGEST);
+        c.u32(trial);
+        c.run(t)?.sized()
+    });
+    flush(t, trial);
+    let digest = digest?;
+    let parent = storage_key(t)?;
+    let made = (|| {
+        let mut c = Command::new(ST_SESSIONS, CC_CREATE);
+        c.u32(parent);
+        c.password();
+        // No authorization value (the policy is the only way in), and the secret.
+        let mut sensitive = Command(Vec::new());
+        sensitive.u16(0);
+        sensitive.sized(secret);
+        c.sized(&sensitive.0);
+        let mut public = Command(Vec::new());
+        public.u16(ALG_KEYEDHASH);
+        public.u16(ALG_SHA256);
+        // fixedTPM, fixedParent, noDA; not userWithAuth: only the policy unseals.
+        public.u32(1 << 1 | 1 << 4 | 1 << 10);
+        public.sized(&digest);
+        public.u16(ALG_NULL);
+        public.u16(0);
+        c.sized(&public.0);
+        c.u16(0);
+        c.u32(0);
+        let mut a = c.run(t)?;
+        let _parameters = a.u32()?;
+        let private = a.sized()?;
+        let public = a.sized()?;
+        Ok(Sealed { pcrs, public, private })
+    })();
+    flush(t, parent);
+    made
+}
+
+/// The secret of `sealed`, if this is the TPM it was sealed to and its PCRs are as they
+/// were. `Error::Tpm(RC_POLICY_FAIL)` (or `RC_VALUE_PCR`) when they are not.
+pub fn unseal(t: &mut dyn Transport, sealed: &Sealed) -> Result<Vec<u8>> {
+    let parent = storage_key(t)?;
+    let loaded = (|| {
+        let mut c = Command::new(ST_SESSIONS, CC_LOAD);
+        c.u32(parent);
+        c.password();
+        c.sized(&sealed.private);
+        c.sized(&sealed.public);
+        c.run(t)?.u32()
+    })();
+    flush(t, parent);
+    let object = loaded?;
+    let secret = (|| {
+        let session = start_session(t, SE_POLICY)?;
+        let got = policy_pcr(t, session, sealed.pcrs).and_then(|_| {
+            let mut c = Command::new(ST_SESSIONS, CC_UNSEAL);
+            c.u32(object);
+            c.session(session);
+            let mut a = c.run(t)?;
+            let _parameters = a.u32()?;
+            a.sized()
+        });
+        // The session ends with a successful Unseal (it was not asked to continue).
+        if got.is_err() {
+            flush(t, session);
+        }
+        got
+    })();
+    flush(t, object);
+    secret
+}
+
+/// Extend PCR `index` of the SHA-256 bank with `digest` (what a boot stage does with what
+/// it measures; here for tests, and to close the unlock after use).
+pub fn extend(t: &mut dyn Transport, index: u32, digest: &[u8; 32]) -> Result<()> {
+    let mut c = Command::new(ST_SESSIONS, CC_PCR_EXTEND);
+    c.u32(index);
+    c.password();
+    c.u32(1);
+    c.u16(ALG_SHA256);
+    c.0.extend_from_slice(digest);
+    c.run(t).map(|_| ())
+}
+
+impl Sealed {
+    /// As text for the unlock record: `<pcrs hex> <public hex> <private hex>`.
+    pub fn to_text(&self) -> String {
+        let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<String>();
+        alloc::format!("{:x} {} {}", self.pcrs, hex(&self.public), hex(&self.private))
+    }
+
+    pub fn from_text(text: &str) -> Option<Sealed> {
+        let unhex = |s: &str| -> Option<Vec<u8>> {
+            if s.len() % 2 != 0 {
+                return None;
+            }
+            (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect()
+        };
+        let mut words = text.split_whitespace();
+        let pcrs = u32::from_str_radix(words.next()?, 16).ok()?;
+        let (public, private) = (unhex(words.next()?)?, unhex(words.next()?)?);
+        (words.next().is_none() && !public.is_empty() && !private.is_empty()).then_some(Sealed { pcrs, public, private })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_round_trip() {
+        let s = Sealed { pcrs: 1 << 7 | 1, public: alloc::vec![1, 2, 0xFE], private: alloc::vec![9; 40] };
+        assert_eq!(Sealed::from_text(&s.to_text()), Some(s));
+        assert_eq!(Sealed::from_text("81 0102"), None);
+        assert_eq!(Sealed::from_text("zz 01 02"), None);
+    }
+
+    #[test]
+    fn commands_are_sized_and_answers_checked() {
+        struct Fixed(Vec<u8>, Vec<u8>);
+        impl Transport for Fixed {
+            fn transact(&mut self, command: &[u8]) -> core::result::Result<Vec<u8>, String> {
+                self.1 = command.to_vec();
+                Ok(self.0.clone())
+            }
+        }
+        // GetRandom(4): an answer of four bytes.
+        let mut t = Fixed(alloc::vec![0x80, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4], Vec::new());
+        assert_eq!(random(&mut t, 4), Ok(alloc::vec![1, 2, 3, 4]));
+        assert_eq!(t.1, [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x7B, 0, 4]);
+        // A response code is an error; a wrong length is malformed.
+        t.0 = alloc::vec![0x80, 1, 0, 0, 0, 10, 0, 0, 9, 0x9D];
+        assert_eq!(random(&mut t, 4), Err(Error::Tpm(RC_POLICY_FAIL)));
+        t.0 = alloc::vec![0x80, 1, 0, 0, 0, 99, 0, 0, 0, 0];
+        assert_eq!(random(&mut t, 4), Err(Error::Malformed));
+    }
+}

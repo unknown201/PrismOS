@@ -20,8 +20,10 @@
 
 extern crate alloc;
 
+mod credentials;
 mod host;
 mod install;
+mod tpm;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -337,6 +339,13 @@ fn main(_arg: u64) {
     // casd's first message is the secret; it answers once its pool is mounted, or says why
     // not: blank partitions and no secret, an encrypted pool and no (right) secret, no
     // PrismOS on the disk. Then the node is in setup mode until the setup page gives it one.
+    // A machine no host gives the secret to asks its TPM for it (roadmap Section 6.2),
+    // unless it is set to wait for a person. `opt/prism/tpm-keep` = 1 (tests): the host's
+    // secret is treated as a person's, and so sealed.
+    let by_person = host::setting("unlock").as_deref().map(|t| t.trim_ascii()) == Some(b"person");
+    let from_host = !key.is_empty() && fw_cfg_file("opt/prism/tpm-keep").as_deref().map(|t| t.trim_ascii()) != Some(b"1");
+    let from_tpm = if key.is_empty() && !by_person { tpm::unlock() } else { None };
+    let key = from_tpm.clone().unwrap_or(key);
     let key = match prism_store::Store(fs_ep).unlock(&key) {
         Ok(()) => key,
         Err(e) if matches!(e.errno, store::EBLANK | LOCKED | store::ENODISK) => {
@@ -387,6 +396,13 @@ fn main(_arg: u64) {
             key
         }
     };
+    // A secret that came from a person (the setup or unlock page) is given to the TPM to
+    // keep, so that the next start needs nobody; `unlock = person` keeps no slot.
+    if by_person {
+        tpm::forget();
+    } else if !from_host && !key.is_empty() && from_tpm.as_ref() != Some(&key) {
+        tpm::keep(&key);
+    }
     {
         let mut g = SUP.lock();
         let s = g.as_mut().unwrap();
@@ -773,14 +789,23 @@ extern "C" fn host_install_thread(_: u64) -> ! {
     prism_rt::sys::thread_exit()
 }
 
-/// Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), one
+/// Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), or
+/// from the host record on a machine that has no host to give them, one
 /// `server/share user password` per line: manifests then mount `share://server/share`
 /// without a password in them. sharefsd takes them once; nothing else can read them back.
 fn send_share_credentials(share_ep: CapSlot) {
-    if let Some(text) = fw_cfg_file("opt/prism/share-credentials").filter(|t| !t.trim_ascii().is_empty()) {
+    // The host's, or on a machine without one the console's, kept in the host record
+    // under the cluster secret (credentials.rs).
+    let from_host = fw_cfg_file("opt/prism/share-credentials").filter(|t| !t.trim_ascii().is_empty());
+    let source = if from_host.is_some() { "the host" } else { "the host record" };
+    let text = from_host.or_else(|| {
+        let secret = SUP.lock().as_ref().and_then(|s| s.casd.as_ref().map(|c| c.1.clone())).unwrap_or_default();
+        credentials::load(&secret).map(String::into_bytes)
+    });
+    if let Some(text) = text {
         let lines = text.split(|&b| b == b'\n').filter(|l| !l.trim_ascii().is_empty()).count();
         match ipc::Message::new(prism_abi::share::CREDENTIALS).bytes(text.trim_ascii_end()).call(share_ep) {
-            Ok(r) if r.label() == 0 => dprintln!("init: share credentials from the host ({lines} entries)"),
+            Ok(r) if r.label() == 0 => dprintln!("init: share credentials from {source} ({lines} entries)"),
             _ => dprintln!("init: sharefsd refused the share credentials"),
         }
     }

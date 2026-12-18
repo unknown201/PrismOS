@@ -2389,7 +2389,8 @@ pub mod host {
     pub const MAGIC: &str = "PrismOS host 1";
     pub const BYTES: usize = 16 * 1024;
     /// The settings and what each is.
-    pub const NAMES: [(&str, &str); 6] = [
+    pub const NAMES: [(&str, &str); 7] = [
+        ("unlock", "tpm (the default): the machine unlocks its store itself through its TPM; person: someone unlocks it at every start"),
         ("zfs-writable", "the ZFS pools and datasets this machine may write (none: all read-only)"),
         ("linux-instance", "0: one node-wide linuxd (the fallback)"),
         ("linux-declared", "0: every Linux program gets both store and shares (the fallback)"),

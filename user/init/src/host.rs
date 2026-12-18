@@ -35,6 +35,9 @@ impl prism_esp::Sectors for Esp {
     }
 }
 
+/// Lines init keeps for itself: not settings, not shown, not set from the console.
+const INTERNAL: [&str; 2] = [crate::tpm::SLOT, crate::credentials::LINE];
+
 /// The lines of a record's bytes; nothing when it was never written (zeros) or is not one.
 fn parse(raw: &[u8]) -> Vec<(String, String)> {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -46,7 +49,7 @@ fn parse(raw: &[u8]) -> Vec<(String, String)> {
     lines
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (String::from(k.trim()), String::from(v.trim())))
-        .filter(|(k, v)| !v.is_empty() && host::NAMES.iter().any(|n| n.0 == k))
+        .filter(|(k, v)| !v.is_empty() && (host::NAMES.iter().any(|n| n.0 == k) || INTERNAL.contains(&k.as_str())))
         .collect()
 }
 
@@ -76,6 +79,37 @@ pub fn setting(name: &str) -> Option<Vec<u8>> {
     Some(value.into_bytes())
 }
 
+/// Write the record with these lines, and remember them.
+fn write(lines: Vec<(String, String)>) -> Result<(), String> {
+    let mut text = alloc::format!("{}\n", host::MAGIC);
+    for (k, v) in &lines {
+        text.push_str(&alloc::format!("{k} = {v}\n"));
+    }
+    if text.len() > host::BYTES {
+        return Err(String::from("the host record is full"));
+    }
+    let fat = prism_esp::Fat::open(&mut Esp).map_err(|e| alloc::format!("this machine has no boot partition to keep it on ({e})"))?;
+    fat.write(&mut Esp, host::FILE, text.as_bytes(), true)
+        .map_err(|e| alloc::format!("the boot partition has no host record (it was made before there was one): {e}"))?;
+    *RECORD.lock() = Some(lines);
+    Ok(())
+}
+
+/// A line init keeps for itself (`INTERNAL`).
+pub fn internal(name: &str) -> Option<String> {
+    record().into_iter().find(|l| l.0 == name).map(|l| l.1)
+}
+
+/// Set or remove a line init keeps for itself.
+pub fn set_internal(name: &str, value: Option<&str>) -> Result<(), String> {
+    let mut lines = record();
+    lines.retain(|l| l.0 != name);
+    if let Some(v) = value {
+        lines.push((String::from(name), String::from(v)));
+    }
+    write(lines)
+}
+
 /// The console's request: `show`, or `set <name> <value>` (no value: the line is removed).
 pub fn request(text: &str) -> Result<String, String> {
     let mut words = text.split_whitespace();
@@ -95,6 +129,11 @@ pub fn request(text: &str) -> Result<String, String> {
                 };
                 out.push_str(&alloc::format!("{name} = {value}   [{source}]   {what}\n"));
             }
+            out.push_str(if internal(crate::tpm::SLOT).is_some() {
+                "the store's secret is sealed to this machine's TPM (a slot in the host record)\n"
+            } else {
+                "no TPM slot: the store's secret is not kept by a TPM here\n"
+            });
             Ok(out)
         }
         Some("set") => {
@@ -103,6 +142,9 @@ pub fn request(text: &str) -> Result<String, String> {
                 return Err(alloc::format!("{name} is not a host setting (svc host show lists them)"));
             }
             let value = words.collect::<Vec<_>>().join(" ");
+            if name == "unlock" && !matches!(value.as_str(), "" | "tpm" | "person") {
+                return Err(String::from("unlock is tpm (the machine unlocks itself, the default) or person (someone unlocks it at every start)"));
+            }
             if !value.bytes().all(|b| (0x20..0x7F).contains(&b)) {
                 return Err(String::from("a value is printable ASCII on one line"));
             }
@@ -111,17 +153,7 @@ pub fn request(text: &str) -> Result<String, String> {
             if !value.is_empty() {
                 lines.push((String::from(name), value.clone()));
             }
-            let mut text = alloc::format!("{}\n", host::MAGIC);
-            for (k, v) in &lines {
-                text.push_str(&alloc::format!("{k} = {v}\n"));
-            }
-            if text.len() > host::BYTES {
-                return Err(String::from("the host record is full"));
-            }
-            let fat = prism_esp::Fat::open(&mut Esp).map_err(|e| alloc::format!("this machine has no boot partition to keep it on ({e})"))?;
-            fat.write(&mut Esp, host::FILE, text.as_bytes(), true)
-                .map_err(|e| alloc::format!("the boot partition has no host record (it was made before there was one): {e}"))?;
-            *RECORD.lock() = Some(lines);
+            write(lines)?;
             Ok(if value.is_empty() {
                 alloc::format!("{name}: removed from the host record; in effect at the next start")
             } else if host::weakens(name, &value) {
@@ -130,6 +162,14 @@ pub fn request(text: &str) -> Result<String, String> {
                 alloc::format!("{name} = {value}: in the host record; in effect at the next start")
             })
         }
-        Some(other) => Err(alloc::format!("svc host {other}: show, or set <name> [<value>]")),
+        // Share passwords (credentials.rs): kept encrypted under the cluster secret.
+        Some(word @ ("credential" | "credentials")) => {
+            let words: Vec<&str> = core::iter::once(word).chain(words).collect();
+            // What follows the target, spaces and all (a password may have them).
+            let rest = words.get(1).and_then(|t| text.split_once(*t)).map_or("", |(_, r)| r);
+            let secret = crate::SUP.lock().as_ref().and_then(|s| s.casd.as_ref().map(|c| c.1.clone())).unwrap_or_default();
+            crate::credentials::request(&words, rest, &secret)
+        }
+        Some(other) => Err(alloc::format!("svc host {other}: show, set <name> [<value>], credentials, or credential <server/share> [<user> <password>]")),
     }
 }

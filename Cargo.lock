@@ -732,6 +732,7 @@ dependencies = [
 name = "init"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "chacha20poly1305",
  "prism-abi",
  "prism-elf",
@@ -739,6 +740,7 @@ dependencies = [
  "prism-rt",
  "prism-store",
  "prism-tar",
+ "prism-tpm",
  "spin 0.10.1",
 ]
 
@@ -1190,6 +1192,10 @@ dependencies = [
 
 [[package]]
 name = "prism-tar"
+version = "0.1.0"
+
+[[package]]
+name = "prism-tpm"
 version = "0.1.0"
 
 [[package]]
