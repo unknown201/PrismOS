@@ -192,6 +192,7 @@ pub mod nr {
     pub const FSYNC: i64 = 74;
     pub const FDATASYNC: i64 = 75;
     pub const FTRUNCATE: i64 = 77;
+    pub const FALLOCATE: i64 = 285;
     pub const GETCWD: i64 = 79;
     pub const UNAME: i64 = 63;
     pub const GETRUSAGE: i64 = 98;
@@ -650,7 +651,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::FLOCK => lock::flock(a, b),
         nr::FCNTL if lock::is_lock_command(b) => lock::fcntl(a, b, c),
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
-        | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
+        | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::FALLOCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
         | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK
         | nr::READLINK | nr::READLINKAT | nr::SYMLINK | nr::SYMLINKAT | nr::INOTIFY_ADD_WATCH | nr::INOTIFY_RM_WATCH | nr::SENDFILE | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {

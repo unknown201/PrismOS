@@ -1,0 +1,15 @@
+# Test (`run c-prefork-check` prints `c-prefork-check: OK`): a pre-fork server in
+# PostgreSQL's shape (docs/proposals/2026-11-29-native-node.md, eighth round). A workload
+# with an interface of its own: its listening sockets are inherited by its backends.
+[program]
+name = "c-prefork-check"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+memory = "96M"
+
+[[component]]
+name = "c-prefork-check"
+binary = "c-prefork-check"
+services = ["net", "store", "spawn"]

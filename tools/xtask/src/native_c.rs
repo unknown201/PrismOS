@@ -20,10 +20,10 @@ use std::process::Command;
 use crate::{Opts, TARGET, cargo, profile_dir, status_ok};
 
 /// The C programs of the ramdisk (each `user/<name>/*.c`).
-pub const C_PROGRAMS: &[&str] = &["c-hello", "c-libc-check", "c-spawn-check", "c-signal-check", "c-posix-check"];
+pub const C_PROGRAMS: &[&str] = &["c-hello", "c-libc-check", "c-spawn-check", "c-signal-check", "c-posix-check", "c-prefork-check"];
 /// Those of them that are ordinary C on musl; the others link no libc and call the
 /// bottom half themselves.
-const MUSL: &[&str] = &["c-libc-check", "c-spawn-check", "c-signal-check", "c-posix-check"];
+const MUSL: &[&str] = &["c-libc-check", "c-spawn-check", "c-signal-check", "c-posix-check", "c-prefork-check"];
 
 /// What every C file is compiled with. SSE2 is the target's baseline; AVX stays off (the
 /// kernel saves it where the CPU has it, but a program must run where it has not). The red
