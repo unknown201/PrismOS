@@ -457,6 +457,19 @@ save, nginx's workers and most Unix servers want, and the kernel half exists.
 
 ### Proposal: fork for native programs
 
+**Built on 2026-12-18** (seventh round; `docs/proposals/2026-11-29-native-node.md`,
+section "Seventh round": fork, memory shared by a tree, System V segments and
+semaphores, exec after fork, signals, groups and sessions within a tree; `run
+c-fork-check`). It needed no kernel change. Where what was built differs from the design
+below: the image's writable pages and the Rust half's heap are copied into a snapshot
+object at each fork instead of living on anonymous objects (simpler, and they are small;
+the program's own heap and mappings are cloned copy-on-write as designed); the parent's
+other threads are not stopped, only the library's heap is held still while it is copied;
+a dynamically linked program cannot fork yet. PostgreSQL itself was not tried: its
+source is a download Josh has not approved.
+
+The text below is the proposal as written before the work.
+
 What exists, from the linuxd work (docs/proposals/2026-11-16-forked-memory.md): anonymous
 memory objects filled lazily in 4 KiB pages; `AnonClone` gives a second object that
 shares every page copy-on-write, with a share count per frame and a 4 KiB copy on the
