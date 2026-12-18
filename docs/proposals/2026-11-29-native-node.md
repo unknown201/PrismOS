@@ -3876,9 +3876,11 @@ rebuilt; QEMU with WHPX, ports 5900, each once unless said:
 | `test_linux_loader.py --isolation` | pass |
 | Node's child-process group, four at a time | 122 tests: 70 ok, 44 FAIL, 3 TIMEOUT, 5 skip. The one that differs from fed12f5 is the killed-parent test itself, which this time ran beside the 80-process test and was starved with it ("Fatal process out of memory"); alone and in the run before it passes. No panic, no thread killed alone; K10 ended one starved Node process ("out of memory growing a stack") and the runner reached its end |
 
-The refused start had been seen once before, in a pass before K10 existed in the tree
-of that run's build (the check then printed no reason); it is the test's own race, about
-two passes in thirty.
+The refused start was seen twice in 28 passes, both in a boot's second pass (the
+workload's automatic rerun from its kept image, where the children start faster), and
+never in the 80 passes of the round before, which had no stack step. It is a race of
+that step's own; whether the new step before it in the previous pass shifts the timing
+was not looked into.
 
 Not run on this head: Node's full tests and cluster group, libuv's suite, libc-test,
 the rest of `regress_linux.sh` (Python loader, stress, services, bun), the install,
