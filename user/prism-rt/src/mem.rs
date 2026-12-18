@@ -321,6 +321,73 @@ pub mod heap {
         mapped: u64,
     }
 
+    /// For a test (`hello --heap-partial`): the heap gets this many more frames and then
+    /// none, as when the budget runs out; `u64::MAX` (the default) is no limit.
+    #[doc(hidden)]
+    pub static STARVE_AFTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+    /// Back `pages` pages at `va` (a range of the heap's own) with fresh frames, in runs
+    /// as long as memory has them, down to single frames. False when memory runs out.
+    ///
+    /// The caller counts the range as mapped only when all of it is, and asks again
+    /// for the same range later. So a call that ran out part-way has left its first
+    /// pages mapped, and the next one must carry on behind them: mapping over them is
+    /// refused by the kernel (`AlreadyMapped`), and before this was handled a process
+    /// that had once run out of memory in the middle of a chunk could never grow its
+    /// heap again, however much memory came back, and lost a frame at every try.
+    fn map_fresh(va: u64, pages: u64) -> bool {
+        use core::sync::atomic::Ordering;
+        let mut done = 0u64;
+        let mut run = pages;
+        while done < pages {
+            // (A test's limit: as if memory ran out after that many more frames.)
+            let allowed = STARVE_AFTER.load(Ordering::Relaxed);
+            if allowed == 0 {
+                return false;
+            }
+            let n = (pages - done).min(run).min(allowed);
+            let frame = match super::alloc_frames(n) {
+                Ok(frame) => frame,
+                Err(_) if run > 1 => {
+                    run /= 2;
+                    continue;
+                }
+                Err(_) => return false,
+            };
+            match super::map_into(0, frame, va + done * PAGE_SIZE, Rights::RW, 0, n) {
+                Ok(()) => {
+                    done += n;
+                    if allowed != u64::MAX {
+                        STARVE_AFTER.fetch_sub(n, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    // Nothing of this frame was mapped (the kernel maps all or nothing).
+                    let _ = crate::cap::delete(frame);
+                    if e != prism_abi::Error::AlreadyMapped {
+                        return false;
+                    }
+                    // Pages of an earlier, unfinished call: step over those that are
+                    // there, or map only up to the first of them.
+                    let Ok((present, _, _)) = super::scan(0, va + done * PAGE_SIZE, (pages - done).min(64)) else { return false };
+                    if present & 1 != 0 {
+                        done += (present.trailing_ones() as u64).min(pages - done);
+                    } else if present != 0 {
+                        run = present.trailing_zeros() as u64;
+                    } else if n > 64 {
+                        // The taken page is further on than a scan sees: go there in
+                        // steps of that size.
+                        run = 64;
+                    } else {
+                        // Refused, and none of these pages is there: not ours to solve.
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Map `bytes` more at the end of the range. Returns false when out of memory.
     fn grow(st: &mut State, bytes: u64) -> bool {
         let want = bytes.div_ceil(CHUNK) * CHUNK;
@@ -332,20 +399,8 @@ pub mod heap {
         // The heap needs the chunk contiguous in its own address space only: when one
         // physical run of that size is not to be had (free memory fragments as processes
         // come and go), map it from smaller runs, down to single frames.
-        let mut done = 0u64;
-        let mut run = pages;
-        while done < pages {
-            let n = (pages - done).min(run);
-            match super::alloc_frames(n) {
-                Ok(frame) => {
-                    if super::map_into(0, frame, va + done * PAGE_SIZE, Rights::RW, 0, n).is_err() {
-                        return false;
-                    }
-                    done += n;
-                }
-                Err(_) if run > 1 => run /= 2,
-                Err(_) => return false,
-            }
+        if !map_fresh(va, pages) {
+            return false;
         }
         if st.mapped == 0 {
             // SAFETY: the range [va, va + want) was just mapped writable for us.
@@ -381,21 +436,8 @@ pub mod heap {
             }
             let pages = (GROUP * crate::small::SLAB) as u64 / PAGE_SIZE;
             let va = SMALL_BASE + (group * GROUP * crate::small::SLAB) as u64;
-            // In runs as long as memory has them, down to single frames (as `grow`).
-            let mut done = 0u64;
-            let mut run = pages;
-            while done < pages {
-                let n = (pages - done).min(run);
-                match super::alloc_frames(n) {
-                    Ok(frame) => {
-                        if super::map_into(0, frame, va + done * PAGE_SIZE, Rights::RW, 0, n).is_err() {
-                            return false;
-                        }
-                        done += n;
-                    }
-                    Err(_) if run > 1 => run /= 2,
-                    Err(_) => return false,
-                }
+            if !map_fresh(va, pages) {
+                return false;
             }
             mapped[group / 64] |= 1 << (group % 64);
             true

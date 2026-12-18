@@ -44,6 +44,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--heap-partial") {
+        say(&match heap_partial() {
+            Ok(s) => alloc::format!("\r\nheap-partial: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nheap-partial: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--wx-cache") {
         say(&match wx_cache() {
             Ok(s) => alloc::format!("\r\nwx-cache: OK {s}\r\n"),
@@ -1652,6 +1659,94 @@ fn anon_attach_test() -> Result<alloc::string::String, alloc::string::String> {
         return Err(format!("a syscall buffer beyond its object's budget: {r} (want OutOfMemory)"));
     }
     Ok(format!("4 image pages attached read-only, a write copied 1, pool back to {after}; a syscall buffer beyond its budget: OutOfMemory"))
+}
+
+static mut BLOCKS: [usize; 8192] = [0; 8192];
+
+/// The heap after it ran out of memory in the middle of a chunk: the pages it had
+/// mapped by then must not stop it from growing once memory is back. Before
+/// `mem::heap::map_fresh` handled them the kernel refused every later try ("map: ... is
+/// mapped already", seen under Node's tests on 2026-12-18), the process could never
+/// allocate from that range again, and it lost a frame at each try. Both ranges are
+/// tried: the big heap's chunks and the small blocks' slabs. Running out is played by
+/// `STARVE_AFTER` (taking the node's real memory away would starve the services too).
+fn heap_partial() -> Result<alloc::string::String, alloc::string::String> {
+    use core::alloc::Layout;
+    use core::sync::atomic::Ordering;
+    let starve = &mem::heap::STARVE_AFTER;
+    let big = Layout::from_size_align(4 << 20, 4096).unwrap();
+    let small = Layout::from_size_align(4096, 4096).unwrap();
+    let before = mem::pool_remaining().unwrap_or(0);
+    // 1. The big heap: 4 MiB asked for when 9 more frames are to be had. First what the
+    // heap has free already is taken, so that the next block needs a new chunk.
+    starve.store(0, Ordering::Relaxed);
+    let mut filler = [core::ptr::null_mut::<u8>(); 64];
+    let mut fill = 0;
+    while fill < filler.len() {
+        // SAFETY: as below.
+        let p = unsafe { alloc::alloc::alloc(big) };
+        if p.is_null() {
+            break;
+        }
+        filler[fill] = p;
+        fill += 1;
+    }
+    starve.store(9, Ordering::Relaxed);
+    // SAFETY (every alloc and dealloc here): the global allocator's contract; a block
+    // is written only when it is not null and freed with its layout.
+    let refused = unsafe { alloc::alloc::alloc(big) };
+    let kept = 9 - starve.swap(u64::MAX, Ordering::Relaxed);
+    for p in &filler[..fill] {
+        // SAFETY: blocks from `alloc` with this layout.
+        unsafe { alloc::alloc::dealloc(*p, big) };
+    }
+    if !refused.is_null() {
+        return Err(alloc::format!("4 MiB given with 9 frames to be had ({fill} filler blocks, {kept} pages mapped by the try, block at {refused:p})"));
+    }
+    if kept == 0 {
+        return Err(alloc::format!("the refused growth mapped nothing: not the case meant"));
+    }
+    let again = unsafe { alloc::alloc::alloc(big) };
+    if again.is_null() {
+        return Err(alloc::format!("with the memory back the heap still does not grow (the try before had mapped {kept} pages)"));
+    }
+    // Every page is there and writable.
+    for i in (0..big.size()).step_by(4096) {
+        unsafe { again.add(i).write_volatile(i as u8) };
+    }
+    unsafe { alloc::alloc::dealloc(again, big) };
+    // 2. The small blocks: 4 KiB blocks until one is refused, 9 more frames to be had.
+    starve.store(9, Ordering::Relaxed);
+    // SAFETY: one thread.
+    let blocks = unsafe { &mut *core::ptr::addr_of_mut!(BLOCKS) };
+    let mut n = 0;
+    while n < blocks.len() {
+        let p = unsafe { alloc::alloc::alloc(small) };
+        if p.is_null() {
+            break;
+        }
+        blocks[n] = p as usize;
+        n += 1;
+    }
+    let kept_small = 9 - starve.swap(u64::MAX, Ordering::Relaxed);
+    let more = if n < blocks.len() { unsafe { alloc::alloc::alloc(small) } } else { core::ptr::null_mut() };
+    let ok = !more.is_null();
+    if ok {
+        unsafe { more.write_volatile(1) };
+        unsafe { alloc::alloc::dealloc(more, small) };
+    }
+    for p in &blocks[..n] {
+        unsafe { alloc::alloc::dealloc(*p as *mut u8, small) };
+    }
+    if n == blocks.len() {
+        return Err(alloc::format!("{n} small blocks given with 9 frames to be had"));
+    }
+    if !ok {
+        return Err(alloc::format!("with the memory back the small blocks' region still does not grow ({n} blocks before the refusal, {kept_small} pages mapped by the unfinished try)"));
+    }
+    // What the two refusals and the retries cost: the chunks themselves, nothing lost.
+    let used = before.saturating_sub(mem::pool_remaining().unwrap_or(0));
+    Ok(alloc::format!("a 4 MiB block refused after {kept} pages were mapped, given once memory was back; {n} blocks of 4 KiB, a refusal after {kept_small} more pages, one more block once memory was back; {used} frames taken in all"))
 }
 
 /// The address cursor of `mem::reserve_va` comes back to the upper half of its region at
