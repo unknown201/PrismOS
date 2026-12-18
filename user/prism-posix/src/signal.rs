@@ -559,6 +559,11 @@ const UC_SIGMASK: usize = 296;
 /// musl's order of `gregs`, as indexes into the kernel's fault frame.
 const GREGS: [usize; 18] = [f::R8, f::R9, f::R10, f::R11, f::R12, f::R13, f::R14, f::R15, f::RDI, f::RSI, f::RBP, f::RBX, f::RDX, f::RAX, f::RCX, f::RSP, f::RIP, f::RFLAGS];
 
+/// Where RBP, RSP and RIP are in `gregs`.
+const GREG_RBP: usize = 10;
+const GREG_RSP: usize = 15;
+const GREG_RIP: usize = 16;
+
 #[repr(C, align(16))]
 struct Context([u8; UC_BYTES]);
 
@@ -615,6 +620,15 @@ fn action_for(sig: u32) -> Action {
 /// returns to when it is not the current one (`sigsuspend`). Returns (a handler ran,
 /// every handler that ran asked for interrupted calls to be restarted).
 pub fn run_pending(old: Option<u64>) -> (bool, bool) {
+    run_pending_at(old, None)
+}
+
+/// `run_pending` with what the handlers are told of the interrupted code: `frame` is the
+/// kernel's frame when the thread was interrupted in its own code. At a call's edge
+/// there is none, and the context says where the thread is: in this function, with the
+/// stack and frame pointers it has here (a sampling profiler reads the three and walks
+/// from them; all zero sent V8's into address 0).
+fn run_pending_at(old: Option<u64>, frame: Option<&[u64]>) -> (bool, bool) {
     let t = me();
     let (mut ran, mut restart) = (false, true);
     loop {
@@ -628,6 +642,18 @@ pub fn run_pending(old: Option<u64>) -> (bool, bool) {
             _ => {
                 let mut info = [0u8; 128];
                 let mut uc = Context([0; UC_BYTES]);
+                let mut greg = |i: usize, v: u64| uc.0[UC_GREGS + i * 8..UC_GREGS + i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                match frame {
+                    Some(w) => GREGS.iter().enumerate().for_each(|(i, r)| greg(i, w[*r])),
+                    None => {
+                        let fp: u64;
+                        // SAFETY: reads a register.
+                        unsafe { asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+                        greg(GREG_RBP, fp);
+                        greg(GREG_RSP, stack_pointer());
+                        greg(GREG_RIP, run_pending_at as *const () as usize as u64);
+                    }
+                }
                 let back = old.unwrap_or_else(|| t.mask.load(Ordering::Acquire));
                 call_handler(t, sig, action, back, &mut info, &mut uc);
                 ran = true;
@@ -756,8 +782,10 @@ extern "C" fn dispatch(frame: *mut u64) -> ! {
     }
     if w[f::VECTOR] == f::INTERRUPT {
         // An interrupt for signals (`fault_entry`): what is pending for this thread runs
-        // here, as at a call's edge, and the interrupted code goes on.
-        run_pending(None);
+        // here, as at a call's edge, and the interrupted code goes on. The handlers see
+        // the interrupted code's registers (they cannot change them: the frame is not
+        // read back).
+        run_pending_at(None, Some(&*w));
         // SAFETY: the area saved above.
         unsafe {
             if xsave {

@@ -40,7 +40,7 @@ RELEASE = WORK / 'out/Release'
 
 # The first configuration: as small as it goes; each part is switched back on as its own step.
 CONFIGURE = ['--dest-os=prismos', '--dest-cpu=x64', '--cross-compiling', '--ninja', '--without-intl', '--without-node-snapshot', '--without-node-code-cache',
-             '--without-inspector', '--without-npm', '--without-amaro', '--without-lief', '--without-ffi', '--without-sqlite', '--openssl-no-asm',
+             '--without-npm', '--without-amaro', '--without-lief', '--without-ffi', '--openssl-no-asm',
              '--v8-disable-temporal-support', '--fully-static', '--enable-d8']
 
 # Rules of the top ninja file as GYP writes them for a Unix build machine, and what a
@@ -127,6 +127,12 @@ def fix_ninja():
                 continue
             if st.startswith('build ') and 'obj.host' in st:
                 st, changed = re.sub(r'(?:\$\n)?\s+obj\.host\S+', '', st), True
+            # A stamp that waits for a host program by its name (node_base waits for
+            # node_js2c once the inspector's generated sources hang on it).
+            if st.startswith('build ') and ': stamp ' in st and any(re.search(rf'(?<=\s){a}(?=\s)', st) for a in HOST_ACTIONS):
+                for a in HOST_ACTIONS:
+                    st = re.sub(rf'(?<=\s){a}(?=\s)', '', st)
+                changed = True
             out.append(st)
         if changed:
             path.write_text('\n'.join(out), encoding='utf-8', newline='\n')
