@@ -220,6 +220,7 @@ pub(crate) fn after_fork(index: u64) {
     *ITIMER.lock() = (0, 0);
     TIMER_STARTED.store(false, Ordering::Release);
     // (The kernel keeps a process's fault handler with the process: this one has none yet.)
+    last_resort();
     if thread::set_fault_handler(Some(fault_entry)).is_err() {
         dprintln!("prism-posix: no fault handler in a forked child: a fault ends its thread without a signal");
     }
@@ -559,6 +560,35 @@ pub fn waiting() -> bool {
 }
 
 /// The program ends with `sig` as its wait status.
+global_asm!(
+    // Where the kernel sends a thread whose fault could not be handed to `fault_entry`
+    // (`Syscall::FaultLast`, K10): its stack cannot grow for want of memory, or it
+    // faulted inside the handler. No stack and no register is used: the process is
+    // ended as a whole (`ProcDestroy` on itself), then this thread if that came back.
+    // Nothing is closed or synced and procd is told nothing, as for a kill: the program
+    // ends by SIGKILL to whoever waits for it. The kernel has said why on the console.
+    ".global __prism_fault_last",
+    "__prism_fault_last:",
+    "mov eax, {destroy}",
+    "mov edi, {this}",
+    "syscall",
+    "mov eax, {exit}",
+    "syscall",
+    "ud2",
+    destroy = const prism_abi::Syscall::ProcDestroy as u32,
+    this = const prism_abi::slots::SELF_PROCESS,
+    exit = const prism_abi::Syscall::ThreadExit as u32,
+);
+
+unsafe extern "C" {
+    fn __prism_fault_last();
+}
+
+/// Name `__prism_fault_last` to the kernel (a new process, and a forked child, has none).
+fn last_resort() {
+    let _ = thread::set_fault_last(__prism_fault_last as *const () as usize as u64);
+}
+
 /// The frame pointer of the code a fatal fault interrupted (0: the end is not by a fault).
 static FAULT_FP: AtomicU64 = AtomicU64::new(0);
 
@@ -1019,6 +1049,7 @@ pub fn itimer(which: i64, new: i64, old: i64) -> R {
 /// A C program's start: faults go to signals from here on.
 pub fn init() {
     THREADS[0].live.store(true, Ordering::Release);
+    last_resort();
     if thread::set_fault_handler(Some(fault_entry)).is_err() {
         dprintln!("prism-posix: no fault handler: a fault ends the thread it happens on, without a signal");
     }

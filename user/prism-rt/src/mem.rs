@@ -335,24 +335,44 @@ pub mod heap {
     /// refused by the kernel (`AlreadyMapped`), and before this was handled a process
     /// that had once run out of memory in the middle of a chunk could never grow its
     /// heap again, however much memory came back, and lost a frame at every try.
+    /// A call of `map_fresh` ended for want of memory, perhaps with part of its range mapped.
+    static UNFINISHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
     fn map_fresh(va: u64, pages: u64) -> bool {
         use core::sync::atomic::Ordering;
         let mut done = 0u64;
         let mut run = pages;
+        // Once a call has ended part-way, a later one looks before it maps: mapping over
+        // the pages that are there is refused and handled below, but the kernel writes a
+        // line each time, and a process short of memory comes here again and again.
+        let careful = UNFINISHED.load(Ordering::Relaxed);
         while done < pages {
             // (A test's limit: as if memory ran out after that many more frames.)
             let allowed = STARVE_AFTER.load(Ordering::Relaxed);
             if allowed == 0 {
+                UNFINISHED.store(true, Ordering::Relaxed);
                 return false;
             }
-            let n = (pages - done).min(run).min(allowed);
+            let mut n = (pages - done).min(run).min(allowed);
+            if careful {
+                let Ok((present, _, _)) = super::scan(0, va + done * PAGE_SIZE, (pages - done).min(64)) else { return false };
+                if present & 1 != 0 {
+                    done += (present.trailing_ones() as u64).min(pages - done);
+                    continue;
+                }
+                // Up to the first page that is there, or as far as the look went.
+                n = n.min(if present != 0 { present.trailing_zeros() as u64 } else { 64 });
+            }
             let frame = match super::alloc_frames(n) {
                 Ok(frame) => frame,
                 Err(_) if run > 1 => {
                     run /= 2;
                     continue;
                 }
-                Err(_) => return false,
+                Err(_) => {
+                    UNFINISHED.store(true, Ordering::Relaxed);
+                    return false;
+                }
             };
             match super::map_into(0, frame, va + done * PAGE_SIZE, Rights::RW, 0, n) {
                 Ok(()) => {
@@ -467,6 +487,24 @@ pub mod heap {
     }
 
     struct GrowHeap(crate::small::Classes<Linked>);
+
+    /// See that the big heap has `bytes` free, growing it if it must. False when it has
+    /// not and there is no memory to grow it: the caller should take on nothing that
+    /// needs lasting memory, and what is free serves the allocations that cannot fail.
+    /// (A block of any size comes from the big heap when no slab can be had.)
+    /// `grow` false: only look (a caller that was just refused does not ask the kernel
+    /// again at every step).
+    pub fn spare(bytes: usize, grow_it: bool) -> bool {
+        let mut st = HEAP.0.backing().0.lock();
+        loop {
+            if st.mapped != 0 && st.heap.free() >= bytes {
+                return true;
+            }
+            if !grow_it || !grow(&mut st, CHUNK) {
+                return false;
+            }
+        }
+    }
 
     #[global_allocator]
     static HEAP: GrowHeap = GrowHeap(crate::small::Classes::new(Linked(Mutex::new(State {

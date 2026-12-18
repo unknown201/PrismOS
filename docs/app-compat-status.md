@@ -52,6 +52,10 @@ Limits a port will meet, known and not hidden:
 - System V message queues are not there (`msgget` is ENOSYS). Segments and semaphores
   are a workload's own: no key reaches another workload, and none outlives its workload.
 - There is no controlling terminal, so no job control.
+- Out of memory: `malloc` gives NULL and calls that make a descriptor, a process or a
+  thread return ENOMEM; a thread whose stack cannot grow ends its whole process (by
+  SIGKILL to its parent), with the kernel's line saying why.
+- A fork or spawn hands over at most 64 pipes (a socket pair is two).
 - `posix_fallocate` sets a file's size and reserves nothing: a later write can still
   find the store full.
 - `fork` in a dynamically linked program maps the shared C library again for the child:

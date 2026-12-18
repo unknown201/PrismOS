@@ -583,6 +583,44 @@ pub(crate) fn __random(out: &mut [u8]) -> R {
 /// # Safety
 /// The arguments are what the call `n` takes; pointers among them are the caller's own
 /// valid memory, as the C library guarantees for its own calls.
+/// What this half keeps free in its own heap (not the program's `malloc`, which is the C
+/// library's and has its own memory): the allocations in here have no way to fail, so
+/// one that found no memory ended the program with a panic, although the program itself
+/// handled `malloc`'s NULL. The heap has its first quarter megabyte from the start; a
+/// call that makes something lasting is refused with ENOMEM when less than this is
+/// free and no more can be had, and the reserve serves what a read, a write, a close,
+/// an exit or a signal's delivery needs for a moment. It is a reserve, not a proof: a
+/// program that goes on for long with no memory at all can still use it up in calls
+/// that are not refused, and the allocation that then fails ends it as before.
+const RESERVE: usize = 64 << 10;
+
+/// The calls that leave something lasting in this half's heap.
+const LASTING: [i64; 24] = [
+    nr::OPEN, nr::OPENAT, nr::PIPE, nr::PIPE2, nr::DUP, nr::DUP2, nr::DUP3, nr::SOCKET, nr::SOCKETPAIR, nr::ACCEPT, nr::ACCEPT4,
+    nr::EPOLL_CREATE1, nr::EVENTFD2, nr::TIMERFD_CREATE, nr::INOTIFY_INIT, nr::INOTIFY_INIT1, nr::SHMGET, nr::SEMGET, nr::FORK,
+    nr::VFORK, nr::EXECVE, nr::PRISM_SPAWN, nr::MKDIR, nr::MKDIRAT,
+];
+
+/// Whether this half's heap is short of its reserve with no memory to refill it. Looked
+/// at as every call comes in, so the reserve is refilled whenever there is memory, not
+/// only when a lasting call happens by; after a refusal the kernel is asked again only
+/// every ten milliseconds.
+pub(crate) fn short() -> bool {
+    static REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+    let refused = REFUSED_AT.load(Ordering::Relaxed);
+    let now = if refused != 0 { sys::uptime_us() } else { 0 };
+    let ask = refused == 0 || now.saturating_sub(refused) >= 10_000;
+    let ok = prism_rt::mem::heap::spare(RESERVE, ask);
+    if ok {
+        if refused != 0 {
+            REFUSED_AT.store(0, Ordering::Relaxed);
+        }
+    } else if ask {
+        REFUSED_AT.store(sys::uptime_us().max(1), Ordering::Relaxed);
+    }
+    !ok
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     loop {
@@ -596,8 +634,10 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
             signal::leave();
             return -signal::EINTR;
         }
+        // A call that makes something lasting (a descriptor, a process, a segment) is
+        // refused when this half's own heap could not keep its reserve: see `short`.
         // SAFETY: the caller's contract.
-        let r = unsafe { call(n, a, b, c, d, e, f) };
+        let r = if short() && LASTING.contains(&n) { Err(ENOMEM) } else { unsafe { call(n, a, b, c, d, e, f) } };
         signal::leave();
         // Signals that arrived, or that this call made deliverable, are handled before it
         // returns: handlers run here, as calls on this thread.

@@ -153,6 +153,12 @@ extern "C" fn fault_ends_process(frame: *mut u64) -> ! {
     end_this_process()
 }
 
+/// Where a thread of this process continues when its fault cannot be handed to the fault
+/// handler (`Syscall::FaultLast`): code that needs no stack and ends the process.
+pub fn set_fault_last(entry: u64) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::FaultLast, entry)).map(|_| ())
+}
+
 /// The stack this thread's fault handler runs on (0: its current stack).
 pub fn set_fault_stack(top: u64) -> Result<()> {
     check(crate::sys::syscall1(Syscall::FaultStack, top)).map(|_| ())

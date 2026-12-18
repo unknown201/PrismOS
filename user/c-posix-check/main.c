@@ -203,6 +203,74 @@ static void forks(void)
 	close(l);
 	step("a server forks two workers that accept on its listening socket and count in shared memory", listening && bad == 0 && served[0] == 4 && served[1] == 4 && ended == 2 && count != MAP_FAILED && *count == 8, "listening %d, served %d and %d, %d failed, %d workers ended well, shared count %d", listening, served[0], served[1], bad, ended, count != MAP_FAILED ? *count : -1);
 
+	/* A killed parent: twenty children each hold one end of a socket pair and one of a
+	 * pipe whose other ends only the parent has. When the parent is killed outright
+	 * every child must read end-of-file on both at once, and a write to the parent
+	 * must fail with EPIPE: this is how a child learns it is alone (Node's children on
+	 * their channel, a shell's pipeline). */
+	{
+		enum { KIDS = 20 };
+		int report[2] = { -1, -1 };
+		int piped = pipe(report) == 0;
+		pid_t mid = piped ? fork() : -1;
+		if (mid == 0) {
+			signal(SIGPIPE, SIG_IGN);
+			close(report[0]);
+			int mine[2 * KIDS], held = 0;
+			for (int i = 0; i < KIDS; i++) {
+				/* (Every child a socket pair, the first eight a pipe too: a fork hands
+				 * over 64 pipes at most, and a socket pair is two.) */
+				int sp[2], pp[2] = { -1, -1 };
+				if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) || (i < 8 && pipe(pp))) _exit(40);
+				pid_t k = fork();
+				if (k < 0) _exit(errno == ENOMEM ? 41 : errno == EAGAIN ? 43 : 44);
+				if (k == 0) {
+					/* The child's ends: sp[1] and the pipe's read end. The parent's
+					 * ends, its own and those of the children before it, are not its
+					 * to hold: with them open nobody would ever see end-of-file. */
+					close(sp[0]);
+					if (pp[1] >= 0) close(pp[1]);
+					for (int j = 0; j < held; j++) close(mine[j]);
+					char b = 0, r = 'r';
+					if (write(report[1], &r, 1) != 1) _exit(42);
+					long got = read(sp[1], &b, 1);
+					long got2 = pp[0] >= 0 ? read(pp[0], &b, 1) : 0;
+					long put = write(sp[1], "x", 1);
+					char e = got == 0 && got2 == 0 && put == -1 && errno == EPIPE ? 'e' : 'X';
+					write(report[1], &e, 1);
+					_exit(0);
+				}
+				close(sp[1]);
+				mine[held++] = sp[0];
+				if (pp[0] >= 0) {
+					close(pp[0]);
+					mine[held++] = pp[1];
+				}
+			}
+			for (;;) pause();
+		}
+		close(report[1]);
+		int ready = 0, eof = 0, wrong = 0;
+		char b;
+		struct pollfd pf = { report[0], POLLIN, 0 };
+		while (mid > 0 && ready < KIDS && poll(&pf, 1, 20000) == 1 && read(report[0], &b, 1) == 1) ready += b == 'r';
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int st = 0;
+		int killed = mid > 0 && kill(mid, SIGKILL) == 0 && waitpid(mid, &st, 0) == mid && WIFSIGNALED(st);
+		while (killed && eof + wrong < KIDS && poll(&pf, 1, 5000) == 1 && read(report[0], &b, 1) == 1) {
+			if (b == 'e') eof++; else wrong++;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+		/* The children were the only other holders of the report pipe: end-of-file
+		 * says the last of them is gone. */
+		int gone = poll(&pf, 1, 5000) == 1 && read(report[0], &b, 1) == 0;
+		close(report[0]);
+		step("a killed parent's twenty children read end-of-file on their socket pairs and pipes within a second and end", ready == KIDS && killed && eof == KIDS && wrong == 0 && ms < 1000 && gone,
+		     "%d ready, %d saw it, %d wrong, %ld ms, all gone %d, parent's status %#x", ready, eof, wrong, ms, gone, st);
+	}
+
 	/* System V: a segment and a semaphore by key; a forked child attaches the segment
 	 * and both sides take turns under the semaphore. */
 	int shm = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), again = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), eexist = errno;
@@ -630,9 +698,46 @@ static int socket_child(const char *what, const char *arg)
 	return 99;
 }
 
+/* Recursion that cannot be turned into a loop: each call keeps two KiB of its own. */
+static volatile long deepest;
+static long deeper(long n)
+{
+	volatile char pad[2048];
+	pad[0] = (char)n;
+	deepest = n;
+	/* (It ends only on paper: no stack is a hundred million calls deep.) */
+	return n > 100000000 ? 0 : deeper(n + 1) + pad[0];
+}
+
+static void *recurse(void *unused)
+{
+	(void)unused;
+	return (void *)deeper(0);
+}
+
 static int child(char **argv)
 {
 	const char *what = argv[1], *arg = argv[2] ? argv[2] : "";
+	if (!strcmp(what, "stackchild")) {
+		/* A second thread on a stack of address space only (a GiB, far more than the
+		 * budget) calls itself until the next page of its stack cannot be had. The
+		 * fault cannot be handed to the program there (the handler's frame would go on
+		 * that stack): the kernel ends the whole process (K10). Reaching the end of
+		 * this function is the failure. */
+		size_t size = (size_t)1 << 30;
+		void *st = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		pthread_attr_t at;
+		pthread_t t;
+		pthread_attr_init(&at);
+		if (st == MAP_FAILED || pthread_attr_setstack(&at, st, size) || pthread_create(&t, &at, recurse, NULL)) return 3;
+		pthread_join(t, NULL);
+		return 4;
+	}
+	if (!strcmp(what, "idlechild")) {
+		char b = 0;
+		if (read(0, &b, 1) == 1) write(1, &b, 1);
+		return 0;
+	}
 	if (!strcmp(what, "oomchild")) {
 		/* Memory from malloc, a MiB at a time and every byte written, until malloc
 		 * says there is none. What it gave must be there: a fault here ends the
@@ -1744,12 +1849,41 @@ int main(int argc, char **argv)
 		pid_t kids[4];
 		int ok = 1, status[4] = {0};
 		char name[2] = "a";
-		for (int i = 0; i < 4; i++, name[0]++) kids[i] = start("oomchild", name, -1, -1);
+		/* (A child whose start is refused for want of memory is as right as one that
+		 * gets NULL from malloc: the ones before it may have the budget already. It
+		 * happens about once in twenty runs, when the first is quick. The first two
+		 * must start.) */
+		int unstarted = 0, refused = 0;
+		for (int i = 0; i < 4; i++, name[0]++) {
+			kids[i] = start("oomchild", name, -1, -1);
+			if (kids[i] <= 0) {
+				if (!unstarted) unstarted = errno;
+				refused += i >= 2 && (errno == EAGAIN || errno == ENOMEM);
+			}
+		}
 		for (int i = 0; i < 4; i++) {
-			int waited = kids[i] > 0 && waitpid(kids[i], &status[i], 0) == kids[i];
+			if (kids[i] <= 0) continue;
+			int waited = waitpid(kids[i], &status[i], 0) == kids[i];
 			ok = ok && waited && WIFEXITED(status[i]) && WEXITSTATUS(status[i]) == 0;
 		}
-		step("four children use the budget up at once: malloc gives each NULL, none faults, and memory comes back", ok, "status %#x %#x %#x %#x", status[0], status[1], status[2], status[3]);
+		ok = ok && kids[0] > 0 && kids[1] > 0 && (kids[2] > 0) + (kids[3] > 0) + refused == 2;
+		step("four children use the budget up at once: malloc gives each NULL (or its start is refused), none faults, and memory comes back", ok, "status %#x %#x %#x %#x, %d refused at the start (errno %d)", status[0], status[1], status[2], status[3], refused, unstarted);
+		/* A thread whose stack cannot grow: its whole process ends, and nothing else. */
+		{
+			int in[2], out[2], st = 0, ist = 0;
+			int piped = pipe(in) == 0 && pipe(out) == 0;
+			pid_t idle = piped ? start("idlechild", "", in[0], out[1]) : -1;
+			pid_t deep = start("stackchild", "", -1, -1);
+			int waited = deep > 0 && waitpid(deep, &st, 0) == deep;
+			char b = 0;
+			int answered = idle > 0 && write(in[1], "x", 1) == 1 && read(out[0], &b, 1) == 1 && b == 'x';
+			int idled = idle > 0 && waitpid(idle, &ist, 0) == idle && WIFEXITED(ist) && WEXITSTATUS(ist) == 0;
+			char *again = malloc(32 << 20);
+			if (again) memset(again, 1, 32 << 20);
+			step("a thread whose stack cannot grow for want of memory ends its whole process, by SIGKILL to its parent; a sibling process goes on and the memory comes back",
+			     waited && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && answered && idled && again != NULL, "status %#x, sibling answered %d and ended well %d, 32 MiB again %d", st, answered, idled, again != NULL);
+			free(again);
+		}
 		/* A mapping that asks for its memory at once is refused whole, not half given. */
 		void *m = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
 		int e = errno;
