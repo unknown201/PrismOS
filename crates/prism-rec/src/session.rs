@@ -182,7 +182,14 @@ impl Session {
                     at += used;
                 }
                 Ok(None) => break,
-                Err(_) => return Err(Failed(String::from("the camera sent what is neither RTSP nor a packet"))),
+                Err(_) => {
+                    // The first bytes, as hex and printable text (what the camera sent: a
+                    // reply's start or binary data, never the URL we were given).
+                    let head = &self.incoming[at..self.incoming.len().min(at + 24)];
+                    let hex: String = head.iter().map(|b| alloc::format!("{b:02x}")).collect();
+                    let text: String = head.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+                    return Err(Failed(alloc::format!("the camera sent what is neither RTSP nor a packet ({} bytes in, at {at}: {hex} {text:?})", self.incoming.len())));
+                }
             }
         }
         self.incoming.drain(..at);
