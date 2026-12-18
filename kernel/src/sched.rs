@@ -135,10 +135,36 @@ fn idle_loop() -> ! {
         // of halting (`frame::warm_some`).
         // ... and pushes queued serial output to the UART.
         if !crate::mm::frame::warm_some() && !crate::arch::x86_64::serial::drain() {
-            x86_64::instructions::hlt();
+            idle_halt();
         }
     }
 }
+
+/// Halt until an interrupt. A CPU other than the first sleeps with its tick slowed to
+/// its next timer's deadline, at most `apic::IDLE_TICK_MAX_US` (`apic::sleep_tick`).
+fn idle_halt() {
+    use crate::arch::x86_64::{apic, tsc};
+    use x86_64::instructions::interrupts;
+    if !SLOW_IDLE_TICK || crate::cpu::current() == 0 {
+        x86_64::instructions::hlt();
+        return;
+    }
+    interrupts::disable();
+    let now = tsc::uptime_us();
+    let wait = crate::timer::next_deadline().saturating_sub(now).min(apic::IDLE_TICK_MAX_US);
+    // Nothing gained below two ticks: the periodic tick (back, if a one-shot that has
+    // fired left this CPU with none).
+    if wait >= 2_000 {
+        apic::sleep_tick(now, wait);
+    } else {
+        apic::resume_tick();
+    }
+    // sti;hlt: an interrupt pending from before the sti wakes the halt at once.
+    interrupts::enable_and_hlt();
+}
+
+/// Off: every CPU keeps its 1 ms tick when idle (an A/B switch).
+const SLOW_IDLE_TICK: bool = true;
 
 pub fn init() {
     SCHED.assign_owners();
@@ -682,6 +708,8 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
         IDLE_CPUS.fetch_or(bit, Ordering::AcqRel);
     } else {
         IDLE_CPUS.fetch_and(!bit, Ordering::AcqRel);
+        // Leaving idle: its tick again, if the idle loop had slowed it.
+        crate::arch::x86_64::apic::resume_tick();
     }
     if next.process.is_none() {
         // Going idle: look for work elsewhere at once rather than at the next tick.

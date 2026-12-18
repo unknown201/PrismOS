@@ -47,6 +47,12 @@ pub fn set(ntf: Arc<Notification>, ms: u64, bits: u64) -> bool {
     true
 }
 
+/// The soonest deadline (uptime us) of this CPU's timers, `u64::MAX` for none. With
+/// interrupts off (the list is also the timer interrupt's).
+pub fn next_deadline() -> u64 {
+    TIMERS.borrow().iter().map(|x| x.deadline).min().unwrap_or(u64::MAX)
+}
+
 /// Timers pending on this CPU (a test's measure).
 #[allow(dead_code)]
 pub fn pending() -> usize {

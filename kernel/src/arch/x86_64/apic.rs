@@ -233,6 +233,51 @@ pub fn end_of_interrupt() {
 }
 
 
+/// Idle CPUs other than the first slow their tick: the longest an idle CPU sleeps
+/// between timer interrupts. Ticks on an idle CPU do nothing but look for work, and at
+/// 1,000 a second on each of 8 CPUs they were half of a quiet Frigate node's interrupts,
+/// each a VM exit. The first CPU keeps its tick: futex timeouts are checked there.
+pub const IDLE_TICK_MAX_US: u64 = 10_000;
+
+/// CPUs whose timer is one-shot for an idle sleep (bit per CPU).
+static SLOW: AtomicU64 = AtomicU64::new(0);
+/// When each CPU's one-shot is due (uptime us), while its bit is in `SLOW`.
+static SLOW_DUE: [AtomicU64; crate::cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::cpu::MAX_CPUS];
+
+/// Interrupts are off, on an idle CPU. Its next timer interrupt comes once, by `due`
+/// (uptime us, `us` from `now`), instead of every tick; `resume_tick` (when it leaves idle)
+/// undoes it. A one-shot still armed for no later than `due` is kept: an idle CPU woken
+/// by an interrupt that gave it nothing to run sleeps again without touching the APIC
+/// (each write is a VM exit).
+pub fn sleep_tick(now: u64, us: u64) {
+    let me = crate::cpu::current() as usize;
+    let due = now + us;
+    let armed = SLOW_DUE[me].load(Ordering::Relaxed);
+    if SLOW.load(Ordering::Relaxed) & (1 << me) != 0 {
+        if armed > now && armed <= due {
+            return;
+        }
+    } else {
+        SLOW.fetch_or(1 << me, Ordering::Relaxed);
+        lapic_write(LAPIC_LVT_TIMER, VECTOR_TIMER as u32);
+    }
+    let per_tick = PER_TICK.load(Ordering::Relaxed) as u64;
+    let count = (per_tick * us / (1_000_000 / TICK_HZ)).clamp(1, u32::MAX as u64) as u32;
+    SLOW_DUE[me].store(due, Ordering::Relaxed);
+    lapic_write(LAPIC_TIMER_INIT, count);
+}
+
+/// A CPU leaves idle: if the idle loop had slowed its tick, the periodic tick again (the
+/// thread it runs needs its slices).
+pub fn resume_tick() {
+    let bit = 1 << crate::cpu::current();
+    if SLOW.load(Ordering::Relaxed) & bit != 0 {
+        SLOW.fetch_and(!bit, Ordering::Relaxed);
+        lapic_write(LAPIC_LVT_TIMER, TIMER_PERIODIC | VECTOR_TIMER as u32);
+        lapic_write(LAPIC_TIMER_INIT, PER_TICK.load(Ordering::Relaxed));
+    }
+}
+
 pub fn on_timer_tick() {
     if crate::cpu::current() == 0 {
         TICKS.fetch_add(1, Ordering::Relaxed);
