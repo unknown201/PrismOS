@@ -882,6 +882,41 @@ pub mod link {
     pub const SEG_CREATE: u64 = 1;
     pub const SEG_EXCLUSIVE: u64 = 2;
     pub const SEG_MAX: usize = 256;
+    /// A System V semaphore set: a one-page segment that starts with this (the C library
+    /// keeps it; procd reads it when a process ends, to give back what the process took
+    /// with `SEM_UNDO` and to free the lock if it died holding it). procd goes by the
+    /// magic word alone: a page that only looks like a set is changed within itself.
+    #[repr(C)]
+    pub struct SemSet {
+        pub magic: core::sync::atomic::AtomicU32,
+        /// 0, or the process that holds the set for a moment (procd's id of it; 1 for procd).
+        pub lock: core::sync::atomic::AtomicU32,
+        /// Bumped at every change: what a waiting `semop` sleeps on.
+        pub changes: core::sync::atomic::AtomicU32,
+        /// How many semaphores (0: not set up yet).
+        pub count: core::sync::atomic::AtomicU32,
+        pub removed: core::sync::atomic::AtomicU32,
+        pub mode: core::sync::atomic::AtomicU32,
+        /// When it was made, and when `semop` last changed it (seconds).
+        pub made: core::sync::atomic::AtomicU64,
+        pub changed_at: core::sync::atomic::AtomicU64,
+        pub values: [core::sync::atomic::AtomicU32; SEMS_MAX],
+        /// Who changed each last.
+        pub pids: [core::sync::atomic::AtomicU32; SEMS_MAX],
+        pub undo: [SemUndo; SEM_UNDOS],
+    }
+    /// What a process's end adds to a semaphore (`SEM_UNDO`). `pid` 0: free.
+    #[repr(C)]
+    pub struct SemUndo {
+        pub pid: core::sync::atomic::AtomicU32,
+        pub sem: core::sync::atomic::AtomicU16,
+        pub adjust: core::sync::atomic::AtomicI16,
+    }
+    pub const SEM_MAGIC: u32 = 0x5356_534d;
+    pub const SEMS_MAX: usize = 250;
+    pub const SEM_UNDOS: usize = 128;
+    pub const SEM_VALUE_MAX: i64 = 32767;
+    const _: () = assert!(core::mem::size_of::<SemSet>() <= 4096);
     /// `execve` for a process that is not its tree's first: as `SPAWN` (no detached
     /// flag), and the new process takes the caller's place: its parent, its children, its
     /// process group and session, and the id its parent knows it by (`WAIT` reports that

@@ -353,6 +353,41 @@ static void forks(void)
 	unlink(un.sun_path);
 	}
 
+	{
+		/* SEM_UNDO: what a process took is given back when it ends, however it ends. */
+		int set = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600), up[2], st1 = 0, st2 = 0;
+		int made = set >= 0 && semctl(set, 0, SETVAL, 1) == 0 && semctl(set, 1, SETVAL, 0) == 0 && pipe(up) == 0;
+		pid_t held = fork();
+		if (held == 0) {
+			struct sembuf take[2] = { { 0, -1, SEM_UNDO }, { 1, 3, SEM_UNDO } };
+			char c = semop(set, take, 2) == 0 ? 'h' : 'n';
+			if (write(up[1], &c, 1) != 1) _exit(9);
+			for (;;) pause();
+		}
+		char c = 0;
+		int holding = held > 0 && read(up[0], &c, 1) == 1 && c == 'h';
+		int taken = semctl(set, 0, GETVAL), given = semctl(set, 1, GETVAL);
+		struct sembuf want = { 0, -1, IPC_NOWAIT };
+		int busy = semop(set, &want, 1) == -1 && errno == EAGAIN;
+		kill(held, SIGKILL);
+		waitpid(held, &st1, 0);
+		int back0 = semctl(set, 0, GETVAL), back1 = semctl(set, 1, GETVAL);
+		/* One that gives back itself has nothing left to undo. */
+		pid_t clean = fork();
+		if (clean == 0) {
+			struct sembuf down = { 0, -1, SEM_UNDO }, upb = { 0, 1, SEM_UNDO };
+			_exit(semop(set, &down, 1) == 0 && semop(set, &upb, 1) == 0 ? 0 : 1);
+		}
+		waitpid(clean, &st2, 0);
+		int after = semctl(set, 0, GETVAL);
+		int free_now = semop(set, &want, 1) == 0;
+		semctl(set, 0, IPC_RMID);
+		close(up[0]);
+		close(up[1]);
+		step("SEM_UNDO: a killed child's semaphore is given back, and what it added is taken back; a child that released its own leaves it as it was", made && holding && taken == 0 && given == 3 && busy && WIFSIGNALED(st1) && back0 == 1 && back1 == 0 && WIFEXITED(st2) && WEXITSTATUS(st2) == 0 && after == 1 && free_now,
+		     "made %d, held %d (values %d %d, busy %d), after the kill %d %d, after a clean child %d (status %#x), taken %d", made, holding, taken, given, busy, back0, back1, after, st2, free_now);
+	}
+
 	/* Left behind on purpose: a child in a session of its own that ignores SIGTERM. The
 	 * tree still ends with its first process (procd's log shows it ended). */
 	if (fork() == 0) {
