@@ -174,10 +174,12 @@ struct Listener {
     id: u64,
     badge: u64,
     path: String,
-    pid: u64,
+    /// The processes that have it open: its maker, and forked children (`UNIX_JOIN`).
+    holders: Vec<u64>,
     listening: bool,
-    /// Connections nobody accepted yet: (the pipe the listener reads, the one it writes).
-    waiting: Vec<(u64, u64)>,
+    /// Connections nobody accepted yet: (the pipe the listener reads, the one it writes,
+    /// the holder that holds those ends until one of them accepts).
+    waiting: Vec<(u64, u64, u64)>,
 }
 
 /// An installed shared object some process has open (`link::LIB_OPEN`): the file in a
@@ -332,9 +334,31 @@ impl Links {
     /// A listener is closed: its name is free, and what waited at it ends.
     fn close_listener(&mut self, at: usize) {
         let listener = self.listeners.swap_remove(at);
-        for (reads, writes) in listener.waiting {
-            self.close_ends(reads, listener.pid, link::END_READ);
-            self.close_ends(writes, listener.pid, link::END_WRITE);
+        for (reads, writes, by) in listener.waiting {
+            self.close_ends(reads, by, link::END_READ);
+            self.close_ends(writes, by, link::END_WRITE);
+        }
+    }
+
+    /// `pid` has listener `at` open no more (`gone`: it ended, and its holds of pipes go
+    /// with it elsewhere). The last one closes it; otherwise the connections it held
+    /// for the listener are another holder's to keep.
+    fn leave_listener(&mut self, at: usize, pid: u64, gone: bool) {
+        self.listeners[at].holders.retain(|h| *h != pid);
+        let Some(&next) = self.listeners[at].holders.first() else {
+            return self.close_listener(at);
+        };
+        let moved: Vec<(u64, u64)> = self.listeners[at].waiting.iter_mut().filter(|w| w.2 == pid).map(|w| {
+            w.2 = next;
+            (w.0, w.1)
+        }).collect();
+        for (reads, writes) in moved {
+            for (id, end) in [(reads, link::END_READ), (writes, link::END_WRITE)] {
+                self.hold(id, next, end);
+                if !gone {
+                    self.close_ends(id, pid, end);
+                }
+            }
         }
     }
 }
@@ -495,8 +519,8 @@ pub fn gone(pid: u64, net: bool) {
         }
         !m.holders.is_empty()
     });
-    while let Some(at) = l.listeners.iter().position(|x| x.pid == pid) {
-        l.close_listener(at);
+    while let Some(at) = l.listeners.iter().position(|x| x.holders.contains(&pid)) {
+        l.leave_listener(at, pid, true);
     }
     l.libraries.retain_mut(|lib| {
         lib.holders.retain(|p| *p != pid);
@@ -1161,7 +1185,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         } else {
                             let id = l.next_id;
                             l.next_id += 1;
-                            l.listeners.push(Listener { id, badge: space, path, pid: caller, listening: false, waiting: Vec::new() });
+                            l.listeners.push(Listener { id, badge: space, path, holders: alloc::vec![caller], listening: false, waiting: Vec::new() });
                             ipc::Message::new(0).word(id)
                         }
                     }
@@ -1170,7 +1194,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
             }
             link::UNIX_LISTEN => {
                 let mut l = LINKS.lock();
-                match l.listeners.iter_mut().find(|x| x.id == words[0] && x.pid == caller) {
+                match l.listeners.iter_mut().find(|x| x.id == words[0] && x.holders.contains(&caller)) {
                     Some(x) => {
                         x.listening = true;
                         ipc::Message::new(0)
@@ -1186,14 +1210,16 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 // Both pipes are the caller's, with the ends it hands over.
                 let holds = |l: &Links, id: u64, end: u64| l.pipes.iter().find(|p| p.id == id).and_then(|p| p.holders.iter().find(|(p, _)| *p == caller)).is_some_and(|(_, e)| e & end != 0);
                 let mine = reads != writes && holds(&l, reads, link::END_WRITE) && holds(&l, writes, link::END_READ);
-                let at = l.listeners.iter().position(|x| Some(x.badge) == badge && x.path == path && x.listening && x.pid != caller && x.waiting.len() < link::UNIX_BACKLOG);
+                // (Held, until one accepts, by a holder that is not the caller.)
+                let at = l.listeners.iter().position(|x| Some(x.badge) == badge && x.path == path && x.listening && x.holders.iter().any(|h| *h != caller) && x.waiting.len() < link::UNIX_BACKLOG);
                 match at {
                     _ if !mine => error(EINVAL),
                     None => error(ECONNREFUSED),
                     Some(at) => {
-                        let pid = l.listeners[at].pid;
+                        let pid = l.listeners[at].holders.iter().copied().find(|h| *h != caller).unwrap_or(0);
+                        let holders = l.listeners[at].holders.clone();
                         // The listener writes what the caller reads, and reads what it writes.
-                        l.listeners[at].waiting.push((writes, reads));
+                        l.listeners[at].waiting.push((writes, reads, pid));
                         let Links { procs, pipes, .. } = &mut *l;
                         for (id, end) in [(reads, link::END_WRITE), (writes, link::END_READ)] {
                             if let Some(pipe) = pipes.iter_mut().find(|p| p.id == id) {
@@ -1201,7 +1227,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                                 pipe.recount(procs, caller);
                             }
                         }
-                        if let Some(p) = procs.iter().find(|p| p.pid == pid && p.running) {
+                        for p in procs.iter().filter(|p| holders.contains(&p.pid) && p.running) {
                             let _ = ipc::signal(p.ntf, link::NTF_UNIX);
                         }
                         ipc::Message::new(0)
@@ -1210,9 +1236,16 @@ pub extern "C" fn serve(_arg: u64) -> ! {
             }
             link::UNIX_ACCEPT => {
                 let mut l = LINKS.lock();
-                let next = l.listeners.iter_mut().find(|x| x.id == words[0] && x.pid == caller).map(|x| if x.waiting.is_empty() { None } else { Some(x.waiting.remove(0)) });
+                let next = l.listeners.iter_mut().find(|x| x.id == words[0] && x.holders.contains(&caller)).map(|x| if x.waiting.is_empty() { None } else { Some(x.waiting.remove(0)) });
                 match next {
-                    Some(Some((reads, writes))) => {
+                    Some(Some((reads, writes, by))) => {
+                        // Another holder kept the ends: they are the accepting one's now.
+                        if by != caller {
+                            for (id, end) in [(reads, link::END_READ), (writes, link::END_WRITE)] {
+                                l.hold(id, caller, end);
+                                l.close_ends(id, by, end);
+                            }
+                        }
                         let frame = |id: u64| l.pipes.iter().find(|p| p.id == id).map(|p| p.frame);
                         match (frame(reads), frame(writes)) {
                             (Some(a), Some(b)) => ipc::Message::new(0).word(reads).word(writes).cap(a).cap(b),
@@ -1312,10 +1345,24 @@ pub extern "C" fn serve(_arg: u64) -> ! {
             }
             link::UNIX_CLOSE => {
                 let mut l = LINKS.lock();
-                if let Some(at) = l.listeners.iter().position(|x| x.id == words[0] && x.pid == caller) {
-                    l.close_listener(at);
+                if let Some(at) = l.listeners.iter().position(|x| x.id == words[0] && x.holders.contains(&caller)) {
+                    l.leave_listener(at, caller, false);
                 }
                 ipc::Message::new(0)
+            }
+            link::UNIX_JOIN => {
+                let mut l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                let Links { procs, listeners, .. } = &mut *l;
+                match listeners.iter_mut().find(|x| x.id == words[0]) {
+                    Some(x) if tree != 0 && x.holders.iter().any(|h| procs.iter().any(|p| p.pid == *h && p.running && p.tree() == tree)) => {
+                        if !x.holders.contains(&caller) {
+                            x.holders.push(caller);
+                        }
+                        ipc::Message::new(0).word(x.listening as u64)
+                    }
+                    _ => error(EINVAL),
+                }
             }
             _ => error(EINVAL),
         };

@@ -621,6 +621,28 @@ impl Timer {
 }
 
 impl Obj {
+    /// In a forked child: a thing like its parent's `self` (as the child's copy of the
+    /// parent's memory shows it), for the kinds that are a process's own: an eventfd with
+    /// the same count, a timerfd armed the same. They are copies: what one process does
+    /// to its own the other does not see.
+    pub(crate) fn again(&self) -> Option<Obj> {
+        match self {
+            Obj::Event(e) => {
+                // SAFETY: a copy of memory nobody else in this process uses; a lock it
+                // shows held was held by a thread of the parent.
+                unsafe { e.count.force_unlock() };
+                Some(Obj::event(*e.count.lock()))
+            }
+            Obj::Timer(t) => {
+                // SAFETY: as above.
+                unsafe { t.st.force_unlock() };
+                Some(Obj::Timer(Arc::new(Timer { st: Mutex::new(*t.st.lock()), realtime: t.realtime, wake: Wake::new() })))
+            }
+            Obj::Listener(l) => crate::unix::again(l).map(Obj::Listener),
+            _ => None,
+        }
+    }
+
     pub fn event(initial: u64) -> Obj {
         Obj::Event(Arc::new(Event { count: Mutex::new(initial), wake: Wake::new() }))
     }

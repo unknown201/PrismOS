@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ipc.h>
 #include <sys/sem.h>
@@ -307,6 +308,49 @@ static void forks(void)
 	waitpid(g2, &gs2, 0);
 	int none = kill(-g1, 0) == -1 && errno == ESRCH;
 	step("process groups and sessions: setsid in a child, two children in one group ended by one kill(-group), which then is nobody", lead && WIFEXITED(sidst) && WEXITSTATUS(sidst) == 0 && grouped && nogroup && sent && WIFSIGNALED(gs1) && WTERMSIG(gs1) == SIGTERM && WIFSIGNALED(gs2) && WTERMSIG(gs2) == SIGTERM && none, "leader %d, setsid child %#x, grouped %d, refused %d, sent %d, statuses %#x %#x, gone %d", lead, sidst, grouped, nogroup, sent, gs1, gs2, none);
+
+	{
+	/* Descriptors that are a process's own or a service's: the child has an eventfd
+	 * with the parent's count, an epoll instance watching what the parent's watched, the
+	 * parent's connected datagram socket, and its named listener, on which it accepts. */
+	int ev = eventfd(3, EFD_NONBLOCK), eq = epoll_create1(0), wp[2];
+	pipe(wp);
+	struct epoll_event ee = { .events = EPOLLIN, .data.u64 = 77 };
+	int added = epoll_ctl(eq, EPOLL_CTL_ADD, wp[0], &ee) == 0;
+	struct sockaddr_in da = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t dl = sizeof da;
+	int dr = socket(AF_INET, SOCK_DGRAM, 0), dsend = socket(AF_INET, SOCK_DGRAM, 0);
+	int dgram = bind(dr, (struct sockaddr *)&da, sizeof da) == 0 && getsockname(dr, (struct sockaddr *)&da, &dl) == 0 && connect(dsend, (struct sockaddr *)&da, sizeof da) == 0;
+	struct sockaddr_un un = { .sun_family = AF_UNIX, .sun_path = "/tmp/c-fork-check.sock" };
+	unlink(un.sun_path);
+	int ul = socket(AF_UNIX, SOCK_STREAM, 0);
+	int named = bind(ul, (struct sockaddr *)&un, sizeof un) == 0 && listen(ul, 4) == 0;
+	pid_t dk = fork();
+	if (dk == 0) {
+		uint64_t v = 0;
+		struct epoll_event got = {0};
+		char in[8] = "";
+		if (read(ev, &v, 8) != 8 || v != 3) _exit(1);
+		if (write(wp[1], "x", 1) != 1 || epoll_wait(eq, &got, 1, 2000) != 1 || got.data.u64 != 77) _exit(2);
+		if (send(dsend, "dgram", 5, 0) != 5) _exit(3);
+		int c = accept(ul, NULL, NULL);
+		if (c < 0 || read(c, in, 4) != 4 || memcmp(in, "unix", 4) || write(c, "ok", 2) != 2) _exit(4);
+		_exit(0);
+	}
+	struct timeval dtv = { 5, 0 };
+	setsockopt(dr, SOL_SOCKET, SO_RCVTIMEO, &dtv, sizeof dtv);
+	char dg[8] = "", back[4] = "";
+	ssize_t dn = recv(dr, dg, sizeof dg, 0);
+	int uc = socket(AF_UNIX, SOCK_STREAM, 0);
+	int conn = connect(uc, (struct sockaddr *)&un, sizeof un) == 0 && write(uc, "unix", 4) == 4 && read(uc, back, 2) == 2 && !memcmp(back, "ok", 2);
+	uint64_t mine = 0;
+	int own = read(ev, &mine, 8) == 8 && mine == 3;
+	int dst = 0;
+	waitpid(dk, &dst, 0);
+	step("a forked child has the parent's eventfd count, epoll registrations, connected datagram socket and named listener", added && dgram && named && dk > 0 && dn == 5 && !memcmp(dg, "dgram", 5) && conn && own && WIFEXITED(dst) && WEXITSTATUS(dst) == 0, "set up %d %d %d, datagram %zd, unix %d, parent's eventfd %d, child status %#x", added, dgram, named, dn, conn, own, dst);
+	close(ev); close(eq); close(wp[0]); close(wp[1]); close(dr); close(dsend); close(ul); close(uc);
+	unlink(un.sun_path);
+	}
 
 	/* Left behind on purpose: a child in a session of its own that ignores SIGTERM. The
 	 * tree still ends with its first process (procd's log shows it ended). */

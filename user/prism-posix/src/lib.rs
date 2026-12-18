@@ -350,8 +350,9 @@ pub(crate) fn after_fork(index: u64, arena: bool) {
     let mut guard = STATE.lock();
     let mut mm = match guard.take() {
         Some(State { files, mm }) => {
-            // (Not dropped: closing them would close the parent's.)
-            core::mem::forget(files);
+            // (Never dropped: closing them would close the parent's. The start block
+            // names the ones the child makes again from them.)
+            proc::keep_old(files);
             mm
         }
         None => mm::Map::new(),

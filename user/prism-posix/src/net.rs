@@ -931,6 +931,39 @@ impl Epoll {
     }
 }
 
+/// In a forked child: what its parent's socket-like thing `old` (as the child's copy of
+/// the parent's memory shows it) is here, for the kinds a start block does not describe.
+/// An epoll instance comes back empty (`epoll_refill` after the other descriptors exist).
+pub(crate) fn again(old: &Sock) -> Option<Sock> {
+    match old {
+        Sock::Local(obj) => obj.again().map(Sock::Local),
+        Sock::Unix(None) => Some(Sock::Unix(None)),
+        Sock::Unix(Some(l)) => crate::unix::again(l).map(|l| Sock::Unix(Some(l))),
+        Sock::Epoll(_) => ipc::notification_create().ok().map(|ntf| Sock::Epoll(Arc::new(Epoll::new(ntf)))),
+        _ => None,
+    }
+}
+
+/// In a forked child: the instance `new` watches what its parent's instance `old`
+/// watched, of the descriptors the child has (`files`), with the same events and data.
+/// A copy from here on: the two do not see each other's `epoll_ctl`.
+pub(crate) fn epoll_refill(new: &Arc<Mutex<Desc>>, old: &Arc<Mutex<Desc>>, files: &crate::fs::Files) {
+    // SAFETY: `old` is a copy of the parent's memory that nothing else here uses; a lock
+    // it shows held was held by a thread of the parent.
+    unsafe { old.force_unlock() };
+    let (Kind::Net(Sock::Epoll(ep)), Kind::Net(Sock::Epoll(was))) = (&new.lock().kind, &old.lock().kind) else { return };
+    let (ep, was) = (ep.clone(), was.clone());
+    // SAFETY: as above.
+    unsafe { was.inner.force_unlock() };
+    let items: Vec<(i64, u32, u64)> = was.inner.lock().items.iter().map(|(fd, i)| (*fd, i.events, i.data)).collect();
+    for (fd, events, data) in items {
+        let Ok(desc) = files.get(fd) else { continue };
+        if attach(&ep, fd, &desc, events, data).is_ok() {
+            desc.lock().epoll = Some(Arc::downgrade(&ep));
+        }
+    }
+}
+
 /// Make `fd` (open on `desc`) an item of the instance: what `EPOLL_CTL_ADD` does, and
 /// `rebind` again when a socket has become a listener or a connection.
 fn attach(ep: &Arc<Epoll>, fd: i64, desc: &Arc<Mutex<Desc>>, events: u32, data: u64) -> Result<(), i64> {
