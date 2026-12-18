@@ -837,6 +837,8 @@ def main():
                 cases.append(('run python-probe -S -B /bench/sendfile.py', b'sendfile-check: OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK; flock and prctl OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
+                # Frigate's restart button signals pid 1 (Docker's init): our first process.
+                cases.append(('run python-probe -S -B /pid1.py', b'python-probe: kill(1) reaches the first process OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
                 cases.append(('run loopback-check-a', b'python-probe: localhost TCP exchange OK a'))
                 cases.append(('run loopback-check-b', b'python-probe: localhost TCP exchange OK b'))

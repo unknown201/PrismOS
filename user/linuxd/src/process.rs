@@ -500,6 +500,18 @@ fn kill(st: &mut State, slot: usize, ti: usize, pid: i64, sig: u64) -> Action {
     // in a long call held every Linux syscall behind this scan); only a process-group
     // match reads the (changeable) group under each task's lock.
     let (my_pid, my_owner) = { let c = st.at(slot).unwrap(); (c.pid, c.owner) };
+    // pid 1 is the container's init under Docker: Frigate's restart button signals it to
+    // be started again ("Error restarting Frigate: process PID not found (pid=1)" here).
+    // With no pid 1 of our own, the signal goes to the program's first process (the one
+    // whose parent is none of the program's), the workload's supervisor.
+    let pid = if pid == 1 && !(0..st.tasks.len()).any(|i| st.at(i).is_some_and(|c| c.pid == 1)) {
+        let mine: Vec<(u32, u32)> = (0..st.tasks.len())
+            .filter_map(|i| st.at(i).filter(|c| c.owner == my_owner).map(|c| (c.pid, c.ppid.load(core::sync::atomic::Ordering::Relaxed))))
+            .collect();
+        mine.iter().filter(|(_, pp)| !mine.iter().any(|(p, _)| p == pp)).map(|(p, _)| *p as i64).min().unwrap_or(pid)
+    } else {
+        pid
+    };
     let my_pgid = if pid <= 0 && pid != -1 { st.at(slot).unwrap().lock().pgid } else { 0 };
     let matched: Vec<usize> = (0..st.tasks.len())
         .filter(|&i| {

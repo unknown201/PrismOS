@@ -244,7 +244,10 @@ fn attack(pid: u64, pgid: u64, separate: bool) -> ! {
         // number: every pid but our own is ESRCH, and kill(-1) finds nobody.
         let me = call(SYS_GETPID, 0, 0, 0) as u64;
         let mut reached = 0i64;
-        for p in 1..1000u64 {
+        // pid 1 is this program's own first process (what Docker's init is to Frigate's
+        // restart button), here ourselves: never another instance's.
+        expect(b"separate: kill(1, 0) reaches our own first process", call(SYS_KILL, 1, 0, 0), &[0], &mut failed);
+        for p in 2..1000u64 {
             if p != me && call(SYS_KILL, p, 0, 0) != ESRCH {
                 reached = p as i64;
             }
