@@ -403,16 +403,17 @@ int main(int argc, char **argv)
 		close(out[0]);
 		status = finish(pid);
 		sscanf(line, "%d %d", &d, &p);
-		/* Both go on after the process that started them. The detached one can be
-		 * reached from here, its parent being gone; the plain one is nobody's. */
+		/* Both go on after the process that started them, and both can be reached
+		 * from here, being of this tree (since 2026-12-18 any running process of a
+		 * tree; before, only the detached one). */
 		int there = d > 0 && kill(d, 0) == 0;
-		int plain = p > 0 && kill(p, 0) == -1 && errno == ESRCH;
+		int plain = p > 0 && kill(p, 0) == 0 && kill(p, SIGTERM) == 0;
 		int sent = d > 0 && kill(d, SIGTERM) == 0, left = 0;
 		for (int i = 0; i < 200 && !left; i++) {
 			left = kill(d, 0) == -1 && errno == ESRCH;
 			if (!left) usleep(10000);
 		}
-		step("a detached child goes on after its parent and takes a signal from another process of its tree; a plain grandchild takes none", pid > 0 && WIFEXITED(status) && there && plain && sent && left, "ids %d %d, status %#x, there %d, plain %d, sent %d, left %d", d, p, status, there, plain, sent, left);
+		step("a detached child goes on after its parent and takes a signal from another process of its tree; a plain grandchild can be signalled too", pid > 0 && WIFEXITED(status) && there && plain && sent && left, "ids %d %d, status %#x, there %d, plain %d, sent %d, left %d", d, p, status, there, plain, sent, left);
 		/* (The plain one ends with this program: a tree ends with its first process,
 		 * and so would the detached one have.) */
 		posix_spawnattr_t at;
@@ -435,7 +436,12 @@ int main(int argc, char **argv)
 		step("a child whose manifest asks for write-execute memory gets none from a parent without the grant", wx > 0 && WIFEXITED(refused) && WEXITSTATUS(refused) == 0, "%#x", refused);
 		pid_t none = start(NULL, "no-such-program", (char *[]){ "x", NULL }, environ);
 		int e = errno;
-		step("a program that is not installed: ENOENT; fork: ENOSYS", none == -1 && e == ENOENT && fork() == -1 && errno == ENOSYS, "%d %d", e, errno);
+		/* (fork was ENOSYS until 2026-12-18; `run c-fork-check` is its own check.) */
+		pid_t f = fork();
+		if (f == 0) _exit(5);
+		int fs = 0;
+		pid_t fw = f > 0 ? waitpid(f, &fs, 0) : -1;
+		step("a program that is not installed: ENOENT; fork: a child whose status comes back", none == -1 && e == ENOENT && f > 0 && fw == f && WIFEXITED(fs) && WEXITSTATUS(fs) == 5, "%d, fork %d status %#x", e, (int)f, fs);
 	}
 
 	/* 100 children, one after another. */
