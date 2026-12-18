@@ -711,7 +711,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 let there = l.segments.iter().find(|s| key != 0 && s.tree == tree && s.key == key).map(|s| (s.id, s.pages));
                 match (there, caps.first()) {
                     _ if tree == 0 => error(ESRCH),
-                    (Some(_), _) if flags & link::SEG_CREATE != 0 && flags & link::SEG_EXCLUSIVE != 0 => error(EEXIST),
+                    (Some(_), _) if flags & link::SEG_CREATE != 0 && flags & link::SEG_EXCLUSIVE != 0 => error(17),
                     // (A segment that is there is at least as large as what is asked for.)
                     (Some((_, has)), _) if pages > has => error(EINVAL),
                     (Some((id, has)), _) => ipc::Message::new(0).word(id).word(has).word(0),

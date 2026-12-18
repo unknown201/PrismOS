@@ -23,6 +23,9 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/ipc.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -181,7 +184,7 @@ static void forks(void)
 		}
 	}
 	int served[2] = {0, 0}, bad = 0;
-	for (int n = 0; listening && n < 8; n++) {
+	for (int n = 0; listening && w[0] > 0 && w[1] > 0 && n < 8; n++) {
 		int c = socket(AF_INET, SOCK_STREAM, 0);
 		char id = 0;
 		if (connect(c, (struct sockaddr *)&at, sizeof at) || read(c, &id, 1) != 1 || (id != 'a' && id != 'b')) bad++;
@@ -195,6 +198,41 @@ static void forks(void)
 	}
 	close(l);
 	step("a server forks two workers that accept on its listening socket and count in shared memory", listening && bad == 0 && served[0] == 4 && served[1] == 4 && ended == 2 && count != MAP_FAILED && *count == 8, "listening %d, served %d and %d, %d failed, %d workers ended well, shared count %d", listening, served[0], served[1], bad, ended, count != MAP_FAILED ? *count : -1);
+
+	/* System V: a segment and a semaphore by key; a forked child attaches the segment
+	 * and both sides take turns under the semaphore. */
+	int shm = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), again = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), eexist = errno;
+	int sem = semget(0x5eed, 1, IPC_CREAT | 0600);
+	long *sv = shm >= 0 ? shmat(shm, NULL, 0) : (void *)-1;
+	struct sembuf down = { 0, -1, 0 }, up = { 0, 1, 0 }, try = { 0, -1, IPC_NOWAIT };
+	int empty = semop(sem, &try, 1) == -1 && errno == EAGAIN;
+	int set1 = semctl(sem, 0, SETVAL, 1) == 0 && semctl(sem, 0, GETVAL) == 1;
+	pid_t sk = (sv != (void *)-1 && sem >= 0) ? fork() : -1;
+	if (sk == 0) {
+		int id = shmget(0x5eed, 0, 0);
+		long *mine = id >= 0 ? shmat(id, NULL, 0) : (void *)-1;
+		if (mine == (void *)-1) _exit(1);
+		for (int i = 0; i < 2000; i++) {
+			if (semop(sem, &down, 1)) _exit(2);
+			long v = mine[0];
+			mine[0] = v + 1;
+			if (semop(sem, &up, 1)) _exit(3);
+		}
+		_exit(shmdt(mine) ? 4 : 0);
+	}
+	for (int i = 0; sk > 0 && i < 2000; i++) {
+		semop(sem, &down, 1);
+		long v = sv[0];
+		sv[0] = v + 1;
+		semop(sem, &up, 1);
+	}
+	int sst = 0;
+	int swaited = sk > 0 && waitpid(sk, &sst, 0) == sk && WIFEXITED(sst) && WEXITSTATUS(sst) == 0;
+	struct shmid_ds ds;
+	int stat = shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_segsz == 8192;
+	long total = sv != (void *)-1 ? sv[0] : -1;
+	int gone = shmctl(shm, IPC_RMID, NULL) == 0 && shmget(0x5eed, 0, 0) == -1 && errno == ENOENT && semctl(sem, 0, IPC_RMID) == 0;
+	step("System V: a segment and a semaphore by key, shared with a forked child; 4000 increments under the semaphore; removed", shm >= 0 && again == -1 && eexist == EEXIST && sem >= 0 && empty && set1 && swaited && total == 4000 && stat && gone, "shmget %d, semget %d, child status %#x, total %ld, stat %d, removed %d", shm, sem, sst, total, stat, gone);
 	free(heap);
 	munmap(map, 4 << 20);
 }

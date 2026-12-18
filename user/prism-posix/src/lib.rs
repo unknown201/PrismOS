@@ -26,6 +26,7 @@ pub mod proc;
 pub mod signal;
 mod random;
 mod stats;
+mod sysv;
 pub mod thread;
 mod tty;
 mod unix;
@@ -129,6 +130,14 @@ pub mod nr {
     pub const GETPID: i64 = 39;
     pub const DUP: i64 = 32;
     pub const DUP2: i64 = 33;
+    pub const SHMGET: i64 = 29;
+    pub const SHMAT: i64 = 30;
+    pub const SHMCTL: i64 = 31;
+    pub const SEMGET: i64 = 64;
+    pub const SEMOP: i64 = 65;
+    pub const SEMCTL: i64 = 66;
+    pub const SHMDT: i64 = 67;
+    pub const SEMTIMEDOP: i64 = 220;
     pub const FORK: i64 = 57;
     pub const VFORK: i64 = 58;
     pub const WAIT4: i64 = 61;
@@ -331,6 +340,7 @@ pub(crate) fn after_fork(index: u64, arena: bool) {
     tty::after_fork();
     app::after_fork();
     random::after_fork();
+    sysv::after_fork();
     let mut guard = STATE.lock();
     let mut mm = match guard.take() {
         Some(State { files, mm }) => {
@@ -701,6 +711,14 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         }
         // (`vfork` is `fork`: the child's memory is not copied until it is written anyway.)
         nr::FORK | nr::VFORK => fork::fork(),
+        nr::SHMGET => sysv::shmget(a, b, c),
+        nr::SHMAT => sysv::shmat(a, b, c),
+        nr::SHMDT => sysv::shmdt(a),
+        nr::SHMCTL => sysv::shmctl(a, b, c),
+        nr::SEMGET => sysv::semget(a, b, c),
+        nr::SEMOP => sysv::semop(a, b, c, 0),
+        nr::SEMTIMEDOP => sysv::semop(a, b, c, d),
+        nr::SEMCTL => sysv::semctl(a, b, c, d),
         nr::WAIT4 => proc::wait4(a, b, c, d),
         nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
         // The program itself (its process group is itself), or a child.

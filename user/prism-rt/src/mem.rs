@@ -544,8 +544,9 @@ pub mod heap {
 
     /// Hold the heap still, for `fork` to copy it (user/prism-posix/src/fork.rs).
     pub fn freeze() -> Frozen {
-        let mapped = MAPPED.lock();
+        // (In the order an allocation takes them: a size's list, then what backs it.)
         HEAP.0.freeze();
+        let mapped = MAPPED.lock();
         Frozen(HEAP.0.backing().0.lock(), mapped)
     }
 

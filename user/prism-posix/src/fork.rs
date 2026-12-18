@@ -227,12 +227,10 @@ extern "C" fn parent(fork: u64) -> i64 {
         let block = crate::proc::block_frame(&handed, &fds, nfd, [0; 3], crate::proc::BLOCK_FORK, &crate::proc::block_text(cwd.as_bytes()))?;
         crate::proc::watch();
         crate::proc::offer(&sockets);
-        let mut m = ipc::Message::new(link::FORK).word(handed.len() as u64);
-        for (id, ends) in &handed {
-            m = m.word(id | ends << 32);
-        }
         // (`handed`, `fds` and the rest stay as they are until procd has answered:
         // nothing is freed between the snapshot and the clone that the child would miss.)
+        // Shared mappings are the same memory in the child: procd keeps them for it.
+        crate::with(|st| st.mm.keep_segs())?;
         let arena = crate::with(|st| st.mm.arena());
         fork.arena = arena.is_some();
         let snap = match snapshot() {
@@ -253,6 +251,11 @@ extern "C" fn parent(fork: u64) -> i64 {
             None => None,
         };
         let top = CHILD_STACK.0.get() as u64 + STACK as u64 - 8;
+        // (Built last: a thread has one message buffer, and every request above used it.)
+        let mut m = ipc::Message::new(link::FORK).word(handed.len() as u64);
+        for (id, ends) in &handed {
+            m = m.word(id | ends << 32);
+        }
         m = m.word(child as *const () as usize as u64).word(top).word(fork as *mut Fork as u64).cap(block).cap(slots::ARG0).cap(snap);
         if let Some(c) = clone {
             m = m.cap(c);
