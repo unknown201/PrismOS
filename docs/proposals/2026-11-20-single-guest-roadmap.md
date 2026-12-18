@@ -524,11 +524,19 @@ They are three kinds of thing and want three homes, two of which exist already.
    no key (`tools/test_keyless.py`, `tools/test_cluster_setup.py`, both in QEMU). What it does not give is a
    machine that comes back by itself after a power cut, which the VM has today because
    Proxmox hands it the key. See the decision below.
-3. **Share credentials**: **in the store**, as system configuration (nodes with a machine
-   tag, which only the console may change and which the store encrypts with everything
-   else). procd reads them once the store is open, which is before any workload could
-   mount a share. fw_cfg stays as the source for a guest. They must not go in the host
-   record: it is plaintext.
+3. **Share credentials**: **in the host record, encrypted under the cluster secret**
+   (built 2026-12-17, branch `share-credentials-store`; `user/init/src/credentials.rs`).
+   The first plan here was a file of the store. Reading the store's rules changed it:
+   system files are readable by everyone and everything else by the admins, so a share's
+   password kept as a file would be readable by people it is not for, and a class of
+   file only the machine reads would be a change to the store's access rules for one
+   use. Instead the console gives them (`svc host credential <server/share> <user>
+   <password>`; `svc host credentials` lists shares and users, never a password), init
+   keeps them as one line of the host record sealed with ChaCha20-Poly1305 under a key
+   derived from the cluster secret and a fresh salt, and hands them to the share service
+   when it starts, as it does a hypervisor's. Whoever has only the disk reads nothing; a
+   node whose store is unlocked has them. fw_cfg stays the source for a guest.
+   `tools/test_share_credentials.py`.
 
 `host show` lists every setting with where its value came from (the hypervisor, the host
 record, the default), so that a machine moved from a VM to the metal shows at a glance

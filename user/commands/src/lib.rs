@@ -312,7 +312,7 @@ pub fn svc_cmd(con: &Console, rest: &str) {
         // An optional service (linuxd, sharefsd, gpud, detectd) whose package is installed.
         "start" if !arg.is_empty() => prism_abi::svc::START,
         _ => {
-            cprint!(con, "usage: svc list | reboot | poweroff | host show | host set <name> [<value>] | start <linuxd|sharefsd|gpud|detectd>\r\n");
+            cprint!(con, "usage: svc list | reboot | poweroff | host show | host set <name> [<value>] | host credentials | host credential <server/share> [<user> <password>] | start <linuxd|sharefsd|gpud|detectd>\r\n");
             return;
         }
     };

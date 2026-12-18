@@ -36,7 +36,7 @@ impl prism_esp::Sectors for Esp {
 }
 
 /// Lines init keeps for itself: not settings, not shown, not set from the console.
-const INTERNAL: [&str; 1] = [crate::tpm::SLOT];
+const INTERNAL: [&str; 2] = [crate::tpm::SLOT, crate::credentials::LINE];
 
 /// The lines of a record's bytes; nothing when it was never written (zeros) or is not one.
 fn parse(raw: &[u8]) -> Vec<(String, String)> {
@@ -162,6 +162,14 @@ pub fn request(text: &str) -> Result<String, String> {
                 alloc::format!("{name} = {value}: in the host record; in effect at the next start")
             })
         }
-        Some(other) => Err(alloc::format!("svc host {other}: show, or set <name> [<value>]")),
+        // Share passwords (credentials.rs): kept encrypted under the cluster secret.
+        Some(word @ ("credential" | "credentials")) => {
+            let words: Vec<&str> = core::iter::once(word).chain(words).collect();
+            // What follows the target, spaces and all (a password may have them).
+            let rest = words.get(1).and_then(|t| text.split_once(*t)).map_or("", |(_, r)| r);
+            let secret = crate::SUP.lock().as_ref().and_then(|s| s.casd.as_ref().map(|c| c.1.clone())).unwrap_or_default();
+            crate::credentials::request(&words, rest, &secret)
+        }
+        Some(other) => Err(alloc::format!("svc host {other}: show, set <name> [<value>], credentials, or credential <server/share> [<user> <password>]")),
     }
 }
