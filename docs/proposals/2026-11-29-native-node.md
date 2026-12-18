@@ -3720,6 +3720,122 @@ text; `tools/regress_native.sh` passes in all seven parts; `c-prefork-check` and
 twice. Not rerun after them: Node's full tests and cluster group, libuv's suite,
 libc-test, `regress_linux.sh`, the install, fault and VLAN tests, the xtask unit tests.
 
+## Ninth round: three faults under memory exhaustion (2026-12-18, on 5f23d33)
+
+### The C library's own allocations at zero budget
+
+The library's Rust half allocates from prism-rt's heap (not the program's `malloc`,
+which is musl's and has its own memory). Those allocations cannot fail in Rust's
+terms: one that finds no memory panics, and the program ends although it handled
+`malloc`'s NULL itself. Seen as `[user panic] memory allocation of 1 bytes failed` in
+one child of `c-oom-check` and as the end of the Node test runner.
+
+Making each allocating path fallible (descriptor table, path buffers, IPC buffers,
+signal delivery) would touch most of the library. What is done instead, at the one
+place every call passes:
+
+- The library's heap keeps a **reserve of 64 KiB** free (`prism_rt::mem::heap::spare`).
+  It is looked at as every call comes in and refilled while there is memory; after a
+  refusal the kernel is asked again only every 10 ms.
+- When the reserve cannot be kept, a call that **makes something lasting** returns
+  ENOMEM without being made: `open`, `openat`, `pipe`, `pipe2`, `dup`, `dup2`, `dup3`,
+  `socket`, `socketpair`, `accept`, `accept4`, `epoll_create1`, `eventfd2`,
+  `timerfd_create`, `inotify_init`, `shmget`, `semget`, `fork`, `execve`, spawn,
+  `mkdir`; a new thread is EAGAIN.
+- Every other call (read, write, close, wait, exit, a signal's delivery) is made and
+  lives on the reserve for the moment it needs.
+
+It is a reserve, not a proof: a program that runs on for long with no memory at all can
+use it up in calls that are not refused, and the allocation that then fails ends it as
+before. In the runs below no panic occurred: 40 passes of
+`c-oom-check` and Node's child-process group, in which the 80-process test starves the
+workload (before, the runner ended by a panic in two runs of three).
+
+### A parent that is killed: its children's pipes and socket pairs
+
+The question was whether a child sees its channel to a killed parent close. It does,
+for forked and for spawned children:
+
+- `c-fork-check` has a new step: a parent with twenty forked children, each on a socket
+  pair (the first eight on a pipe too) whose other end only the parent holds, is killed
+  with SIGKILL. Every child reads end-of-file on both and gets EPIPE on a write; the
+  last child had reported 35 to 46 ms after the kill, and all had ended.
+- `ports/node/tests/test-child-process-killed-parent.js` (not one of Node's tests;
+  copied into `test/sequential` for a run): a Node parent with twenty `fork()`ed
+  children on IPC channels is killed; every child gets `disconnect` and ends. Passes in
+  well under a second.
+- Node's `sequential/test-child-process-pass-fd.js` with 5 children instead of its 80
+  passes in 0.3 s (the handle is passed, the data read, the workers end).
+
+So the children that stayed behind in the eighth round's runs were not missing an
+end-of-file: with 80 Node processes the test uses the whole machine's memory up (the
+test VM has 512 MiB), and what is left behind are processes starved in the middle of
+their start. One way they hang is known (next section); whether it is the only one is
+not.
+
+Found on the way: **a fork or spawn handed over at most 16 pipes** (`link::SPAWN_PIPES`),
+and a socket pair is two, so a process holding nine socket pairs could not fork (the
+C library returned ENFILE). It is 64 now: a word of the request and a capability slot
+of the child each.
+
+### A thread whose stack cannot grow is killed alone (open, needs a decision)
+
+Under exhaustion the kernel writes lines like `node:5: page fault at rip=… rsp=…
+addr=…(just below rsp); thread killed`. A thread touched the next page of its stack,
+there was no memory for it, and the fault could not be handed to the program's fault
+handler because the handler's frame is written on that same stack
+(`kernel/src/fault.rs`, `deliver`). The kernel then ends that one thread and leaves the
+process. In one run the thread was inside `prism_posix::net::close`; the process (the
+Node test runner) sat idle for ten minutes afterwards with its timers never firing,
+and the run had to be stopped. A process with a thread gone that way holds whatever
+that thread had locked.
+
+Two ways to close it, neither made here:
+
+- Kernel: when a native thread's fault cannot be delivered and its program has a fault
+  handler, end the process, not the thread (what Linux does when SIGSEGV cannot be
+  delivered). A few lines in `idt.rs`; a kernel change, so it is asked for first.
+- Library only: every thread names a small committed fault stack
+  (`Syscall::FaultStack` exists and is unused by the C library); the handler ends the
+  program from there when the thread's own stack has no memory, and otherwise moves
+  back to it before a signal handler runs. More code, and the move needs care.
+
+### The kernel's line "map: … is mapped already … nothing mapped"
+
+Not a caller that was missed in ef1f84d: it is the path ef1f84d added. `map_fresh` in
+prism-rt asks the kernel to map a run over a range in which an earlier, unfinished
+growth left pages; the kernel refuses (and writes the line), and `map_fresh` then looks
+with `scan` and steps over what is there. The address seen, 0x200100a00000, is the
+eleventh megabyte of the small-block region. It was right, but a starving process came
+through it again and again. Now a process in which a growth once ended part-way looks
+before it maps, so the refusal and its line do not occur; the handling of a refusal
+stays for the case nobody foresaw.
+
+### Results on the ninth round's head
+
+On fed12f5, everything that links the C library rebuilt (SDK, the SDK's static and
+dynamic checks, Node relinked, libuv, the Rust checks, libc-test, Node's tests), QEMU
+with WHPX, ports 5900, each once unless said:
+
+| Run | Result |
+|---|---|
+| `cargo test -p xtask --no-fail-fast` | pass, all 15 test files |
+| `c-fork-check`, three boots | 3 of 3; the killed parent's twenty children all saw it, 35, 46 and 35 ms after the kill |
+| `c-prefork-check`, `rust-std-check`, `rust-tokio-check` | pass |
+| `c-oom-check`, twenty boots | 40 passes (the workload runs it twice a boot), no failure, no panic. Twenty more boots on the commit's code before the refill at every call was added: 40 passes as well |
+| `tools/regress_native.sh` | all seven parts pass |
+| Node's child-process group, four at a time | 122 tests (Node's 121 and the killed-parent test): 71 ok, 44 FAIL, 2 TIMEOUT, 5 skip. On e59db32: 69 ok, 44 FAIL, 3 TIMEOUT of 121. No test fails that passed there; `test-child-process-fork-closed-channel-segfault` passes now; the runner reached its end, with no panic and no "is mapped already" line |
+
+In that Node run `sequential/test-child-process-pass-fd.js` still times out (80 Node
+processes do not fit in the test VM), 35 of its children were still there when the
+workload was stopped, and the kernel killed one thread alone once (the open point
+above).
+
+Not run on this head: Node's full tests and cluster group, libuv's suite, libc-test,
+`regress_linux.sh`, `test_app_install.py`, `test_pkg_faults.py`, `test_vlan.py`,
+`test_process_tree.py`; `c-sock-check` ran once, inside
+`regress_native.sh`).
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
