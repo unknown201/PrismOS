@@ -3430,6 +3430,188 @@ did not boot; they were run on base 5900. A base for this worktree has to be fre
 both tools: 5900 is, 5700 is not while that QEMU runs.
 
 
+## Eighth round (2026-12-18, on ec3b796)
+
+Fork's limits that real programs hit, and a server in PostgreSQL's shape. No kernel
+change: the kernel table is as it was. procd's link gained two requests
+(`link::UNIX_JOIN`, and `link::EXEC` now answers a tree's first process) and one shared
+layout (`link::SemSet`); `WHOAMI` answers a third word.
+
+### What a forked child inherits now (the commit after ec3b796)
+
+A forked child had files, pipes, socket pairs and TCP sockets. It now also has:
+
+- **Datagram sockets**: handed over at netd like TCP sockets (the same holder list). A
+  spawned child gets the ones that are not close-on-exec, too.
+- **Named Unix listeners**: procd's listener has a list of holders. The child joins it
+  (`link::UNIX_JOIN`, allowed when a running process of the caller's tree holds it);
+  either process accepts; the name is free when the last holder has closed it; a
+  connection waiting when one holder leaves is kept by another.
+- **Eventfds, timerfds and epoll sets**: these are a process's own objects in the C
+  library, so the child makes them again from its copy of the parent's memory: the
+  eventfd's count, the timer's state, and for an epoll set the registrations of every
+  descriptor the child also has. They are copies: a count the parent writes afterwards
+  is not the child's. A program that uses an eventfd as a signal between parent and
+  child across fork (rare: a pipe is the usual way) does not work; stated on the status
+  page.
+
+### exec keeps the process id; a workload's first process can exec (234eb12)
+
+Round seven's `execve` gave the new program a new process id, and refused a tree's
+first process. Both are closed:
+
+- procd answers `WHOAMI` with the id the others know the process by (the one it had
+  before any `execve`) and procd's own number for it. `getpid`, `getppid`, process
+  groups and sessions use the first; the C library uses the second only towards procd
+  and netd (socket holders, pipe locks, the semaphore set's lock).
+- `link::EXEC` by a tree's first process starts the new program with the caller's label,
+  services, principal, budget and interface, and makes it the workload's process: its
+  row names the new process, its group, watchers and history move, and the old process
+  goes without counting as an end of the workload (the reaper is told as for a move).
+  The rule on what it may become: only a program the component's manifest names,
+  `exec = "name"` (several separated by commas), and it must hold `spawn`. So a service
+  keeps exactly the identity and grants its manifest gave it, and the manifest's reader
+  sees every program that can run under them. Anything else is EACCES with a line in
+  procd's log.
+- procd records the program file each process runs, so a fork after an exec starts the
+  file that is running (before, it looked the file up from the label's manifest).
+
+### fork in a dynamically linked program (ec8c86e)
+
+The refusal is gone. The snapshot holds the writable pages of both images procd loaded
+(the program at `PROGRAM_BASE`, the shared C library at `LIBC_BASE`); the loader maps
+them in the child in place of fresh copies. Further libraries need nothing new for
+their data (it is mapped memory, copied on write with the rest). Their code is procd's
+mapping of the installed file: procd makes the child a holder of every library its
+parent has open, and the child asks for the same pages at the same addresses
+(`link::LIB_EXEC`, as at load). Code still comes only from installed files.
+
+Cost: the shared C library is loaded again for the child (about 1.5 MiB, of which the
+215 KiB of fresh writable pages are not used). A kept, shared image of the library, as
+statically linked programs have for themselves, would remove it; not done.
+
+### SEM_UNDO (1fac29f)
+
+What a process's end must give back is written in the semaphore set's own page
+(`link::SemSet` in `prism-abi`: 128 records a set, ENOSPC past that), so it survives
+however the process ends. procd applies the records of a process when it has ended,
+frees the set's lock if the process died holding it (the lock now holds its holder's
+id), and wakes the waiters. On `execve` the records become the new process's; a forked
+child starts with none; `SETVAL` and `SETALL` clear them, as on Linux.
+
+The C library says at `SEG_MAKE` that a segment is a semaphore set (`link::SEG_SEM`);
+procd maps such a page once, for the segment's life, and checks its magic word before
+it reads a record. A workload's other shared memory is never mapped in procd. A page
+that only claims to be a set is changed within itself, by the workload that owns it:
+nothing is gained by forging one.
+
+### Several processes blocked in accept on one listener (found by this round's checks)
+
+After the SEM_UNDO commit `c-fork-check` hung in about every second run, in the step
+where two forked workers call a blocking `accept` on the listener they inherited: one
+worker took all its four connections and left, the other was never woken. It looked
+like procd's new look at the tree's shared pages (the hang came with that commit, and
+went away for three runs when the look was made read-only), and a first write-up said
+so. That was wrong: with procd not touching the page at all it hung as often (three of
+six runs). The trace showed the first worker inside `accept` and never returning.
+
+The cause is older than this round. A blocked call waits through `TCP_SUBSCRIBE`, and
+a socket has one subscription at netd: the second worker's replaced the first's. The
+round-six rule "a listener wakes one waiter in turn" covers watch sets (epoll), which
+every Node and libuv server uses; two processes in a plain blocking `accept` were not
+covered, and the step passed in round seven by the order in which the workers happened
+to arrive. Round eight's changes moved that order.
+
+Fix, in the C library only: a blocked wait on a listener makes a watch set of its own
+for the call (`TCP_WATCH`, `TCP_WATCH_ADD`, closed when the call returns), so every
+waiter is known to netd and one is woken in turn; if the network has no set left
+(`WATCH_SETS` is 64) it falls back to the subscription. Threads of one process blocked
+in `accept` on one listener had the same fault and get the same fix. Cost: three more
+requests to netd for an `accept` that has to sleep.
+
+### A pre-fork server in PostgreSQL's shape (7fc8ff1)
+
+`run c-prefork-check` (`user/c-prefork-check/main.c`, a workload with its own
+interface). Nothing of PostgreSQL's source is in it; it does what a postmaster and its
+backends do:
+
+| Step | What it does |
+|---|---|
+| files | a lock file made with `O_EXCL` and synced; a write-ahead file reserved with `posix_fallocate` |
+| shared memory | a shared anonymous mapping holding a process-shared pthread mutex and a process-shared semaphore per backend; a System V segment by key as the interlock (a second exclusive create is refused, `shm_nattch` is 1); a System V semaphore |
+| listening | TCP and a named socket; handlers for SIGCHLD, SIGTERM and SIGQUIT that wake a `poll` through a pipe |
+| backends | a forked backend per connection (two over TCP, one over the named socket), each its own process with the postmaster as parent |
+| writes | 60 records appended by three backends in turn under the System V semaphore (`SEM_UNDO`) and the mutex, each with `pwrite` and `fdatasync` |
+| sleeping | a backend asleep on its semaphore in the shared memory is woken by another backend's `sem_post` |
+| timer | a backend's `setitimer` interrupts its wait after 100 ms |
+| crash | a backend takes both locks and faults. The postmaster sees SIGSEGV in `waitpid`, ends the other backends with SIGQUIT, sets the shared memory up again and goes on; a new backend appends a record (the dead one's System V semaphore came back by `SEM_UNDO`) |
+| shutdown | SIGTERM sent by a child: no new connection, the backends leave, a checkpoint is written, synced, renamed into place, the folder synced; the write-ahead file holds all 61 records in order |
+
+What failed:
+
+- **`posix_fallocate` was ENOSYS** (call 285 was not implemented). Added: `fallocate`
+  with mode 0 extends the file, the new part reading as zeros; the other modes are
+  EOPNOTSUPP. The store keeps no space aside for a file, so unlike on Linux a later
+  write into the reserved part can still find the store full. PostgreSQL uses
+  `posix_fallocate` to avoid exactly that for its write-ahead files; on PrismOS it gets
+  the size and not the promise.
+- Nothing else failed in the program's 12 steps once the check's own record format was
+  put right (its records were 15 bytes and a NUL where it looked for a newline).
+
+What the check does not show, and PostgreSQL needs:
+
+- What `fsync` promises. The calls succeed; whether the bytes and the name are durable
+  at that point is the store's to state (open, with the folder mode and time question).
+- A shell: `initdb` and `pg_ctl` run programs through `sh` (`popen`, `system`).
+- Shared memory of PostgreSQL's size (the default `shared_buffers` is 128 MiB; the
+  check's segment is one page), `O_DSYNC`, `sync_file_range`, locale and `getpwuid`.
+- A backend that outlives the postmaster and notices it (PostgreSQL watches a pipe).
+  On PrismOS the tree ends with its first process, so backends are asked to leave by
+  SIGTERM and ended after a grace time; what a backend sees in that window was not
+  tested.
+
+### Results on the eighth round's head (run 2026-12-18)
+
+Run once in QEMU with WHPX on the code of 7a655b2 (the SDK, the dynamic checks, Node,
+the Rust checks, libc-test and Node's tests rebuilt on it), `PRISM_TEST_PORTS=5900`:
+
+| Run | Result | Before |
+|---|---|---|
+| Node's tests, all groups, four at a time, 4 CPUs, 60 s each | 1,959 tests: **1,790 ok, 120 FAIL, 5 TIMEOUT, 44 skip** | 1,786 / 125 / 4 / 44 (round six) |
+| `run libc-test` | **115 of 125** (the same ten cases fail as in round seven) | 115 of 125 |
+| `run rust-std-check`, `run rust-tokio-check`, `run c-oom-check` | pass | pass |
+| `test_process_tree.py` | pass | pass |
+| `tools/regress_native.sh` | the six earlier parts pass; the new part (fork, exec, pre-fork server, dynamic fork) failed on `c-fork-check`: the hang described above | all six |
+| `tools/regress_linux.sh` | all pass but `stress` (stops after exitbusy) and `node-bun` (bun without `-cpu max`) | the same two, known |
+| `cargo test -p xtask` | stops at `net_loopback.rs:18` (expects `Wire`, gets `Reflect`): the test c054880 broke, fixed on the merge side in 577cd60, which this branch does not hold yet. The test files cargo runs after it were not run | |
+
+Node by module (ok of tests): child-process 70 of 121, fs 326 of 389, net 153 of 174,
+http 424 of 429, stream 228 of 232, worker 146 of 152, crypto 158 of 169, buffer 70 of
+75, zlib 88 of 90, dns 31 of 32, timers 61, event-emitter 26 and events 9 all.
+Fourteen of the child-process failures are `spawn /bin/sh ENOENT`: they wait on a shell.
+
+After the fix for the blocked accept (4977223; the C library and procd changed, Node
+was not relinked on it): `run c-fork-check` 6 of 6, and `tools/regress_native.sh` with all seven parts passing (the SDK and the dynamic checks
+rebuilt on it).
+
+Not run this round: the libuv suite, `test_app_install.py`, `test_pkg_faults.py`,
+`test_vlan.py`, Node's cluster group (it is not among the 1,959). Not run on the last
+head: Node's tests, libc-test, the Rust checks, `regress_linux.sh`. The SDK's static
+checks (`sdk-cmake-check` and the like) were not rebuilt this round; the dynamic ones
+were.
+
+Not rebased: the local `master` (1df76a9) did not hold the merge of ec3b796 at any
+point in the round (only the branch `gpu-detector` does), so the rebase, the
+`c-sock-check` rerun on the merged netd and 577cd60 are still to do.
+
+Unexplained, or seen once:
+
+- Node: three of fourteen SIGSEGV lines were not the library's out-of-memory text: two
+  page faults at address 0 and one general-protection fault at address 0 (the kind
+  round six saw once and round seven did not). Not looked into.
+- Why the blocked-accept fault never showed in round seven's runs of the same step is
+  explained only as timing; it was not reproduced on the old head.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
