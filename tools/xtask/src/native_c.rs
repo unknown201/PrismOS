@@ -144,7 +144,11 @@ fn seal(built: &Path, lib: &Path, out: &Path) {
     l.args(["-r", "--whole-archive"]).arg(built).arg("-o").arg(&object);
     status_ok(l.status().expect("run ld.lld"), "link libprism_crt.a into one object");
     let names = Command::new(exe("llvm-nm")).args(["--defined-only", "--extern-only", "--format=just-symbols"]).arg(&object).output().expect("run llvm-nm");
-    let helper = |n: &&str| n.len() > 2 && n.starts_with("__") && n[2..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    // Its Rust names stay inside too (`_R...`, and the unmangled-by-crate `__rustc` ones
+    // among them: the allocator shims, `rust_begin_unwind`): a Rust program that brings
+    // its own std (ports/rust) defines the same names, and each half must keep its own
+    // allocator and panic handler. Nothing in C calls a Rust name.
+    let helper = |n: &&str| n.starts_with("_R") || n.starts_with("_ZN") || n.len() > 2 && n.starts_with("__") && n[2..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     let local: Vec<&str> = std::str::from_utf8(&names.stdout).expect("llvm-nm's output").lines().map(str::trim).filter(helper).collect();
     assert!(local.contains(&"__udivti3"), "xtask: the Rust half has no compiler helpers to keep to itself?");
     let list = work.join("prism_crt.local.txt");

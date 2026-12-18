@@ -1,0 +1,15 @@
+# Test of Rust's std on PrismOS's C library (docs/proposals/2026-11-29-native-node.md,
+# "Rust programs on the native C library"). `run rust-std-check` prints
+# `rust-std-check: OK`. It starts rust-std-child, the same program, which needs
+# `policy allow run program:rust-std-child to svc:rust-std-check`.
+[program]
+name = "rust-std-check"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+
+[[component]]
+name = "rust-std-check"
+binary = "rust-std-check"
+services = ["net", "store", "spawn"]

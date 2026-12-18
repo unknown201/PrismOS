@@ -1,0 +1,14 @@
+# A test of Rust's std on PrismOS's C library (docs/proposals/2026-11-29-native-node.md,
+# "Rust programs on the native C library"). Built by tools/build_rust.py, not by the
+# workspace: it is for another target and needs std built from source.
+[package]
+name = "rust-std-check"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = 1
