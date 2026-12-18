@@ -183,8 +183,8 @@ pub(crate) fn attach_pipe(id: u64, frame: prism_abi::CapSlot, ends: u64) -> Resu
 
 /// What procd is told of descriptors that go to another process over a socket pair
 /// (`sendmsg` with SCM_RIGHTS; `link::PASS`): a child could be started with each of
-/// them. A pipe among them becomes a shared one here. Anything else (a UDP socket, a
-/// folder, an epoll instance) is not passed: EINVAL.
+/// them, and a datagram socket besides. A pipe among them becomes a shared one here.
+/// Anything else (a folder, an epoll instance) is not passed: EINVAL.
 pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PASS_WORDS]>, i64> {
     if descs.len() > link::PASS_MAX {
         return Err(EINVAL);
@@ -192,8 +192,17 @@ pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PAS
     descs
         .iter()
         .map(|desc| {
-            let d = desc.lock();
+            let mut d = desc.lock();
             let flags = d.flags as u64;
+            if let Kind::Net(sock) = &mut d.kind {
+                if let Some((port, addr, share)) = crate::net::share_of(sock) {
+                    return Ok([link::PASS_TCP_NEW, share, 0, flags, port as u64, addr as u64]);
+                }
+                if let Some(u) = crate::net::udp_passed(sock) {
+                    let [handle, peer, port, addr] = u?;
+                    return Ok([link::PASS_UDP, handle, peer, flags, port, addr]);
+                }
+            }
             Ok(match &d.kind {
                 Kind::Console => [link::PASS_CONSOLE, 0, 0, flags, 0, 0],
                 Kind::Null => [link::PASS_NULL, 0, 0, flags, 0, 0],
@@ -203,7 +212,6 @@ pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PAS
                     let (port, addr) = listener.unwrap_or((0, 0));
                     [link::PASS_TCP, handle, 0, flags, (listener.is_some() as u64) << 16 | port as u64, addr as u64]
                 }
-                Kind::Net(Sock::Fresh { port, addr }) => [link::PASS_TCP_NEW, 0, 0, flags, *port as u64, *addr as u64],
                 Kind::Net(Sock::Local(Obj::PipeRead(p))) => [link::PASS_PIPE_READ, share_pipe(p)?, 0, flags, 0, 0],
                 Kind::Net(Sock::Local(Obj::PipeWrite(p))) => [link::PASS_PIPE_WRITE, share_pipe(p)?, 0, flags, 0, 0],
                 Kind::Net(Sock::Local(Obj::Pair { rx, tx })) => [link::PASS_PAIR, share_pipe(rx)?, share_pipe(tx)?, flags, 0, 0],
@@ -252,7 +260,8 @@ pub(crate) fn take(id: u64, upto: u32) -> Option<Option<Arc<Mutex<Desc>>>> {
     let kind = match w[0] {
         link::PASS_CONSOLE => Some(Kind::Console),
         link::PASS_NULL => Some(Kind::Null),
-        link::PASS_TCP_NEW => Some(Kind::Net(Sock::Fresh { port: w[4] as u16, addr: w[5] as u32 })),
+        link::PASS_TCP_NEW => Some(Kind::Net(Sock::Fresh { port: w[4] as u16, addr: w[5] as u32, share: w[1] })),
+        link::PASS_UDP => Some(Kind::Net(crate::net::udp_taken(w[1], w[2], w[4] as u16, w[5] as u32))),
         link::PASS_FILE => return Some(Files::open_node(w[4], w[3] as i64, w[5]).ok()),
         link::PASS_TCP => Some(Kind::Net(crate::net::inherited(w[1], (w[4] >> 16 != 0).then_some((w[4] as u16, w[5] as u32))))),
         link::PASS_PIPE_READ => pipe(w[1], link::END_READ).map(|p| Kind::Net(Sock::Local(Obj::PipeRead(p)))),

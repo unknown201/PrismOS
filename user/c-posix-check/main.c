@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -205,6 +206,43 @@ static int socket_child(const char *what, const char *arg)
 		/* (Its own copy goes at once, before the parent has received it.) */
 		close(c);
 		return 0;
+	}
+	if (!strcmp(what, "udptake")) {
+		/* Takes a datagram socket over the socket pair it has as input and answers
+		 * the first datagram that arrives on it. */
+		int u = -1;
+		struct sockaddr_in from;
+		socklen_t fl = sizeof from;
+		struct timeval tv = { 10, 0 };
+		if (recv_fds(0, buf, sizeof buf, &u, 1) != 1) return 67;
+		if (write(1, "T", 1) != 1) return 68;
+		setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		if (recvfrom(u, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) != 4 || memcmp(buf, "ping", 4)) return 69;
+		return sendto(u, "pong", 4, 0, (struct sockaddr *)&from, fl) == 4 ? 0 : 70;
+	}
+	if (!strcmp(what, "passacc") || !strcmp(what, "epacc")) {
+		/* Waits at a listener with epoll, beside its siblings, and answers each
+		 * connection it gets with its letter. epacc: the listener it inherited.
+		 * passacc: a bound socket that comes over the socket pair it has as input,
+		 * on which it listens itself, as its siblings do. */
+		if (!strcmp(what, "passacc")) {
+			int s = -1;
+			if (recv_fds(0, buf, sizeof buf, &s, 1) != 1) return 71;
+			if (listen(s, 16)) return 72;
+			if (dup2(s, 0) != 0) return 73;
+		}
+		int ep = epoll_create1(0);
+		struct epoll_event ev = { .events = EPOLLIN }, got;
+		fcntl(0, F_SETFL, O_NONBLOCK);
+		if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, 0, &ev)) return 63;
+		if (write(1, "R", 1) != 1) return 64;
+		for (;;) {
+			if (epoll_wait(ep, &got, 1, 20000) != 1) return 65;
+			int c = accept(0, NULL, NULL);
+			if (c < 0) continue;
+			if (write(c, arg, 1) != 1) return 66;
+			close(c);
+		}
 	}
 	if (!strcmp(what, "ownsock")) {
 		/* Sockets of its own, a listener and a datagram socket on port `arg`: says so
@@ -874,11 +912,11 @@ static void sockets(void)
 	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pp) == 0;
 	taker = start("passdrop", "", sv[1], -1);
 	close(sv[1]);
-	u = socket(AF_INET, SOCK_DGRAM, 0);
+	u = epoll_create1(0);
 	ssize_t sent = send_fds(sv[0], "no", &u, 1);
 	int e = errno, bad = 999;
 	ssize_t sent2 = send_fds(sv[0], "no", &bad, 1);
-	step("a datagram socket is not passed to another process (EINVAL), nor a descriptor that is not open (EBADF)", ok && sent == -1 && e == EINVAL && sent2 == -1 && errno == EBADF, "%zd %d, %zd %d", sent, e, sent2, errno);
+	step("an epoll instance is not passed to another process (EINVAL), nor a descriptor that is not open (EBADF)", ok && sent == -1 && e == EINVAL && sent2 == -1 && errno == EBADF, "%zd %d, %zd %d", sent, e, sent2, errno);
 	close(u);
 	ok = ok && send_fds(sv[0], "x", &pp[1], 1) == 1;
 	close(pp[1]);
@@ -911,9 +949,98 @@ static void sockets(void)
 	}
 	int freed2 = bind(d2, (struct sockaddr *)&own, sizeof own) == 0;
 	step("a killed process's own listener and datagram socket are closed by netd: their port can be taken again", ok && busy && busy2 && took >= 0 && freed2, "held before: %d %d; listening again %ld ms after the kill; datagram port free: %d (errno %d)", busy, busy2, took, freed2, errno);
-	close(l2);
 	close(d2);
 	close(op[0]);
+
+	/* Three processes wait at one listener, each with its own epoll: every
+	 * connection is accepted, and they take turns. (Over the loopback address: a
+	 * workload does not reach its own interface's address from inside.) */
+	enum { WAITERS = 3, CONNS = 30 };
+	pid_t w[WAITERS];
+	int rp[2], n_by[WAITERS] = {0}, lost = 0;
+	char letter[2] = "a";
+	ok = pipe(rp) == 0;
+	struct sockaddr_in at3 = { .sin_family = AF_INET, .sin_port = htons(PORT + 8) };
+	int l3 = socket(AF_INET, SOCK_STREAM, 0);
+	ok = ok && bind(l3, (struct sockaddr *)&at3, sizeof at3) == 0 && listen(l3, 16) == 0;
+	for (int i = 0; i < WAITERS; i++, letter[0]++) w[i] = start("epacc", letter, l3, rp[1]);
+	close(rp[1]);
+	for (int i = 0; i < WAITERS; i++) ok = ok && w[i] > 0 && read(rp[0], &g, 1) == 1 && g == 'R';
+	long a0 = ms_now();
+	for (int i = 0; i < CONNS; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in to = at3;
+		to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		struct timeval tv = { 5, 0 };
+		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		char who = 0;
+		if (connect(c, (struct sockaddr *)&to, sizeof to) == 0 && read(c, &who, 1) == 1 && who >= 'a' && who < 'a' + WAITERS) n_by[who - 'a']++;
+		else lost++;
+		close(c);
+	}
+	long all = ms_now() - a0;
+	for (int i = 0; i < WAITERS; i++) {
+		kill(w[i], SIGKILL);
+		finish(w[i]);
+	}
+	step("three processes wait at one listener: every connection is accepted, and each gets its share", ok && lost == 0 && n_by[0] >= 5 && n_by[1] >= 5 && n_by[2] >= 5, "%d %d %d of %d, %d lost, %ld ms", n_by[0], n_by[1], n_by[2], CONNS, lost, all);
+	close(rp[0]);
+	close(l2);
+	close(l3);
+
+	/* A datagram socket goes to another process over a socket pair and stays when
+	 * the sender closes its own: the child answers what is sent to it. */
+	struct sockaddr_in ua = { .sin_family = AF_INET, .sin_port = htons(PORT + 9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int us = socket(AF_INET, SOCK_DGRAM, 0), uc = socket(AF_INET, SOCK_DGRAM, 0), up[2];
+	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(up) == 0 && bind(us, (struct sockaddr *)&ua, sizeof ua) == 0;
+	pid_t ut = start("udptake", "", sv[1], up[1]);
+	close(sv[1]);
+	close(up[1]);
+	ok = ok && send_fds(sv[0], "u", &us, 1) == 1 && read(up[0], &g, 1) == 1 && g == 'T';
+	close(us);
+	struct timeval utv = { 5, 0 };
+	setsockopt(uc, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
+	char pong[8] = "";
+	ssize_t us_sent = sendto(uc, "ping", 4, 0, (struct sockaddr *)&ua, sizeof ua), ur = recv(uc, pong, sizeof pong, 0);
+	rs = finish(ut);
+	step("a datagram socket is passed to another process and stays when the sender closes its own", ok && us_sent == 4 && ur == 4 && !memcmp(pong, "pong", 4) && rs == 0, "sent %zd, answer %zd, child %d, errno %d", us_sent, ur, rs, errno);
+	close(uc);
+	close(sv[0]);
+	close(up[0]);
+
+	/* A bound socket that does not listen yet goes to two processes, and each
+	 * listens on it: one listener, as on Linux, and both accept. */
+	struct sockaddr_in ba = { .sin_family = AF_INET, .sin_port = htons(PORT + 10) };
+	int bs = socket(AF_INET, SOCK_STREAM, 0), bp[2], by[2] = {0}, blost = 0, pairs[2][2];
+	pid_t bw[2];
+	ok = bind(bs, (struct sockaddr *)&ba, sizeof ba) == 0 && pipe(bp) == 0;
+	letter[0] = 'a';
+	for (int i = 0; i < 2; i++, letter[0]++) {
+		ok = ok && socketpair(AF_UNIX, SOCK_STREAM, 0, pairs[i]) == 0;
+		bw[i] = start("passacc", letter, pairs[i][1], bp[1]);
+		close(pairs[i][1]);
+		ok = ok && send_fds(pairs[i][0], "b", &bs, 1) == 1;
+	}
+	close(bp[1]);
+	close(bs);
+	for (int i = 0; i < 2; i++) ok = ok && read(bp[0], &g, 1) == 1 && g == 'R';
+	ba.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	for (int i = 0; i < 20 && ok; i++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct timeval tv = { 5, 0 };
+		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		char who = 0;
+		if (connect(c, (struct sockaddr *)&ba, sizeof ba) == 0 && read(c, &who, 1) == 1 && (who == 'a' || who == 'b')) by[who - 'a']++;
+		else blost++;
+		close(c);
+	}
+	for (int i = 0; i < 2; i++) {
+		kill(bw[i], SIGKILL);
+		finish(bw[i]);
+		close(pairs[i][0]);
+	}
+	step("a bound socket passed to two processes before it listens is one listener: both listen and both accept", ok && blost == 0 && by[0] >= 3 && by[1] >= 3, "%d %d of 20, %d lost, errno %d", by[0], by[1], blost, errno);
+	close(bp[0]);
 }
 
 /* `run c-app-check`: the archive the manifest carries, read-only at /app

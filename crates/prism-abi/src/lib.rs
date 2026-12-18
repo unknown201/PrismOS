@@ -855,6 +855,10 @@ pub mod link {
     /// only the address it was bound to (words 4 and 5: port, address). The taker gets a
     /// socket bound the same way; each listens for itself.
     pub const PASS_TCP_NEW: u64 = 7;
+    /// A datagram socket: [1] its handle at netd, [2] its peer if it is connected
+    /// (bit 63, the address << 16, the port), [4] its port, [5] its address. Held on by
+    /// procd for the way like a TCP socket (`net::TCP_HOLD` with `net::HOLD_UDP`).
+    pub const PASS_UDP: u64 = 8;
     pub const PASS_LOST: u64 = u64::MAX;
     pub const LOCK_UNLOCK: u64 = 0;
     pub const LOCK_SHARED: u64 = 1;
@@ -1168,6 +1172,8 @@ pub mod net {
     /// holder has closed it (`TCP_CLOSE` with its process id in data[2]) or is gone
     /// (`HOLDER_GONE`). Label 1: no such connection.
     pub const TCP_HOLD: u64 = 54;
+    /// In `TCP_HOLD`'s handle: the handle is a datagram socket's.
+    pub const HOLD_UDP: u64 = 1 << 32;
     /// From procd only: process data[0] ended; what it held it holds no more.
     pub const HOLDER_GONE: u64 = 55;
     /// SO_KEEPALIVE of a connection: data[0] = handle, data[1] = milliseconds of silence

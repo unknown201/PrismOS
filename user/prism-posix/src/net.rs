@@ -60,6 +60,8 @@ pub const EMSGSIZE: i64 = 90;
 pub const EDESTADDRREQ: i64 = 89;
 pub const ENOTSOCK: i64 = 88;
 pub const ECONNREFUSED: i64 = 111;
+pub const EISCONN: i64 = 106;
+pub const EALREADY: i64 = 114;
 pub const ECONNRESET: i64 = 104;
 pub const EEXIST: i64 = 17;
 pub const ENOENT: i64 = 2;
@@ -90,7 +92,9 @@ pub const EPOLLET: u32 = 1 << 31;
 
 pub enum Sock {
     /// `socket(SOCK_STREAM)` made it; `bind` may have named a port and address.
-    Fresh { port: u16, addr: u32 },
+    /// `share`: a token every process has that this socket was passed to before it
+    /// listened (0: none was). They listen on one listener (`TCP_LISTEN`).
+    Fresh { port: u16, addr: u32, share: u64 },
     Listener { handle: u64, port: u16, addr: u32 },
     Stream { handle: u64 },
     Udp(Udp),
@@ -261,10 +265,11 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
         return Ok(count);
     }
     let ntf = ipc::notification_create().map_err(|_| ENOMEM)?;
+    let me = maker();
     for (_, source, ..) in items.iter() {
         match source {
             Source::Tcp(h) => drop(call(ipc::Message::new(n::TCP_SUBSCRIBE).word(*h).word(BIT_SOCKET).cap(ntf))),
-            Source::Udp(h) => drop(call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).cap(ntf))),
+            Source::Udp(h) => drop(call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).word(me).cap(ntf))),
             Source::Local(o) => o.watch(ntf),
             Source::Always | Source::Unbound => {}
         }
@@ -307,7 +312,7 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
             }
             Source::Udp(h) => {
                 if let Some(ep) = back {
-                    let _ = call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).cap(ep.ntf));
+                    let _ = call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).word(me).cap(ep.ntf));
                     let _ = ipc::signal(ep.ntf, BIT_UDP);
                 }
             }
@@ -715,6 +720,33 @@ pub(crate) fn inherited(handle: u64, listener: Option<(u16, u32)>) -> Sock {
     }
 }
 
+/// A bound socket that is passed on before it listens: its token, made now if it has
+/// none (0: this process does not know who it is, and nothing is shared).
+pub(crate) fn share_of(sock: &mut Sock) -> Option<(u16, u32, u64)> {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    let Sock::Fresh { port, addr, share } = sock else { return None };
+    if *share == 0 {
+        let me = maker();
+        if me != 0 {
+            *share = me << 24 | NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xff_ffff;
+        }
+    }
+    Some((*port, *addr, *share))
+}
+
+/// A datagram socket that goes to another process: (handle, peer, port, address). It is
+/// bound now if it was not.
+pub(crate) fn udp_passed(sock: &mut Sock) -> Option<Result<[u64; 4], i64>> {
+    let Sock::Udp(u) = sock else { return None };
+    Some(udp_open(u).map(|h| [h, u.peer.map_or(0, |(a, p)| 1 << 63 | (a as u64) << 16 | p as u64), u.port as u64, u.addr as u64]))
+}
+
+/// A datagram socket another process passed: this process holds it too.
+pub(crate) fn udp_taken(handle: u64, peer: u64, port: u16, addr: u32) -> Sock {
+    INHERITED.lock().push(handle | n::HOLD_UDP);
+    Sock::Udp(Udp { handle: Some(handle), port, addr, peer: (peer >> 63 != 0).then_some(((peer >> 16) as u32, peer as u16)) })
+}
+
 /// What a child is told of a TCP socket: (handle, its port and address if it listens).
 pub(crate) fn tcp_of(sock: &Sock) -> Option<(u64, Option<(u16, u32)>)> {
     match sock {
@@ -750,7 +782,16 @@ pub fn close(sock: Sock) {
             let _ = call(ipc::Message::new(n::TCP_CLOSE).word(handle).word(0).word(me));
         }
         Sock::Udp(Udp { handle: Some(handle), .. }) => {
-            let _ = call(ipc::Message::new(n::UDP_CLOSE).word(handle));
+            let mut held = INHERITED.lock();
+            let me = match held.iter().position(|h| *h == handle | n::HOLD_UDP) {
+                Some(at) => {
+                    held.swap_remove(at);
+                    crate::proc::pid()
+                }
+                None => 0,
+            };
+            drop(held);
+            let _ = call(ipc::Message::new(n::UDP_CLOSE).word(handle).word(me));
         }
         Sock::Local(o) => o.close(),
         Sock::Epoll(ep) => {
@@ -900,9 +941,10 @@ fn attach(ep: &Arc<Epoll>, fd: i64, desc: &Arc<Mutex<Desc>>, events: u32, data: 
     }
     // The item is known before anything can be said about it: what it is now
     // comes with the next wait, and a wait that is asleep is woken for it.
+    let me = maker();
     let added = match &source {
         Source::Tcp(h) => call(ipc::Message::new(n::TCP_WATCH_ADD).word(set.unwrap_or(0)).word(*h)).is_ok_and(|r| r.label() == 0),
-        Source::Udp(h) => call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).cap(ep.ntf)).is_ok_and(|r| r.label() == 0),
+        Source::Udp(h) => call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).word(me).cap(ep.ntf)).is_ok_and(|r| r.label() == 0),
         Source::Local(o) => {
             o.watch(ep.ntf);
             true
@@ -1195,7 +1237,7 @@ fn timespec_us(at: i64) -> Result<Option<u64>, i64> {
 pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
     match num {
         nr::SOCKET => Some(match (a[0], a[1] & 0xf) {
-            (AF_INET, SOCK_STREAM) => install(Sock::Fresh { port: 0, addr: 0 }, O_RDWR, a[1]),
+            (AF_INET, SOCK_STREAM) => install(Sock::Fresh { port: 0, addr: 0, share: 0 }, O_RDWR, a[1]),
             (AF_INET, SOCK_DGRAM) => install(Sock::Udp(Udp { handle: None, port: 0, addr: 0, peer: None }), O_RDWR, a[1]),
             (AF_INET, _) => Err(EINVAL),
             (AF_UNIX, SOCK_STREAM) => install(Sock::Unix(None), O_RDWR, a[1]),
@@ -1607,7 +1649,7 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
         nr::BIND => {
             let (addr, port) = sockaddr(a[1], a[2])?;
             match &mut desc.lock().kind {
-                Kind::Net(Sock::Fresh { port: p, addr: ad }) => {
+                Kind::Net(Sock::Fresh { port: p, addr: ad, .. }) => {
                     *p = port;
                     *ad = addr;
                     Ok(0)
@@ -1637,13 +1679,19 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                 Kind::Net(Sock::Unix(None)) => return Err(EINVAL),
                 _ => {}
             }
-            let Kind::Net(Sock::Fresh { port, addr }) = d.kind else { return Err(EOPNOTSUPP) };
+            let Kind::Net(Sock::Fresh { port, addr, share }) = d.kind else { return Err(EOPNOTSUPP) };
             let backlog = a[1].clamp(1, 4096) as u64;
             let me = maker();
-            let r = call(ipc::Message::new(n::TCP_LISTEN).word(port as u64).word(backlog.min(8)).word(addr as u64).word(backlog).word(me))?;
+            let r = call(ipc::Message::new(n::TCP_LISTEN).word(port as u64).word(backlog.min(8)).word(addr as u64).word(backlog).word(me).word(share))?;
             match r.label() {
                 0 => {
                     let handle = r.word(0);
+                    // Another process listens on this socket already: one more holder.
+                    let joined = r.len() >= 2 && r.word(1) != 0;
+                    if joined {
+                        INHERITED.lock().push(handle);
+                    }
+                    let port = if joined { 0 } else { port };
                     // Port 0 asked for any free port: netd chose one, and `getsockname`
                     // must name it (a server on `listen(0)` tells its clients that way).
                     let port = if port != 0 {
@@ -1711,6 +1759,25 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                         return Ok(0);
                     }
                     Kind::Net(Sock::Local(_)) => return Err(EOPNOTSUPP),
+                    // A connect that a signal interrupted goes on at netd; called again
+                    // (the C library restarts it under SA_RESTART) it waits for that one's
+                    // end, as Linux's does. On a socket that is connected: EISCONN.
+                    Kind::Net(Sock::Stream { handle }) => {
+                        let handle = *handle;
+                        drop(d);
+                        let bits = ready_one(handle);
+                        if bits & n::READY_ERROR != 0 {
+                            return Err(ECONNREFUSED);
+                        }
+                        if bits & n::READY_SEND != 0 {
+                            return Err(EISCONN);
+                        }
+                        if nonblocking(desc) {
+                            return Err(EALREADY);
+                        }
+                        wait_for(desc, Source::Tcp(handle), EPOLLOUT)?;
+                        return if ready_one(handle) & n::READY_ERROR != 0 { Err(ECONNREFUSED) } else { Ok(0) };
+                    }
                     _ => return Err(EINVAL),
                 }
                 let me = maker();
@@ -1742,7 +1809,7 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
         nr::GETSOCKNAME | nr::GETPEERNAME => {
             let handle = match &mut desc.lock().kind {
                 Kind::Net(Sock::Stream { handle }) => *handle,
-                Kind::Net(Sock::Listener { port, addr, .. }) | Kind::Net(Sock::Fresh { port, addr }) if num == nr::GETSOCKNAME => {
+                Kind::Net(Sock::Listener { port, addr, .. }) | Kind::Net(Sock::Fresh { port, addr, .. }) if num == nr::GETSOCKNAME => {
                     put_sockaddr(a[1], a[2], *addr, *port)?;
                     return Ok(0);
                 }
