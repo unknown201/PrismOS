@@ -125,7 +125,9 @@ pub fn shmat(id: i64, addr: i64, flags: i64) -> R {
         return Err(EINVAL);
     }
     let prot = if flags & SHM_RDONLY != 0 { PROT_READ } else { PROT_READ | PROT_WRITE };
-    let at = with(|st| st.mm.attach(None, object, id as u64, 1, pages - 1, prot)).inspect_err(|_| drop(cap::delete(object)))?;
+    let at = with(|st| st.mm.attach(None, object, id as u64, 1, pages - 1, prot)).inspect_err(|_| {
+        let _ = cap::delete(object);
+    })?;
     let _ = head(object, |h| {
         h.attachments += 1;
         h.last = crate::proc::pid() as u32;
@@ -205,7 +207,9 @@ fn set(id: i64) -> Result<&'static Set, i64> {
         return Ok(unsafe { &*(*at as *const Set) });
     }
     let (object, pages) = take(id)?;
-    let at = with(|st| st.mm.attach(None, object, id as u64, 0, pages, PROT_READ | PROT_WRITE)).inspect_err(|_| drop(cap::delete(object)))?;
+    let at = with(|st| st.mm.attach(None, object, id as u64, 0, pages, PROT_READ | PROT_WRITE)).inspect_err(|_| {
+        let _ = cap::delete(object);
+    })?;
     sets.push((id, at));
     // SAFETY: as above.
     Ok(unsafe { &*(at as *const Set) })

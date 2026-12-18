@@ -782,3 +782,81 @@ pub fn kill_child(pid: i64, sig: i64) -> R {
     let m = if sig == 0 || sig == crate::signal::SIGKILL as i64 { ipc::Message::new(link::KILL) } else { ipc::Message::new(link::SIGNAL) };
     ask(m.word(pid as u64).word(sig as u64)).map(|_| 0)
 }
+
+const ESRCH: i64 = 3;
+
+/// `kill(0, sig)`, `kill(-group, sig)`, `kill(-1, sig)`: the processes of this one's tree
+/// in a group (0: its own), or all of them. procd signals the others; this process, if it
+/// is among them, signals itself.
+pub fn kill_group(group: u64, all: bool, sig: i64) -> R {
+    let own = if linked() {
+        let m = if sig == 0 || sig == crate::signal::SIGKILL as i64 { ipc::Message::new(link::KILL) } else { ipc::Message::new(link::SIGNAL) };
+        ask(m.word(group).word(sig as u64).word(if all { link::TO_ALL } else { link::TO_GROUP }))?.word(0) != 0
+    } else {
+        // Alone: its group is itself.
+        if group != 0 && group != pid() {
+            return Err(ESRCH);
+        }
+        true
+    };
+    // (`kill(-1)` leaves the caller out.)
+    if own && !all && sig != 0 {
+        crate::signal::send_process(sig as u32);
+    }
+    Ok(0)
+}
+
+/// `getpgid`, `setpgid`, `getsid`, `setsid` (`link::GROUP_*`): names within the tree.
+pub fn group(what: u64, pid: i64, group: i64) -> R {
+    if pid < 0 || group < 0 {
+        return Err(EINVAL);
+    }
+    if !linked() {
+        // Alone: it leads its own group and session.
+        return match what {
+            link::GROUP_NEW_SESSION => Err(crate::EPERM),
+            _ if pid != 0 && pid as u64 != self::pid() => Err(ESRCH),
+            link::GROUP_SET if group != 0 && group as u64 != self::pid() => Err(crate::EPERM),
+            _ => Ok(self::pid() as i64),
+        };
+    }
+    ask(ipc::Message::new(link::GROUP).word(what).word(pid as u64).word(group as u64)).map(|r| if what == link::GROUP_SET { 0 } else { r.word(0) as i64 })
+}
+
+/// `execve`: the program named by the last part of `path` takes this process's place
+/// (`link::EXEC`): with `argv` and `envp`, the descriptors that are not close-on-exec, the
+/// working directory, and this process's place among the others (its parent waits for
+/// it under the id it knows). Not carried: the signal mask and ignored signals, and the
+/// id the new program sees as its own (`getpid` there is a new one). Returns only if
+/// refused.
+///
+/// # Safety
+/// The pointers are the C library's own arguments.
+pub unsafe fn exec(path: i64, argv: i64, envp: i64) -> R {
+    if !linked() {
+        dprintln!("prism-posix: execve needs `spawn` among the program's services (its manifest)");
+        return Err(ENOSYS);
+    }
+    // SAFETY: the caller's contract.
+    let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
+    let program = path.rsplit('/').next().unwrap_or(path);
+    let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&[]))?;
+    let mut rest = Writer(Vec::new());
+    rest.text(cwd.as_bytes());
+    for s in argv.iter().chain(&envp) {
+        rest.text(s);
+    }
+    let frame = block_frame(&handed, &fds, nfd, [0, argv.len() as u32, envp.len() as u32], 0, &rest.0)?;
+    offer(&sockets);
+    let mut m = ipc::Message::new(link::EXEC).word(handed.len() as u64);
+    for (id, ends) in &handed {
+        m = m.word(id | ends << 32);
+    }
+    let r = ask(m.bytes(program.as_bytes()).cap(frame).cap(slots::ARG0));
+    let _ = cap::delete(frame);
+    r?;
+    // procd ends this process; nothing of it runs on.
+    loop {
+        prism_rt::sys::yield_now();
+    }
+}

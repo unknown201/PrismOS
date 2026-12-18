@@ -139,6 +139,12 @@ pub mod nr {
     pub const SHMDT: i64 = 67;
     pub const SEMTIMEDOP: i64 = 220;
     pub const FORK: i64 = 57;
+    pub const EXECVE: i64 = 59;
+    pub const SETPGID: i64 = 109;
+    pub const GETPGRP: i64 = 111;
+    pub const SETSID: i64 = 112;
+    pub const GETPGID: i64 = 121;
+    pub const GETSID: i64 = 124;
     pub const VFORK: i64 = 58;
     pub const WAIT4: i64 = 61;
     pub const KILL: i64 = 62;
@@ -722,12 +728,19 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::WAIT4 => proc::wait4(a, b, c, d),
         nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
         // The program itself (its process group is itself), or a child.
-        nr::KILL if a == 0 || a as u64 == proc::pid() => {
+        nr::KILL if a as u64 == proc::pid() => {
             signal::send_process(b as u32);
             Ok(0)
         }
         nr::KILL if a > 0 => proc::kill_child(a, b),
-        nr::KILL => Err(EPERM),
+        nr::KILL => proc::kill_group(if a == -1 { 0 } else { a.unsigned_abs() }, a == -1, b),
+        nr::SETPGID => proc::group(prism_abi::link::GROUP_SET, a, b),
+        nr::GETPGID => proc::group(prism_abi::link::GROUP_GET, a, 0),
+        nr::GETPGRP => proc::group(prism_abi::link::GROUP_GET, 0, 0),
+        nr::GETSID => proc::group(prism_abi::link::GROUP_SESSION, a, 0),
+        nr::SETSID => proc::group(prism_abi::link::GROUP_NEW_SESSION, 0, 0),
+        // SAFETY: the C library's arguments.
+        nr::EXECVE => unsafe { proc::exec(a, b, c) },
         // ARCH_SET_FS: the C library's thread pointer (the kernel keeps it with the thread).
         nr::ARCH_PRCTL if a == 0x1002 => prism_rt::thread::set_fs_base(b as u64).map(|_| 0).map_err(|_| EINVAL),
         nr::ARCH_PRCTL => Err(EINVAL),

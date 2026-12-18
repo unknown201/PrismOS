@@ -82,6 +82,9 @@ static void *fork_thread(void *arg)
 	return (void *)(long)!ok;
 }
 
+static volatile sig_atomic_t fork_got;
+static void fork_usr(int sig) { fork_got = sig; }
+
 static void forks(void)
 {
 	/* Memory: the child has the parent's as it was, and each side's writes are its own. */
@@ -233,6 +236,85 @@ static void forks(void)
 	long total = sv != (void *)-1 ? sv[0] : -1;
 	int gone = shmctl(shm, IPC_RMID, NULL) == 0 && shmget(0x5eed, 0, 0) == -1 && errno == ENOENT && semctl(sem, 0, IPC_RMID) == 0;
 	step("System V: a segment and a semaphore by key, shared with a forked child; 4000 increments under the semaphore; removed", shm >= 0 && again == -1 && eexist == EEXIST && sem >= 0 && empty && set1 && swaited && total == 4000 && stat && gone, "shmget %d, semget %d, child status %#x, total %ld, stat %d, removed %d", shm, sem, sst, total, stat, gone);
+
+	/* fork, then exec: another program takes the child's place, with the arguments, the
+	 * environment and the descriptors that are not close-on-exec; the parent waits for
+	 * the id fork gave it. A program that is not there: ENOENT, and the child goes on. */
+	int ep[2];
+	pipe(ep);
+	int hidden = fcntl(ep[0], F_DUPFD_CLOEXEC, 50);
+	pid_t ex = fork();
+	if (ex == 0) {
+		char wfd[16], hfd[16];
+		snprintf(wfd, sizeof wfd, "%d", ep[1]);
+		snprintf(hfd, sizeof hfd, "%d", hidden);
+		setenv("FORK_EXEC", "yes", 1);
+		execl("/bin/no-such-program", "no-such-program", (char *)NULL);
+		if (errno != ENOENT) _exit(98);
+		execl("/bin/c-sock-child", "c-sock-child", "execd", wfd, hfd, (char *)NULL);
+		_exit(100 + errno);
+	}
+	close(ep[1]);
+	char said[8] = "";
+	ssize_t sn = ex > 0 ? read(ep[0], said, sizeof said - 1) : -1;
+	int est = 0;
+	pid_t ew = ex > 0 ? waitpid(ex, &est, 0) : -1;
+	close(ep[0]);
+	close(hidden);
+	step("fork then exec: the new program has the arguments, the environment and the open pipe, not the close-on-exec descriptor; its exit status comes back under the forked id", ex > 0 && sn == 3 && !strcmp(said, "Eyc") && ew == ex && WIFEXITED(est) && WEXITSTATUS(est) == 7, "fork %d, said '%s' (%zd), waited %d, status %#x", (int)ex, said, sn, (int)ew, est);
+
+	/* Signals within the tree: a child signals its parent, and a child its sibling. */
+	struct sigaction sa = { .sa_handler = fork_usr };
+	sigaction(SIGUSR2, &sa, NULL);
+	pid_t sa1 = fork();
+	if (sa1 == 0) {
+		sa.sa_handler = fork_usr;
+		sigaction(SIGUSR1, &sa, NULL);
+		for (int i = 0; i < 5000 && !fork_got; i++) usleep(1000);
+		_exit(fork_got == SIGUSR1 ? 3 : 4);
+	}
+	pid_t sa2 = fork();
+	if (sa2 == 0) {
+		usleep(50000);
+		int a = kill(sa1, SIGUSR1), b = kill(getppid(), SIGUSR2);
+		_exit(a == 0 && b == 0 ? 0 : 5);
+	}
+	int sgs1 = 0, sgs2 = 0;
+	while (waitpid(sa1, &sgs1, 0) == -1 && errno == EINTR);
+	while (waitpid(sa2, &sgs2, 0) == -1 && errno == EINTR);
+	for (int i = 0; i < 2000 && !fork_got; i++) usleep(1000);
+	step("signals within the tree: a forked child signals its sibling and its parent", sa1 > 0 && sa2 > 0 && WIFEXITED(sgs1) && WEXITSTATUS(sgs1) == 3 && WIFEXITED(sgs2) && WEXITSTATUS(sgs2) == 0 && fork_got == SIGUSR2, "sibling status %#x, sender status %#x, parent got %d", sgs1, sgs2, (int)fork_got);
+
+	/* Process groups and sessions: names within the tree. */
+		int lead = getpgrp() == me && getsid(0) == me && setsid() == -1 && errno == EPERM;
+	pid_t ss = fork();
+	if (ss == 0) {
+		pid_t mine = getpid();
+		int ok = getpgrp() == me && setsid() == mine && getsid(0) == mine && getpgrp() == mine && setsid() == -1 && errno == EPERM;
+		_exit(ok ? 0 : 1);
+	}
+	int sidst = 0;
+	waitpid(ss, &sidst, 0);
+	pid_t g1 = fork();
+	if (g1 == 0) { for (;;) pause(); }
+	pid_t g2 = fork();
+	if (g2 == 0) { for (;;) pause(); }
+	int grouped = setpgid(g1, g1) == 0 && setpgid(g2, g1) == 0 && getpgid(g2) == g1 && getpgid(g1) == g1;
+	int nogroup = setpgid(g2, 999999) == -1 && errno == EPERM;
+	int sent = kill(-g1, SIGTERM) == 0;
+	int gs1 = 0, gs2 = 0;
+	waitpid(g1, &gs1, 0);
+	waitpid(g2, &gs2, 0);
+	int none = kill(-g1, 0) == -1 && errno == ESRCH;
+	step("process groups and sessions: setsid in a child, two children in one group ended by one kill(-group), which then is nobody", lead && WIFEXITED(sidst) && WEXITSTATUS(sidst) == 0 && grouped && nogroup && sent && WIFSIGNALED(gs1) && WTERMSIG(gs1) == SIGTERM && WIFSIGNALED(gs2) && WTERMSIG(gs2) == SIGTERM && none, "leader %d, setsid child %#x, grouped %d, refused %d, sent %d, statuses %#x %#x, gone %d", lead, sidst, grouped, nogroup, sent, gs1, gs2, none);
+
+	/* Left behind on purpose: a child in a session of its own that ignores SIGTERM. The
+	 * tree still ends with its first process (procd's log shows it ended). */
+	if (fork() == 0) {
+		setsid();
+		signal(SIGTERM, SIG_IGN);
+		for (;;) pause();
+	}
 	free(heap);
 	munmap(map, 4 << 20);
 }
@@ -1570,6 +1652,12 @@ int main(int argc, char **argv)
 		step("MAP_POPULATE beyond the budget is ENOMEM; within it, given; address space without memory (MAP_NORESERVE) is not counted", m == MAP_FAILED && e == ENOMEM && l != MAP_FAILED && s != MAP_FAILED, "%p errno %d, %p, %p", m, e, l, s);
 		puts(failed ? "c-posix-check: oom FAILED" : "c-posix-check: oom OK");
 		return failed != 0;
+	}
+	if (argc > 3 && !strcmp(argv[1], "execd")) {
+		/* What a forked child of c-fork-check became (execl): says what it finds. */
+		const char *env = getenv("FORK_EXEC");
+		char say[3] = { 'E', env && !strcmp(env, "yes") ? 'y' : 'n', fcntl(atoi(argv[3]), F_GETFD) == -1 && errno == EBADF ? 'c' : 'o' };
+		return write(atoi(argv[2]), say, 3) == 3 ? 7 : 8;
 	}
 	if (argc > 1 && !strcmp(argv[1], "fork")) {
 		forks();

@@ -730,7 +730,7 @@ pub mod link {
     /// killed: the signal's number); the child is forgotten. Label 2: none has ended yet.
     /// Label 1 with ECHILD: no such child.
     pub const WAIT: u64 = 4;
-    /// End a child, or a detached process of the caller's tree: data[0] = its process
+    /// End a child, or a running process of the caller's tree: data[0] = its process
     /// id, data[1] = the signal to report as its end.
     pub const KILL: u64 = 5;
     /// Share a pipe with children to come: cap[0] = its frame (`PIPE_PAGES` pages, a
@@ -755,7 +755,7 @@ pub mod link {
     /// The most sockets one `SPAWN` hands over.
     pub const SPAWN_SOCKETS: usize = 64;
 
-    /// A signal for a child, or for a detached process of the caller's tree: data[0] =
+    /// A signal for a child, or for a running process of the caller's tree: data[0] =
     /// its process id, data[1] = the signal. The child's
     /// C library takes it with `SIGNALS` and acts on it (its handler, or the default).
     pub const SIGNAL: u64 = 9;
@@ -882,6 +882,30 @@ pub mod link {
     pub const SEG_CREATE: u64 = 1;
     pub const SEG_EXCLUSIVE: u64 = 2;
     pub const SEG_MAX: usize = 256;
+    /// `execve` for a process that is not its tree's first: as `SPAWN` (no detached
+    /// flag), and the new process takes the caller's place: its parent, its children, its
+    /// process group and session, and the id its parent knows it by (`WAIT` reports that
+    /// id; `KILL` and `SIGNAL` take it). The caller is ended; there is no reply then.
+    /// Refused with ENOSYS for a tree's first process (the workload is that process).
+    pub const EXEC: u64 = 32;
+    /// Process groups and sessions, which are names within a tree and nothing more (a
+    /// tree still ends with its first process, whatever session a process is in):
+    /// data[0] = `GROUP_*`, data[1] = a process of the caller's tree (0: the caller),
+    /// data[2] = the group for `GROUP_SET`. Reply: data[0] = the group or session.
+    pub const GROUP: u64 = 33;
+    pub const GROUP_GET: u64 = 0;
+    /// `setpgid`: of the caller or a child of its, into its own group or one of its session.
+    pub const GROUP_SET: u64 = 1;
+    pub const GROUP_SESSION: u64 = 2;
+    /// `setsid`: the caller leads a new session and group (EPERM for a group's leader).
+    pub const GROUP_NEW_SESSION: u64 = 3;
+    /// data[2] of `KILL` and `SIGNAL`: whom data[0] names. `TO_GROUP`: the running
+    /// processes of the caller's tree in the group data[0] (0: the caller's own group),
+    /// `TO_ALL`: every running process of the tree. The caller itself is never signalled
+    /// by procd: the reply's data[0] is 1 if it is among those named.
+    pub const TO_PROCESS: u64 = 0;
+    pub const TO_GROUP: u64 = 1;
+    pub const TO_ALL: u64 = 2;
 
     pub const PASS_PIPE_READ: u64 = 0;
     pub const PASS_PIPE_WRITE: u64 = 1;
