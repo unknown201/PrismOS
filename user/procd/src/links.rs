@@ -723,9 +723,9 @@ fn exec_first(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot
 fn fork(caller: u64, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<CapSlot>, mem: Fork) -> Result<u64, (u64, String)> {
     let parent = {
         let t = crate::TABLE.lock();
-        t.procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| (p.services.clone(), p.console_ref.clone(), p.priority, p.label.clone(), p.vif.map(|v| v.0)))
+        t.procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| (p.services.clone(), p.console_ref.clone(), p.priority, p.label.clone(), p.vif.map(|v| v.0), p.binary.clone()))
     };
-    let (services, console_ref, priority, label, interface) = parent.ok_or((ESRCH, String::from("no such process")))?;
+    let (services, console_ref, priority, label, interface, binary) = parent.ok_or((ESRCH, String::from("no such process")))?;
     let offered = {
         let mut l = LINKS.lock();
         l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
@@ -736,17 +736,9 @@ fn fork(caller: u64, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<Cap
     if services.iter().any(|s| s == "linux") {
         return Err((EINVAL, String::from("not a native program")));
     }
-    // Its own program: the manifest names the file (a spawned child's label is the
-    // program alone, a workload's is program/component).
-    let mut names = label.split('/');
-    let (program, component) = (names.next().unwrap_or(""), names.next());
-    let manifest = crate::load_manifest(program, "").map_err(|e| (ENOENT, e))?;
-    let binary = match (component, manifest.components.as_slice()) {
-        (Some(c), all) if all.iter().any(|k| k.name == c) => all.iter().find(|k| k.name == c).map(|k| k.binary.clone()),
-        (_, [one]) => Some(one.binary.clone()),
-        _ => None,
-    }
-    .ok_or((EINVAL, alloc::format!("{label}: which program file it runs is not known")))?;
+    // Its own program (a spawned child's label is the program alone, a workload's is
+    // program/component).
+    let program = label.split('/').next().unwrap_or("");
     {
         let l = LINKS.lock();
         for (id, ends) in &pipes {
@@ -761,7 +753,12 @@ fn fork(caller: u64, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<Cap
     let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
     let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached: false, fork: Some(mem) };
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
-    crate::spawn_local_with(&binary, "", &console_ref, program, &alloc::format!("fork of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
+    let pid = crate::spawn_local_with(&binary, "", &console_ref, program, &alloc::format!("fork of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))?;
+    // The libraries its parent has open are its own too: it asks for their code again.
+    for lib in LINKS.lock().libraries.iter_mut().filter(|lib| lib.holders.contains(&caller)) {
+        lib.holders.push(pid);
+    }
+    Ok(pid)
 }
 
 /// The thread that answers `slots::LINK` requests.

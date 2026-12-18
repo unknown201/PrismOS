@@ -1,0 +1,4 @@
+# Built by tools/build_dyn_check.py: fork in a dynamically linked program.
+[program]
+name = "dyn-fork-check"
+services = ["store", "spawn"]

@@ -3,7 +3,7 @@
 
     python tools/build_musl.py && cargo xtask sdk && python tools/build_dyn_check.py
     cargo xtask probe-boot --service redis
-    python tools/test_app_compat.py --run "run dyn-check" --run "run dyn-cxx-check" --run "run sdk-dyn-cmake-check" --expect " OK"
+    python tools/test_app_compat.py --run "run dyn-check" --run "run dyn-cxx-check" --run "run sdk-dyn-cmake-check" --run "run dyn-fork-check" --expect " OK"
 
 dyn-check (C): libdynpart.so linked in, dyn-plugin.so loaded with dlopen, dyn-textrel.so
 (a library with text relocations, which must not load). dyn-cxx-check (C++): libdyncxx.so,
@@ -41,6 +41,7 @@ def main():
     run(cc, *flags, '-fPIC', '-shared', '-o', BUILD / 'dyn-plugin.so', SRC / 'plugin.c', f'-L{BUILD}', '-ldynpart')
     run(cc, *flags, '-o', BUILD / 'dyn-check', SRC / 'main.c', f'-L{BUILD}', '-ldynpart')
     staged = ['libdynpart.so', 'dyn-plugin.so', 'dyn-check']
+    run(cc, *flags, '-o', BUILD / 'dyn-fork-check', SRC / 'forkmain.c', f'-L{BUILD}', '-ldynpart')
     # A library whose text needs relocating: compiled by clang itself, without the
     # wrapper's position-independent code, and linked with the text left writable.
     llvm = Path((SDK / 'llvm.txt').read_text().strip())
@@ -67,6 +68,8 @@ def main():
         staged.append(name)
     for name in staged:
         run('cargo', 'xtask', 'sdk-add', BUILD / name)
+    # (With a manifest of its own: it needs `spawn` to fork.)
+    run('cargo', 'xtask', 'sdk-add', BUILD / 'dyn-fork-check', SRC / 'dyn-fork-check.manifest.toml')
     print(f'build_dyn_check: {", ".join(staged)} staged in out/sdk-programs')
 
 

@@ -98,7 +98,9 @@ impl Snapshot {
 /// Load an image into `process` at `load_base`: its relative relocations applied, each
 /// page with the rights its segment asks for, never writable and executable at once.
 /// Returns the entry point.
-fn load_image(process: CapSlot, pool: CapSlot, elf: &prism_elf::Elf, load_base: u64, name: &str) -> Result<u64, String> {
+/// `snap`: a forked child's writable pages are its parent's, from the snapshot (the
+/// fresh copies of those pages made here are not mapped, and go with the frame).
+fn load_image(process: CapSlot, pool: CapSlot, elf: &prism_elf::Elf, load_base: u64, name: &str, snap: Option<&Snapshot>) -> Result<u64, String> {
     if elf.writable_code() {
         return Err(alloc::format!("{name}: a segment is writable and executable"));
     }
@@ -124,7 +126,18 @@ fn load_image(process: CapSlot, pool: CapSlot, elf: &prism_elf::Elf, load_base: 
         if rights.is_empty() {
             continue;
         }
-        mem::map_into(process, image, load_base + page * PAGE_SIZE, rights, page, 1).map_err(|e| alloc::format!("map {name}: {e:?}"))?;
+        let at = load_base + page * PAGE_SIZE;
+        let mapped = match snap {
+            Some(snap) if w => match snap.find(at, 1) {
+                Some((first, _)) => mem::map_into(process, snap.cap, at, Rights::RW, first, 1).map_err(|e| alloc::format!("fork: map the data of {name}: {e:?}")),
+                None => Err(alloc::format!("fork: the snapshot lacks the writable page of {name} at {at:#x}")),
+            },
+            _ => mem::map_into(process, image, at, rights, page, 1).map_err(|e| alloc::format!("map {name}: {e:?}")),
+        };
+        if let Err(e) = mapped {
+            let _ = cap::delete(image);
+            return Err(e);
+        }
     }
     let _ = cap::delete(image);
     Ok(entry)
@@ -440,9 +453,8 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
     let process = thread::process_create_charged(flags, spec.cap_slots, spec.pool).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, spec.binary);
     let snap = spec.fork.map(|f| Snapshot::read(f.snap)).transpose()?;
-    if snap.is_some() && image.interp {
-        return Err(String::from("fork: not for a dynamically linked program yet"));
-    }
+    // (The shared C library's pages, for the snapshot's entries below.)
+    let mut library = (0, 0);
     image.map(process, spec.pool, snap.as_ref())?;
     let entry_point = image.entry;
     // A dynamically linked program starts in the shared C library, which links it.
@@ -452,7 +464,8 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
             if !libc.pie {
                 return Err(alloc::format!("{} is not a shared object", prism_abi::LIBC_NAME));
             }
-            load_image(process, spec.pool, &libc, prism_abi::LIBC_BASE, prism_abi::LIBC_NAME)?
+            library = (prism_abi::LIBC_BASE, prism_abi::LIBC_BASE + libc.page_count() * PAGE_SIZE);
+            load_image(process, spec.pool, &libc, prism_abi::LIBC_BASE, prism_abi::LIBC_NAME, snap.as_ref())?
         }
         _ if image.interp => return Err(alloc::format!("{}: dynamically linked, and no shared C library was given", spec.binary)),
         _ => entry_point,
@@ -464,10 +477,10 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
         let (base, end) = (image.load_base, image.load_base + image.pages * PAGE_SIZE);
         for &(at, first, count) in &snap.entries {
             let to = at + count * PAGE_SIZE;
-            if at >= base && to <= end {
+            if (at >= base && to <= end) || (at >= library.0 && to <= library.1) {
                 continue;
             }
-            if at < end && to > base {
+            if (at < end && to > base) || (at < library.1 && to > library.0) {
                 return Err(String::from("fork: a range of the snapshot lies across the image's end"));
             }
             mem::map_into(process, snap.cap, at, Rights::RW, first, count).map_err(|e| alloc::format!("fork: map the parent's memory at {at:#x}: {e:?}"))?;
