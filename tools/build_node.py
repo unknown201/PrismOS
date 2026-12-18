@@ -39,8 +39,8 @@ HOST = OUT / 'node-host'
 RELEASE = WORK / 'out/Release'
 
 # The first configuration: as small as it goes; each part is switched back on as its own step.
-CONFIGURE = ['--dest-os=prismos', '--dest-cpu=x64', '--cross-compiling', '--ninja', '--without-intl', '--without-node-snapshot', '--without-node-code-cache',
-             '--without-inspector', '--without-npm', '--without-amaro', '--without-lief', '--without-ffi', '--without-sqlite', '--openssl-no-asm',
+CONFIGURE = ['--dest-os=prismos', '--dest-cpu=x64', '--cross-compiling', '--ninja', '--with-intl=small-icu', '--without-node-snapshot', '--without-node-code-cache',
+             '--without-npm', '--without-amaro', '--without-lief', '--without-ffi', '--openssl-no-asm',
              '--v8-disable-temporal-support', '--fully-static', '--enable-d8']
 
 # Rules of the top ninja file as GYP writes them for a Unix build machine, and what a
@@ -55,6 +55,15 @@ RULES = {
     'copy': 'command = cmd /c copy /y $in $out > nul\n  description = COPY $in $out',
 }
 # Actions that run a program of the host toolset: taken out (see the module text).
+# ICU's data tools (Intl): Windows programs of out/node-host, copied beside the target's
+# outputs by `host`, where the data steps look for them.
+# out/node-host with Intl (once; no download, ICU is in Node's source):
+#   set GYP_MSVS_VERSION=2022 and GYP_MSVS_OVERRIDE_PATH=<the Visual Studio folder>, then in out/node-host
+#   python configure.py --ninja --with-intl=small-icu <the other switches of its config.status>
+#   ninja -C out/Release genccode icupkg genrb iculslocs gen-regexp-special-case
+# gen-regexp-special-case links with one symbol twice (absl::Mutex::Dtor, in abseil and in
+# v8_libbase): /FORCE:MULTIPLE in the ldflags of its ninja file.
+HOST_COPIED = ('genccode', 'icupkg', 'genrb', 'iculslocs')
 HOST_ACTIONS = ('torque', 'mksnapshot', 'node_js2c', 'bytecode_builtins_list_generator', 'gen-regexp-special-case')
 
 
@@ -127,6 +136,16 @@ def fix_ninja():
                 continue
             if st.startswith('build ') and 'obj.host' in st:
                 st, changed = re.sub(r'(?:\$\n)?\s+obj\.host\S+', '', st), True
+            # A stamp that waits for a host program by its name (node_base waits for
+            # node_js2c once the inspector's generated sources hang on it).
+            if st.startswith('build ') and ': stamp ' in st and any(re.search(rf'(?<=\s){a}(?=\s|$)', st) for a in HOST_ACTIONS + HOST_COPIED):
+                for a in HOST_ACTIONS + HOST_COPIED:
+                    st = re.sub(rf'(?<=\s){a}(?=\s|$)', '', st)
+                st = re.sub(r'\$\n\s*$', '', st)
+                changed = True
+            # ICU's icutrim.py starts its tools through cmd.exe, which wants a full path.
+            if 'icutrim.py -P ../../out/Release ' in st:
+                st, changed = st.replace('icutrim.py -P ../../out/Release ', f'icutrim.py -P {RELEASE.as_posix()} '), True
             out.append(st)
         if changed:
             path.write_text('\n'.join(out), encoding='utf-8', newline='\n')
@@ -146,7 +165,12 @@ def host():
     Windows configuration of the same source; their outputs depend on the flags they
     are given here, not on the system they run on)."""
     actions = json.loads((RELEASE / 'host-actions.json').read_text(encoding='utf-8'))
-    for name in ('torque', 'bytecode_builtins_list_generator', 'node_js2c'):
+    for name in HOST_COPIED:
+        if (HOST / 'out/Release' / f'{name}.exe').is_file():
+            shutil.copy(HOST / 'out/Release' / f'{name}.exe', RELEASE / f'{name}.exe')
+    for name in ('torque', 'bytecode_builtins_list_generator', 'gen-regexp-special-case', 'node_js2c'):
+        if name not in actions:   # (the regexp tables are made only with Intl)
+            continue
         exe = HOST / 'out/Release' / f'{name}.exe'
         if not exe.is_file():
             sys.exit(f'build_node: no {exe} (see the module text)')

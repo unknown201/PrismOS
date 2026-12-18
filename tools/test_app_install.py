@@ -1,33 +1,41 @@
-"""A Node app installed as a package, from a repository. QEMU only.
+"""Node and a Node app installed as packages, from a repository. QEMU only.
 
     python tools/build_node.py stage node
-    cargo xtask build && cargo xtask probe-boot --service redis
+    cargo xtask build
     python tools/test_app_install.py
 
-The other checks of `/app` put the app's archive and manifest on the test volume, where
-procd finds them as part of the boot media. Here the app is a package: this PC serves a
-repository (index.txt and an archive, as `cargo xtask publish` lays them out) and the
-node installs `hello-app` from it with `pkg install`: a service's manifest and its app
-archive (`app = "hello-app-app.tar"`), which go into the store, and which procd then
-hands to the program read-only as /app.
+The other checks of `/app` put Node, the app's archive and the manifests on a test
+volume, where procd finds them as part of the boot media. Here they are packages and
+there is no test volume: this PC serves a repository (index.txt and archives, as `cargo
+xtask publish` lays them out) and the node installs `node` (Node itself, 90 MiB) and
+`hello-app` (a service's manifest and its app archive, `app = "hello-app-app.tar"`) from
+it with `pkg install`. pkgd streams a package into the store as it arrives
+(user/pkgd/src/stream.rs); procd then starts Node from the store and hands it the app
+read-only as /app.
 
-Node itself still comes from the test volume: pkgd takes a package of at most 16 MiB
-(`MAX_BODY`) and holds an installed package's files in its own memory, and Node is 75
-MiB. `pkg install node` is tried and must be refused in so many words (`--node` skips
-nothing else; it is part of the test until pkgd can take it).
-
-It passes when the app's install says it is stored, `run hello-app` prints what its
-main.js computes from a module and a data file under /app, and a write under /app is
-refused. The store of the run is a snapshot: nothing is kept, and a second boot from
-the store is not part of this test.
+It passes when
+- before the installs `run hello-app` says it is not installed;
+- a package whose content does not match the index's digest is refused, and nothing of
+  it is installed (`run bad-app` says so) or left in the store (`store find incoming`);
+- Node's install says it is stored, and pkgd's own memory grew by less than 4 MiB while
+  it took the 90 MiB (pkgd prints its memory before, at most and after);
+- `run hello-app` prints what its main.js computes from a module and a data file under
+  /app, and a write under /app is refused;
+- after `svc reboot` and a second start of the machine on the same disk both packages
+  are read back and `run hello-app` prints the same, with no repository. (The disk is a
+  qcow2 overlay on out/prismos.img made for the run with qemu-img and removed after it:
+  the image itself is not written.)
 """
 import http.server
 import io
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -81,6 +89,42 @@ def package(folder, name, kind, files):
     return f'{name} {VERSION} {kind} {path.name} {len(body)} {digest}\n'
 
 
+def boot(disk):
+    """As test_service_caps.boot, on `disk` (an overlay that a second start sees again)."""
+    varsfile = OUT / 'ovmf-vars-app-install.fd'
+    shutil.copyfile(vm.QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    args = [str(vm.QEMU), *(['-accel', 'whpx'] if vm.ACCEL == 'whpx' else ['-cpu', 'Nehalem']), '-machine', 'q35', '-m', '2048', '-smp', '2',
+            '-drive', f'if=pflash,format=raw,readonly=on,file={vm.QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=qcow2,file={disk},if=none,id=disk0', '-device', 'virtio-blk-pci,drive=disk0',
+            '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
+            '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-serial', f'tcp:127.0.0.1:{vm.SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    end = time.monotonic() + 30
+    while True:
+        try:
+            s = socket.create_connection(('127.0.0.1', vm.SERIAL), 1)
+            s.settimeout(.2)
+            return p, s
+        except OSError:
+            if time.monotonic() > end or p.poll() is not None:
+                raise
+            time.sleep(.1)
+
+
+def wait(sl, pattern, timeout, start):
+    """`pattern` in what the console said from `start` on."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        m = re.search(pattern, sl.data[start:])
+        if m:
+            return m
+        sl.read_for(0.3)
+    raise AssertionError(f'no {pattern!r} in {timeout} s:\n' + sl.data[start:].decode(errors='replace')[-3000:])
+
+
 def main():
     node, node_manifest = OUT / 'sdk-programs/node', OUT / 'sdk-programs/node.manifest.toml'
     assert node.is_file() and node_manifest.is_file(), 'no staged node: python tools/build_node.py stage node'
@@ -88,10 +132,14 @@ def main():
     folder.mkdir(exist_ok=True)
     app = tar({'main.js': MAIN.encode(), 'lib/greet.js': GREET.encode(), 'data/name.txt': b'PrismOS\n'})
     index = '# name version kind file size blake3\n'
-    index += package(folder, 'node', 'program', {'node': node.read_bytes(), 'node.manifest.toml': node_manifest.read_bytes()})
-    volume = OUT / 'service-probe/boot.fat'
-    assert volume.is_file(), 'no test volume: cargo xtask probe-boot --service redis'
+    node_line = package(folder, 'node', 'program', {'node': node.read_bytes(), 'node.manifest.toml': node_manifest.read_bytes()})
+    node_bytes = int(node_line.split()[4])
+    index += node_line
     index += package(folder, 'hello-app', 'program', {'hello-app.manifest.toml': MANIFEST.encode(), 'hello-app-app.tar': app})
+    # A package whose archive is not what the index says: the digest of other content.
+    bad = package(folder, 'bad-app', 'program', {'bad-app.manifest.toml': MANIFEST.replace('hello-app', 'bad-app').encode(), 'bad-app-app.tar': app}).split()
+    bad[5] = bad[5][::-1] if bad[5] != bad[5][::-1] else '0' * 64
+    index += ' '.join(bad) + '\n'
     (folder / 'index.txt').write_text(index, newline='\n')
     asked = []
 
@@ -102,11 +150,11 @@ def main():
             if '/' in self.path.lstrip('/') or not path.is_file():
                 self.send_error(404)
                 return
-            body = path.read_bytes()
             self.send_response(200)
-            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Content-Length', str(path.stat().st_size))
             self.end_headers()
-            self.wfile.write(body)
+            with open(path, 'rb') as f:
+                shutil.copyfileobj(f, self.wfile, 1 << 20)
 
         def log_message(self, *a):
             pass
@@ -114,8 +162,12 @@ def main():
     repo = http.server.ThreadingHTTPServer(('127.0.0.1', vm.REPO), Repo)
     threading.Thread(target=repo.serve_forever, daemon=True).start()
     ok = False
+    want = 'hello-app: hello, PrismOS, from a package; data,lib,main.js; a write under /app: EROFS'
+    disk = OUT / 'app-install-disk.qcow2'
+    disk.unlink(missing_ok=True)
+    subprocess.run([vm.QEMU.parent / ('qemu-img' + vm.QEMU.suffix), 'create', '-q', '-f', 'qcow2', '-F', 'raw', '-b', OUT / 'prismos.img', disk], check=True)
     with open(OUT / 'app-install-serial.log', 'wb') as log:
-        p, s = vm.boot('app-install', ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={volume}', '-device', 'ide-hd,drive=probe-boot,bootindex=0'])
+        p, s = boot(disk)
         try:
             sl = vm.Serial(s, log)
             sl.until(rb'prism> ', 180)
@@ -124,28 +176,60 @@ def main():
             m = sl.command('run hello-app', rb'run failed: hello-app: not installed[^\r\n]*', 30)
             print('app-install: before:', m[0].decode(), flush=True)
             sl.command(f'pkg repo 10.0.2.2:{vm.REPO}', rb'prism> ')
-            # Node as a package is more than pkgd takes; it says so.
-            m = sl.command('pkg install node', rb'pkg install: [^\r\n]*', 300)
-            print('app-install: node (75 MiB):', m[0].decode(), flush=True)
-            assert b'response too large' in m[0], 'pkgd took a package of the size of Node: make it part of the test'
-            for name in ('hello-app',):
-                m = sl.command(f'pkg install {name}', rb'pkgd: installed ' + name.encode() + rb' [^\r\n]*', 300)
+            # Content that does not match the index is refused, and leaves nothing.
+            m = sl.command('pkg install bad-app', rb'pkg install: [^\r\n]*', 120)
+            print('app-install: bad-app:', m[0].decode(), flush=True)
+            assert b'BLAKE3 mismatch' in m[0], 'a package with the wrong digest was not refused for it'
+            m = sl.command('run bad-app', rb'run failed: bad-app: not installed[^\r\n]*', 30)
+            sl.command('store find incoming', rb'prism> ', 30)
+            left = sl.data.decode(errors='replace').replace('\r', '').rsplit('store find incoming', 1)[1]
+            print('app-install: after the refusal: bad-app is not installed; `store find incoming`:', ' '.join(left.split()) or '(nothing)', flush=True)
+            assert 'bad-app' not in left, 'the refused package left nodes in the store'
+            for name in ('node', 'hello-app'):
+                at = len(sl.data)
+                m = sl.command(f'pkg install {name}', rb'pkgd: installed ' + name.encode() + rb' [^\r\n]*', 600)
                 line = m[0].decode()
                 print('app-install:', line, flush=True)
                 assert line.rstrip().endswith('stored)'), 'the package is not in the store'
+                m = wait(sl, rb'pkgd: ' + name.encode() + rb': streamed in [^\r\n]*', 30, at)
+                line = m[0].decode()
+                print('app-install:', line, flush=True)
+                if name == 'node':
+                    before, most = (int(x) for x in re.search(r'memory (\d+) KiB before, (\d+) KiB at most', line).groups())
+                    assert most - before < 4096, f'pkgd grew by {most - before} KiB while it took {node_bytes >> 20} MiB'
+                    print(f'app-install: pkgd grew by {most - before} KiB at most while it took {node_bytes >> 20} MiB', flush=True)
+            sl.read_for(2)
             m = sl.command('run hello-app', rb'hello-app: [^\r\n]*', 60)
             line = m[0].decode().strip()
             print('app-install:', line, flush=True)
-            want = 'hello-app: hello, PrismOS, from a package; data,lib,main.js; a write under /app: EROFS'
             assert line == want, f'expected {want!r}'
-            sl.command('pkg list', rb'prism> ', 30)
-            listed = [l.strip() for l in sl.data.decode(errors='replace').replace('\r', '').splitlines() if re.match(r'\s*(node|hello-app)\s', l)]
-            print('app-install: pkg list:', ' | '.join(listed[-2:]), flush=True)
+            sl.command('stop hello-app', rb'prism> ', 30)
+            # The same disk after a restart: the packages are there, with no repository.
+            try:
+                sl.command('svc reboot', rb'kernel: reboot requested', 60)
+            except (OSError, RuntimeError):
+                pass  # (QEMU leaves at the reset, -no-reboot, and the console with it.)
+            p.wait(30) if p.poll() is None else None
+            p.kill()
+            s.close()
+            p, s = boot(disk)
+            sl = vm.Serial(s, log)
+            sl.until(rb'prism> ', 240)
+            sl.read_for(3)
+            restored = sorted(set(re.findall(rb'pkgd: restored (?:node|hello-app) [^\r\n]*', sl.data)))
+            print('app-install: after the restart:', ' | '.join(r.decode() for r in restored), flush=True)
+            assert len(restored) == 2, 'the two packages were not read back from the store'
+            m = sl.command('run hello-app', rb'hello-app: [^\r\n]*', 90)
+            line = m[0].decode().strip()
+            print('app-install: after the restart:', line, flush=True)
+            assert line == want, f'expected {want!r}'
             sl.command('stop hello-app', rb'prism> ', 30)
             ok = True
         finally:
             p.kill()
             repo.shutdown()
+            p.wait(10)
+            disk.unlink(missing_ok=True)
     print(f'app-install: asked of the repository: {" ".join(asked)}')
     print('app-install: PASS' if ok else 'app-install: FAIL')
     sys.exit(0 if ok else 1)

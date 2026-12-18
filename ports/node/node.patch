@@ -327,6 +327,19 @@ index 9363910..fcacaeb 100644
    return gettid();
  #else
    return static_cast<int>(reinterpret_cast<intptr_t>(pthread_self()));
+diff --git a/deps/v8/src/libsampler/sampler.cc b/deps/v8/src/libsampler/sampler.cc
+index 5b4b520..c99491f 100644
+--- a/deps/v8/src/libsampler/sampler.cc
++++ b/deps/v8/src/libsampler/sampler.cc
+@@ -411,7 +411,7 @@ void SignalHandler::FillRegisterState(void* context, RegisterState* state) {
+ #elif V8_OS_ZOS
+   __mcontext_t_* mcontext = reinterpret_cast<__mcontext_t_*>(context);
+ #endif
+-#if V8_OS_LINUX
++#if V8_OS_LINUX || V8_OS_PRISMOS
+ #if V8_HOST_ARCH_IA32
+   state->pc = reinterpret_cast<void*>(mcontext.gregs[REG_EIP]);
+   state->sp = reinterpret_cast<void*>(mcontext.gregs[REG_ESP]);
 diff --git a/deps/v8/third_party/abseil-cpp/absl/base/config.h b/deps/v8/third_party/abseil-cpp/absl/base/config.h
 index 39d60e3..a2db595 100644
 --- a/deps/v8/third_party/abseil-cpp/absl/base/config.h

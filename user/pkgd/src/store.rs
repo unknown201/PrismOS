@@ -38,12 +38,13 @@ pub struct Record {
     pub version: String,
     pub kind: String,
     pub digest: String,
-    pub archive: Vec<u8>,
+    /// How many files of it are installed.
+    pub files: usize,
 }
 
 const KINDS: [&str; 9] = ["program", "command", "service", "linux", "ui", "kernel", "manifest", "firmware", "cuda"];
 
-fn version_tag(v: &str) -> Option<String> {
+pub(crate) fn version_tag(v: &str) -> Option<String> {
     (v != "-" && !v.is_empty()).then(|| alloc::format!("version:{v}"))
 }
 
@@ -71,6 +72,12 @@ fn extra_tags(fname: &str) -> &'static [&'static str] {
     if fname.eq_ignore_ascii_case("doc/README.md") { &["readme", "welcome"] } else { &[] }
 }
 
+/// A package file's identity tag, what it is, its alias and its extra tags.
+pub(crate) fn tags_of(fname: &str, kind: &str) -> (String, &'static str, String, &'static [&'static str]) {
+    let (ident, what, alias) = file_tags(fname, kind);
+    (ident, what, alias, extra_tags(fname))
+}
+
 fn alias_opt(alias: &str) -> Option<&str> {
     (!alias.is_empty()).then_some(alias)
 }
@@ -90,14 +97,14 @@ pub fn restore() -> Result<Vec<Record>, String> {
             dprintln!("pkgd: SECURITY VIOLATION: package {name} (node {id}) does not match its digest ({err}); refused");
             continue;
         }
-        let archive = s.read_all(id).map_err(e)?;
+        let files = s.find(&alloc::format!("origin:{name} installed")).map_err(e)?.len();
         let kind = st.tags.iter().find(|t| KINDS.contains(&t.as_str())).cloned().unwrap_or_else(|| String::from("program"));
         out.push(Record {
             name: name.to_string(),
             version: st.tag_value("version").unwrap_or("-").to_string(),
             kind,
             digest: hex(&st.digest.unwrap_or([0; 32])),
-            archive,
+            files,
         });
     }
     Ok(out)
@@ -220,8 +227,9 @@ pub fn remove_package(name: &str) -> Result<bool, String> {
 /// Reinstalls the previous version of a package: its archive and the files that came with
 /// it get `installed` (and their aliases) back. Returns (version, kind, archive) of what is
 /// installed now, or None when no previous version is kept (then the package is removed and
-/// the boot image's copies are installed).
-pub fn rollback_package(name: &str) -> Result<Option<(String, String, Vec<u8>)>, String> {
+/// the boot image's copies are installed). The archive is not read: what comes back is
+/// (version, kind, digest, files, a service's binary).
+pub fn rollback_package(name: &str) -> Result<Option<(String, String, String, usize, Option<Vec<u8>>)>, String> {
     let s = store();
     let tag = alloc::format!("package:{name}");
     let current = s.installed(&tag).map_err(e)?;
@@ -244,8 +252,9 @@ pub fn rollback_package(name: &str) -> Result<Option<(String, String, Vec<u8>)>,
             let _ = s.alias_set(id, &a, true);
         }
     }
-    let archive = s.read_all(prev).map_err(e)?;
-    Ok(Some((version, kind, archive)))
+    let files = s.find(&alloc::format!("origin:{name} installed")).map_err(e)?.len();
+    let binary = if kind == "service" { s.installed_bytes(&alloc::format!("program:{name}")).map_err(e)? } else { None };
+    Ok(Some((version, kind, hex(&st.digest.unwrap_or([0; 32])), files, binary)))
 }
 
 /// Drops nodes nothing uses any more: boot-image copies from earlier builds, and package

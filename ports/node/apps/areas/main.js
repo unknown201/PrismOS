@@ -5,7 +5,8 @@
 //
 // One line an area: `node-areas: ok|FAIL|absent <area>: <what was seen>`, then
 // `node-areas: done: ...`. `absent` is a part this build of Node was configured without
-// (tools/build_node.py: no ICU, no inspector); the check says how its absence shows.
+// (none since 2026-12-18: small-icu, the inspector and sqlite are in); the check says how
+// its absence shows.
 // /app/keys are Node's own test keys, /app/npm is npm from Node's source tree and
 // /app/pkgs two packages made by tools/build_node_app.py.
 'use strict';
@@ -125,26 +126,89 @@ const areas = {
   },
 
   async intl() {
-    const number = (1234567.891).toLocaleString('de-DE'), date = new Date(0).toLocaleDateString('de-DE', { timeZone: 'UTC' });
-    const facts = `1234567.891 in de-DE prints ${number}, the first day of 1970 prints ${date}, "ä" normalised to NFD has ${'ä'.normalize('NFD').length} code units, process.versions.icu is ${process.versions.icu}`;
+    const number = (1234567.891).toLocaleString('en-US'), german = (1234567.891).toLocaleString('de-DE');
     if (typeof Intl === 'undefined')
-      return ['absent', `no Intl object (built --without-intl): ${facts}`];
-    assert.strictEqual(number, '1.234.567,891');
-    return facts;
+      return ['absent', `no Intl object (built --without-intl): 1234567.891 prints ${number}, process.versions.icu is ${process.versions.icu}`];
+    assert.strictEqual(number, '1,234,567.891');
+    // The time zone data is in small-icu whatever the locales: Berlin in July is UTC+2.
+    const berlin = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' }).format(new Date(Date.UTC(2026, 6, 1, 12, 0)));
+    assert(berlin.startsWith('14:00'), berlin);
+    assert.strictEqual('ä'.normalize('NFD').length, 2);
+    // (Not Intl.Segmenter: small-icu is trimmed of every break iterator, tools/icu/icu_small.json.)
+    assert.deepStrictEqual(['b', 'a', 'B', 'A'].sort(new Intl.Collator('en').compare), ['a', 'A', 'b', 'B']);
+    assert.strictEqual(new Intl.PluralRules('en').select(1), 'one');
+    assert.strictEqual(new URL('http://bücher.example/').hostname, 'xn--bcher-kva.example');
+    const full = german === '1.234.567,891';
+    return `ICU ${process.versions.icu} (small-icu, locales ${Intl.NumberFormat.supportedLocalesOf(['en', 'de', 'ja']).join(',')}): en-US prints ${number}; de-DE prints ${german}${full ? '' : ' (English data only)'}; noon UTC on 1 July in Berlin is ${berlin}; NFD, collation, plural rules and an IDN host name are right; process.env.TZ is ${process.env.TZ}, the local zone is ${Intl.DateTimeFormat().resolvedOptions().timeZone}`;
   },
 
   async inspector() {
-    let how;
+    let inspector;
     try {
-      const inspector = require('inspector');
+      inspector = require('inspector');
       inspector.open(0, '127.0.0.1');
-      how = inspector.url();
-      inspector.close();
     } catch (e) {
       return ['absent', `built --without-inspector: require('inspector') says ${e.code}; process.features.inspector is ${process.features.inspector}`];
     }
+    const how = inspector.url();
     assert(/^ws:\/\/127\.0\.0\.1:\d+\//.test(how), how);
-    return `listening at ${how}`;
+    inspector.close();
+    // In the same process: a session that takes a CPU profile of a loop.
+    const session = new (require('inspector/promises').Session)();
+    session.connect();
+    await session.post('Profiler.enable');
+    await session.post('Profiler.start');
+    let x = 0; for (let i = 0; i < 3e6; i++) x += i % 7;
+    const { profile } = await session.post('Profiler.stop');
+    session.disconnect();
+    assert(profile.nodes.length > 1);
+    return `listening at ${how}; a session in the process took a CPU profile of a loop (${profile.nodes.length} nodes)`;
+  },
+
+  async inspector_attach() {
+    if (!process.features.inspector) return ['absent', 'built --without-inspector'];
+    const inspector = require('inspector');
+    inspector.open(0, '127.0.0.1');
+    const how = inspector.url();
+    // A debugger's view, from another process: the target list over HTTP, then one
+    // evaluation over the WebSocket. (The debugger is a child Node; the inspected
+    // process cannot answer its own connection while it waits for the answer.)
+    const client = `(async()=>{const how=process.argv[1];const list=await(await fetch('http://'+new URL(how).host+'/json/list')).json();
+      const ws=new WebSocket(how);ws.onopen=()=>ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{expression:'6*7+process.pid*0'}}));
+      ws.onmessage=m=>{const r=JSON.parse(m.data);if(r.id===1){console.log(JSON.stringify({n:list.length,title:list[0].title,value:r.result.result.value}));ws.close();}};
+      ws.onerror=e=>{console.log(JSON.stringify({error:String(e.message||e.error||e.type)}));process.exit(1);};})()`;
+    const child = await run(['-e', client, how]);
+    inspector.close();
+    assert(child.code === 0, JSON.stringify(child).slice(0, 600));
+    const { n, title, value: answer } = JSON.parse(child.out);
+    assert.strictEqual(answer, 42);
+    const list = { length: n, 0: { title } };
+    return `/json/list names ${list.length} target ("${list[0].title}"); Runtime.evaluate over the WebSocket gave ${answer}`;
+  },
+
+  async sqlite() {
+    let sqlite;
+    try { sqlite = require('node:sqlite'); } catch (e) { return ['absent', `built --without-sqlite: ${e.code}`]; }
+    const file = path.resolve('areas.db');
+    fs.rmSync(file, { force: true });
+    let db = new sqlite.DatabaseSync(file);
+    db.exec('create table t (k integer primary key, v text)');
+    const put = db.prepare('insert into t (v) values (?)');
+    db.exec('begin'); for (let i = 0; i < 200; i++) put.run(`row ${i}`); db.exec('commit');
+    db.close();
+    db = new sqlite.DatabaseSync(file);
+    const got = db.prepare('select count(*) n, max(v) m from t').get();
+    db.close();
+    assert.strictEqual(got.n, 200);
+    return `node:sqlite (SQLite ${process.versions.sqlite}): 200 rows written to a file in the store, read back after reopening (${fs.statSync(file).size} bytes)`;
+  },
+
+  async start() {
+    // What a child Node costs from spawn to exit, and what it holds when idle.
+    const times = [];
+    for (let i = 0; i < 7; i++) { const t0 = process.hrtime.bigint(); const r = await run(['-e', '0']); assert.strictEqual(r.code, 0); times.push(Number(process.hrtime.bigint() - t0) / 1e6); }
+    const sorted = times.slice(1).sort((a, b) => a - b);
+    return `a child Node from spawn to exit: first ${times[0].toFixed(0)} ms, then ${sorted[0].toFixed(0)} to ${sorted[5].toFixed(0)} ms (median ${sorted[3].toFixed(0)}); this file is ${fs.statSync(process.execPath).size} bytes`;
   },
 
   async jitless() {

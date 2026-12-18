@@ -387,6 +387,18 @@ finally, repeat the profile on VM 136's hardware class under KVM and with a file
 Decision (Josh, 2026-11-29): build native Node and bun anyway. That work is on branch
 `native-node`; its design is `docs/proposals/2026-11-29-native-node.md` there.
 
+State of the native work on 2026-12-18 (branch `native-node-2`, details and every number in
+the proposal): Node 26.13.1 runs natively, without linuxd, built with the SDK from the
+Node source: JIT under a write-execute grant or `--jitless`, start-up snapshot, worker
+threads, TLS, fetch, DNS, child processes, file watching, npm from local tarballs, and
+since this date Intl (small-icu, English only), the inspector and `node:sqlite`. Of
+1,959 of Node's own tests 1,774 pass; libuv's suite 343 of 450 with 31 skipped. Node is
+installed as a package (pkgd streams it into the store, 85 MiB, no growth of pkgd's
+memory) and an app folder beside it runs again after a restart. Not there: a shell for
+`exec` (41 of Node's child-process tests), sockets passed to a child (11), detached
+children (4, refused by design), full ICU. bun natively is a plan only, with a list of
+downloads waiting for a yes (proposal, "A native bun: the plan").
+
 Milestones for (b), kept because native Node uses netd too:
 
 1. Done: the corruption that killed Go programs (lost flags across a signal).
