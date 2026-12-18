@@ -1298,6 +1298,27 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 }
                 _ => Err(EINVAL),
             },
+            // `posix_fallocate` (mode 0): the file is at least offset + length long
+            // afterwards, the new part reading as zeros. The store keeps no space aside
+            // for a file, so a later write can still find it full; the other modes
+            // (holes, keeping the size) are not there (EOPNOTSUPP).
+            nr::FALLOCATE => match &f.get(a[0])?.lock().kind {
+                Kind::File { handle, id, .. } => {
+                    let end = match (u64::try_from(a[2]), u64::try_from(a[3])) {
+                        (Ok(at), Ok(len)) if len > 0 => at.checked_add(len).ok_or(EINVAL)?,
+                        _ => return Err(EINVAL),
+                    };
+                    if a[1] != 0 {
+                        return Err(95);
+                    }
+                    if size_of(*id)? < end {
+                        written(*id);
+                        store().truncate(*handle, end).map_err(errno)?;
+                    }
+                    Ok(0)
+                }
+                _ => Err(19),
+            },
             nr::UTIMENSAT => {
                 let set = time_given(a[2])?;
                 // The file: the one `dirfd` is open on (`futimens`), or a path's.
