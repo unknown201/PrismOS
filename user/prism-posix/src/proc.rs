@@ -49,6 +49,12 @@ const FD_TCP: u32 = 7;
 /// A bound TCP socket that does not listen yet: its port, its address and the token
 /// that makes it one listener for every process that has it (`net::share_of`).
 const FD_TCP_NEW: u32 = 8;
+/// A datagram socket: its handle at netd, its peer's address, its peer's port (bit 16:
+/// connected), its port; the last word its address. Held like a TCP socket.
+const FD_UDP: u32 = 9;
+/// In a forked child only: a descriptor the child makes again from what its copy of the
+/// parent's memory shows (an eventfd, a timerfd, an epoll instance, a named listener).
+const FD_AGAIN: u32 = 10;
 
 /// The spawn's file actions, as musl numbers them (src/process/fdop.h).
 const FDOP_CLOSE: u32 = 1;
@@ -403,9 +409,13 @@ pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u
             }
             let mut d = desc.lock();
             // (A bound socket gets its token now: parent and child listen on one listener.)
+            let mut udp = None;
             if let Kind::Net(sock) = &mut d.kind {
                 let _ = crate::net::share_of(sock);
+                // (A datagram socket is bound now if it was not.)
+                udp = crate::net::udp_passed(sock).and_then(Result::ok);
             }
+            let mut last = 0u32;
             let mut hand = |pipe: &Arc<Pipe>, ends: u64| -> Result<u32, i64> {
                 let id = pipe.share(make_shared)?;
                 let mut shared = SHARED.lock();
@@ -440,6 +450,22 @@ pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u
                     let (port, addr) = listener.unwrap_or((0, 0));
                     (FD_TCP, handle as u32, listener.is_some() as u32, port as u32, addr)
                 }
+                Kind::Net(Sock::Udp(_)) if udp.is_some() => {
+                    let [handle, peer, port, addr] = udp.unwrap();
+                    let offer = handle | prism_abi::net::HOLD_UDP;
+                    if !sockets.contains(&offer) {
+                        if sockets.len() == link::SPAWN_SOCKETS {
+                            lost(fd, named.is_none());
+                            continue;
+                        }
+                        sockets.push(offer);
+                    }
+                    last = addr as u32;
+                    (FD_UDP, handle as u32, (peer >> 16) as u32, (peer & 0xffff) as u32 | ((peer >> 63) as u32) << 16, port as u32)
+                }
+                // A forked child makes these again from its copy of this memory.
+                Kind::Net(Sock::Local(Obj::Event(_) | Obj::Timer(_))) | Kind::Net(Sock::Epoll(_)) | Kind::Net(Sock::Unix(None)) if named.is_none() => (FD_AGAIN, 0, 0, 0, 0),
+                Kind::Net(Sock::Local(Obj::Listener(l))) | Kind::Net(Sock::Unix(Some(l))) if named.is_none() && l.share() => (FD_AGAIN, 0, 0, 0, 0),
                 Kind::Net(Sock::Local(obj)) => match (obj, obj.pipes().as_slice()) {
                     (Obj::PipeRead(_), [(p, e)]) => (FD_PIPE, hand(p, *e)?, 0, 0, 0),
                     (Obj::PipeWrite(_), [(p, e)]) => (FD_PIPE + 1, hand(p, *e)?, 0, 0, 0),
@@ -455,7 +481,7 @@ pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u
                 }
             };
             let same = seen.iter().position(|s| Arc::ptr_eq(s, &desc)).map_or(u32::MAX, |i| i as u32);
-            for w in [fd as u32, kind, d.flags as u32, cloexec as u32, same, a, b, c, e, 0] {
+            for w in [fd as u32, kind, d.flags as u32, cloexec as u32, same, a, b, c, e, last] {
                 fds.word(w);
             }
             drop(d);
@@ -626,8 +652,11 @@ fn parse(block: &'static [u8]) -> Parsed {
     // (None: a descriptor the child does not get, a socket on a network it is not on.)
     let mut descs: Vec<Option<Arc<Mutex<Desc>>>> = Vec::new();
     let mut held: Option<bool> = None;
+    // A forked child: its parent's descriptors as its copy of the parent's memory has them.
+    let old = OLD.lock().take();
+    let mut epolls: Vec<(Arc<Mutex<Desc>>, Arc<Mutex<Desc>>)> = Vec::new();
     for _ in 0..nfd {
-        let [fd, kind, flags, cloexec, same, a, b, c, e, _] = [(); 10].map(|_| r.word());
+        let [fd, kind, flags, cloexec, same, a, b, c, e, last] = [(); 10].map(|_| r.word());
         let pipe = |i: u32| pipes.get(i as usize).cloned();
         let desc = match descs.get(same as usize) {
             Some(d) => d.clone(),
@@ -643,6 +672,38 @@ fn parse(block: &'static [u8]) -> Parsed {
                     let sock = crate::net::inherited(a as u64, (b != 0).then_some((c as u16, e)));
                     Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: flags as i64, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }))
                 })
+            }
+            None if kind == FD_UDP => {
+                let held = *held.get_or_insert_with(|| ask(ipc::Message::new(link::NET_HELD)).is_ok_and(|r| r.word(0) == 1));
+                held.then(|| {
+                    let peer = if c >> 16 & 1 != 0 { 1 << 63 | (b as u64) << 16 | (c & 0xffff) as u64 } else { 0 };
+                    let sock = crate::net::udp_taken(a as u64, peer, e as u16, last);
+                    Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: flags as i64, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }))
+                })
+            }
+            None if kind == FD_AGAIN => {
+                let was = old.as_ref().and_then(|o| o.get(fd as i64).ok());
+                let made = was.as_ref().and_then(|was| {
+                    // SAFETY: a copy of the parent's memory that nothing else here uses; a
+                    // lock it shows held was held by a thread of the parent.
+                    unsafe { was.force_unlock() };
+                    let Kind::Net(sock) = &was.lock().kind else { return None };
+                    crate::net::again(sock)
+                });
+                match (made, was) {
+                    (Some(sock), Some(was)) => {
+                        let epoll = matches!(sock, Sock::Epoll(_));
+                        let desc = Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: flags as i64, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }));
+                        if epoll {
+                            epolls.push((desc.clone(), was));
+                        }
+                        Some(desc)
+                    }
+                    _ => {
+                        lost(fd as i64, true);
+                        None
+                    }
+                }
             }
             None => Some({
                 let kind = match kind {
@@ -663,6 +724,11 @@ fn parse(block: &'static [u8]) -> Parsed {
         }
     }
     drop(descs);
+    for (new, was) in epolls {
+        crate::net::epoll_refill(&new, &was, &files);
+    }
+    // (Never dropped: closing the parent's descriptors here would close them there.)
+    core::mem::forget(old);
     // The pipes live on in the descriptors that hold them; one that none holds is given up.
     for p in pipes {
         if Arc::strong_count(&p) == 1 {
@@ -706,6 +772,16 @@ fn parse(block: &'static [u8]) -> Parsed {
 }
 
 static PARSED: Mutex<Option<Parsed>> = Mutex::new(None);
+
+/// In a forked child, until its start block is read: the parent's descriptor table.
+static OLD: Mutex<Option<Files>> = Mutex::new(None);
+
+/// In a forked child (`crate::after_fork`): the descriptor table its memory came with.
+pub(crate) fn keep_old(files: Files) {
+    // SAFETY: the one thread of a new process.
+    unsafe { OLD.force_unlock() };
+    *OLD.lock() = Some(files);
+}
 
 fn parsed<T>(f: impl FnOnce(&mut Parsed) -> T) -> Option<T> {
     let block = block()?;

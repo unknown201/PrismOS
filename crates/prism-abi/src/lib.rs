@@ -893,6 +893,10 @@ pub mod link {
     /// data[0] = `GROUP_*`, data[1] = a process of the caller's tree (0: the caller),
     /// data[2] = the group for `GROUP_SET`. Reply: data[0] = the group or session.
     pub const GROUP: u64 = 33;
+    /// A forked child takes its parent's named listener data[0] too (a process of the
+    /// same tree must hold it): either accepts from then on, and the name is free when
+    /// the last of them has closed it.
+    pub const UNIX_JOIN: u64 = 34;
     pub const GROUP_GET: u64 = 0;
     /// `setpgid`: of the caller or a child of its, into its own group or one of its session.
     pub const GROUP_SET: u64 = 1;

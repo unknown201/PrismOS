@@ -42,13 +42,16 @@ pub struct Listener {
     /// procd said a connection waits (or might: cleared by asking).
     hint: AtomicBool,
     pub(crate) wake: Wake,
+    /// A forked child has it too: a connection made in this program goes through procd,
+    /// for whichever of them accepts.
+    shared: AtomicBool,
 }
 
 /// This program's listeners.
 static LISTENERS: Mutex<Vec<Weak<Listener>>> = Mutex::new(Vec::new());
 
-/// In a forked child (`fork.rs`): the listeners are its parent's (a child cannot be
-/// handed one yet).
+/// In a forked child (`fork.rs`): the listeners are its parent's; the ones among its
+/// descriptors are taken again (`again`).
 pub(crate) fn after_fork() {
     // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
     unsafe { LISTENERS.force_unlock() };
@@ -63,15 +66,31 @@ pub fn bind(path: String) -> Result<Arc<Listener>, i64> {
         return Err(EADDRINUSE);
     }
     let id = if proc::linked() { Some(proc::ask(ipc::Message::new(link::UNIX_BIND).bytes(path.as_bytes()))?.word(0)) } else { None };
-    let listener = Arc::new(Listener { path, id, listening: AtomicBool::new(false), queue: Mutex::new(VecDeque::new()), hint: AtomicBool::new(false), wake: Wake::new() });
+    let listener = Arc::new(Listener { path, id, listening: AtomicBool::new(false), queue: Mutex::new(VecDeque::new()), hint: AtomicBool::new(false), wake: Wake::new(), shared: AtomicBool::new(false) });
     all.push(Arc::downgrade(&listener));
     Ok(listener)
+}
+
+/// In a forked child: its parent's listener `old` (as the child's copy of the parent's
+/// memory shows it) is this process's too (`link::UNIX_JOIN`). None: procd does not know
+/// it, or says no.
+pub(crate) fn again(old: &Listener) -> Option<Arc<Listener>> {
+    let id = old.id?;
+    proc::ask(ipc::Message::new(link::UNIX_JOIN).word(id)).ok()?;
+    let listening = old.listening.load(Ordering::Acquire);
+    // (The hint: one look at procd for what waited already.)
+    let listener = Arc::new(Listener { path: old.path.clone(), id: Some(id), listening: AtomicBool::new(listening), queue: Mutex::new(VecDeque::new()), hint: AtomicBool::new(true), wake: Wake::new(), shared: AtomicBool::new(true) });
+    LISTENERS.lock().push(Arc::downgrade(&listener));
+    if listening {
+        proc::watch();
+    }
+    Some(listener)
 }
 
 /// `connect`: this program's end of a new connection to whoever listens at `path`.
 pub fn connect(path: &str) -> Result<Obj, i64> {
     let (mine, theirs) = Obj::pair();
-    let here = LISTENERS.lock().iter().filter_map(Weak::upgrade).find(|l| l.path == path);
+    let here = LISTENERS.lock().iter().filter_map(Weak::upgrade).find(|l| l.path == path && !l.shared.load(Ordering::Acquire));
     if let Some(listener) = here {
         if !listener.listening.load(Ordering::Acquire) {
             return Err(ECONNREFUSED);
@@ -100,6 +119,12 @@ pub fn connect(path: &str) -> Result<Obj, i64> {
 }
 
 impl Listener {
+    /// A forked child is about to have it too.
+    pub(crate) fn share(&self) -> bool {
+        self.shared.store(true, Ordering::Release);
+        self.id.is_some()
+    }
+
     pub fn listen(&self) -> R {
         if let Some(id) = self.id {
             proc::ask(ipc::Message::new(link::UNIX_LISTEN).word(id))?;
