@@ -861,6 +861,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             jit: services.iter().any(|s| s == "jit"),
             jit_wx: services.iter().any(|s| s == "jit-wx"),
             interp: libc.as_deref(),
+            fork: child.and_then(|c| c.fork.as_ref()),
         },
     )}).map(LinuxSpawn::Native)
     };
@@ -1173,6 +1174,7 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         // An instance is only as trusted as its program.
         diagnostics: auth::is_machine(badge),
         interp: None,
+        fork: None,
         // It makes its program's process and their forks.
         spawn: true,
         // linuxd maps its programs' code into them, never executable code into itself.

@@ -88,6 +88,21 @@ pub fn tty() -> Arc<Tty> {
     t.clone()
 }
 
+/// In a forked child (`fork.rs`): the terminal's settings stay; what was typed and not
+/// read is the parent's, and so is the thread that reads the console.
+pub(crate) fn after_fork() {
+    if let Some(t) = TTY.get() {
+        // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+        unsafe { t.st.force_unlock() };
+        let mut st = t.st.lock();
+        st.ready.clear();
+        st.line.clear();
+        st.ends = 0;
+        st.closed = false;
+        t.started.store(false, Ordering::Release);
+    }
+}
+
 /// The settings alone (an `ioctl` must not start the thread).
 fn settings() -> &'static Arc<Tty> {
     TTY.call_once(|| Arc::new(Tty { st: Mutex::new(State { termios: DEFAULT, ready: VecDeque::new(), line: Vec::new(), ends: 0, closed: false }), wake: Wake::new(), started: AtomicBool::new(false) }))

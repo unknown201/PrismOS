@@ -185,6 +185,46 @@ static PROCESS: AtomicU64 = AtomicU64::new(0);
 /// Bumped whenever a signal is made pending: `sigsuspend` and `sigtimedwait` sleep on it.
 static ARRIVED: Wake = Wake::new();
 
+static TIMER_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// In a forked child (`fork.rs`): its one thread is the copy of the parent's thread
+/// `index` and has that thread's mask, alternate stack and depth in the library; no
+/// signal is pending for it, no timer runs, and the other threads are not there. The
+/// handlers stay as they were.
+pub(crate) fn after_fork(index: u64) {
+    let from = &THREADS[index as usize % THREADS.len()];
+    let (mask, alt_base, alt_size, depth) = (from.mask.load(Ordering::Acquire), from.alt_base.load(Ordering::Acquire), from.alt_size.load(Ordering::Acquire), from.depth.load(Ordering::Acquire));
+    for t in &THREADS {
+        t.mask.store(0, Ordering::Release);
+        t.pending.store(0, Ordering::Release);
+        t.alt_size.store(0, Ordering::Release);
+        t.resume.store(0, Ordering::Release);
+        t.sleep_lock.store(false, Ordering::Release);
+        t.sleep_kind.store(0, Ordering::Release);
+        t.live.store(false, Ordering::Release);
+        t.depth.store(0, Ordering::Release);
+        t.cancel.store(0, Ordering::Release);
+    }
+    let t = me();
+    t.mask.store(mask, Ordering::Release);
+    t.alt_base.store(alt_base, Ordering::Release);
+    t.alt_size.store(alt_size, Ordering::Release);
+    t.depth.store(depth, Ordering::Release);
+    t.live.store(true, Ordering::Release);
+    PROCESS.store(0, Ordering::Release);
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe {
+        ACTIONS.force_unlock();
+        ITIMER.force_unlock();
+    }
+    *ITIMER.lock() = (0, 0);
+    TIMER_STARTED.store(false, Ordering::Release);
+    // (The kernel keeps a process's fault handler with the process: this one has none yet.)
+    if thread::set_fault_handler(Some(fault_entry)).is_err() {
+        dprintln!("prism-posix: no fault handler in a forked child: a fault ends its thread without a signal");
+    }
+}
+
 fn me() -> &'static Thread {
     &THREADS[prism_rt::thread_block().thread_index as usize % THREADS.len()]
 }
@@ -931,12 +971,9 @@ pub fn itimer(which: i64, new: i64, old: i64) -> R {
         before
     };
     if set.is_some() {
-        static STARTED: spin::Once<()> = spin::Once::new();
-        STARTED.call_once(|| {
-            if thread::spawn(timer_thread, 0).is_err() {
-                dprintln!("prism-posix: no thread for the interval timer: SIGALRM will not come");
-            }
-        });
+        if !TIMER_STARTED.swap(true, Ordering::AcqRel) && thread::spawn(timer_thread, 0).is_err() {
+            dprintln!("prism-posix: no thread for the interval timer: SIGALRM will not come");
+        }
         ITIMER_SET.notify();
     }
     if old != 0 {

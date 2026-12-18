@@ -167,6 +167,14 @@ const BULK: usize = 32 << 20;
 const KEPT_BYTES: usize = 256 << 10;
 static KEPT: spin::Mutex<Option<Frame>> = spin::Mutex::new(None);
 
+/// In a forked child of a C program (user/prism-posix/src/fork.rs): the kept frame is the
+/// parent's, mapped there and named by a capability the child does not hold.
+pub fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe { KEPT.force_unlock() };
+    core::mem::forget(KEPT.lock().take());
+}
+
 /// Runs `f` with the kept frame, or with one of `len` bytes (at most `KEPT_BYTES`) while
 /// another thread of this process is using it.
 fn with_kept<T>(len: usize, f: impl FnOnce(&mut Frame) -> R<T>) -> R<T> {

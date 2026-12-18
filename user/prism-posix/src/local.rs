@@ -120,6 +120,13 @@ pub(crate) type Passed = Arc<Mutex<crate::fs::Desc>>;
 /// layer closes them at its next release (`dropped`).
 static DROPPED: Mutex<Vec<Passed>> = Mutex::new(Vec::new());
 
+/// In a forked child (`fork.rs`): descriptors under way in its parent are the parent's.
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe { DROPPED.force_unlock() };
+    core::mem::forget(core::mem::take(&mut *DROPPED.lock()));
+}
+
 pub(crate) fn dropped() -> Option<Passed> {
     DROPPED.lock().pop()
 }

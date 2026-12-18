@@ -16,6 +16,7 @@
 extern crate alloc;
 
 mod app;
+mod fork;
 mod fs;
 mod local;
 mod lock;
@@ -128,6 +129,8 @@ pub mod nr {
     pub const GETPID: i64 = 39;
     pub const DUP: i64 = 32;
     pub const DUP2: i64 = 33;
+    pub const FORK: i64 = 57;
+    pub const VFORK: i64 = 58;
     pub const WAIT4: i64 = 61;
     pub const KILL: i64 = 62;
     pub const GETPPID: i64 = 110;
@@ -308,6 +311,43 @@ impl State {
             let _ = self.files.release(desc);
         }
     }
+}
+
+/// In a forked child (`fork.rs`), on its first thread before the program runs again:
+/// everything the library keeps about the process is its parent's. Each file forgets
+/// what names the parent's capabilities and threads; then the descriptors are built
+/// from the child's own start block and the mapped regions are mapped again from its own
+/// copy of the parent's memory. `index`: the parent's thread that forked.
+pub(crate) fn after_fork(index: u64, arena: bool) {
+    STATE.word.store(0, Ordering::Release);
+    signal::after_fork(index);
+    proc::after_fork();
+    fs::after_fork();
+    net::after_fork();
+    lock::after_fork();
+    local::after_fork();
+    unix::after_fork();
+    watch::after_fork();
+    tty::after_fork();
+    app::after_fork();
+    random::after_fork();
+    let mut guard = STATE.lock();
+    let mut mm = match guard.take() {
+        Some(State { files, mm }) => {
+            // (Not dropped: closing them would close the parent's.)
+            core::mem::forget(files);
+            mm
+        }
+        None => mm::Map::new(),
+    };
+    if !mm.after_fork(arena) {
+        dprintln!("prism-posix: a forked child could not map all of its parent's memory");
+        drop(guard);
+        proc::report_exit(127 << 8);
+        let _ = prism_rt::thread::process_destroy(prism_abi::slots::SELF_PROCESS);
+        prism_rt::sys::thread_exit()
+    }
+    *guard = Some(State { files: proc::initial_files(), mm });
 }
 
 pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -659,6 +699,8 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
             signal::dump();
             Ok(0)
         }
+        // (`vfork` is `fork`: the child's memory is not copied until it is written anyway.)
+        nr::FORK | nr::VFORK => fork::fork(),
         nr::WAIT4 => proc::wait4(a, b, c, d),
         nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
         // The program itself (its process group is itself), or a child.

@@ -173,6 +173,45 @@ impl Map {
         Map { libs: Vec::new(), shared: BTreeMap::new(), released: Vec::new(), anon: None, regions: BTreeMap::new(), cursor: BASE }
     }
 
+    /// The object the mappings are ranges of, if any was made yet (`fork.rs` clones it).
+    pub(crate) fn arena(&self) -> Option<CapSlot> {
+        self.anon
+    }
+
+    /// Whether procd mapped libraries into this program (a dynamically linked one).
+    pub(crate) fn has_libs(&self) -> bool {
+        !self.libs.is_empty()
+    }
+
+    /// In a forked child: the regions are the parent's, and nothing of them is mapped
+    /// here yet. `arena`: procd gave this process its own copy of the parent's object
+    /// (at `slots::FORK_ARENA`); every region is mapped from it again with the rights it
+    /// had. A shared mapping of a file is not carried over: its pages are the parent's
+    /// frame, and the child has nothing at those addresses (it maps the file again if it
+    /// wants it). Returns false if a region could not be mapped.
+    pub(crate) fn after_fork(&mut self, arena: bool) -> bool {
+        self.anon = arena.then_some(slots::FORK_ARENA);
+        // (Forgotten, not dropped: what they hold are the parent's capabilities and files.)
+        let shared = core::mem::take(&mut self.shared);
+        for start in shared.keys() {
+            self.regions.remove(start);
+        }
+        core::mem::forget(shared);
+        core::mem::forget(core::mem::take(&mut self.released));
+        // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+        unsafe { CROSS.force_unlock() };
+        CROSS.lock().clear();
+        CROSS_COUNT.store(0, Ordering::Release);
+        let Some(obj) = self.anon else { return self.regions.is_empty() };
+        let mut ok = true;
+        for (&start, &(end, prot)) in &self.regions {
+            if prot != 0 && mem::map_into(0, obj, start, rights(prot), (start - BASE) / PAGE, (end - start) / PAGE).is_err() {
+                ok = false;
+            }
+        }
+        ok
+    }
+
     fn object(&mut self) -> Result<CapSlot, i64> {
         if let Some(o) = self.anon {
             return Ok(o);

@@ -191,6 +191,17 @@ fn load_library(name: &str) -> Result<(CapSlot, u64, Vec<(u64, u64)>), u64> {
     Ok((frame, bytes.len() as u64, exec))
 }
 
+/// Memory the processes of one tree share (`link::SEG_MAKE`).
+struct Segment {
+    id: u64,
+    /// The tree's first process.
+    tree: u64,
+    /// The System V key (0: none, or removed).
+    key: u64,
+    cap: CapSlot,
+    pages: u64,
+}
+
 struct Links {
     libraries: Vec<Library>,
     /// The sockets a process offered its next child (`link::NET_OFFER`).
@@ -214,9 +225,11 @@ struct Links {
     ending: Vec<(u64, String, u64)>,
     /// Wakes the thread that ends them.
     tree_ntf: CapSlot,
+    /// Shared memory of trees (`link::SEG_MAKE`).
+    segments: Vec<Segment>,
 }
 
-static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0 });
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0, segments: Vec::new() });
 
 impl Links {
     /// The first process of the tree `pid` is in (itself, if it is one); 0: not known.
@@ -331,6 +344,20 @@ pub struct Start {
     pub sockets: Vec<u64>,
     pub net: u64,
     pub detached: bool,
+    /// The child is a fork of its parent (`link::FORK`).
+    pub fork: Option<Fork>,
+}
+
+/// What a forking process handed over for its child (procd's received copies).
+pub struct Fork {
+    /// The snapshot: an anonymous-memory object, its table first.
+    pub snap: CapSlot,
+    /// A clone of the object the parent's `mmap` regions are ranges of, if it has one.
+    pub arena: Option<CapSlot>,
+    /// Where the child's thread starts, its stack pointer and its argument.
+    pub entry: u64,
+    pub stack: u64,
+    pub arg: u64,
 }
 
 /// A process is about to start with a link: its record, and the capabilities it gets
@@ -350,6 +377,9 @@ pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlo
     let mut grants = alloc::vec![Grant(badged, slots::LINK, Rights::SEND | Rights::GRANT), Grant(ntf, slots::LINK_NTF, Rights::RECV)];
     if let Some(start) = child {
         grants.push(Grant(start.block, slots::SPAWN_BLOCK, Rights::READ | Rights::MAP));
+        if let Some(arena) = start.fork.as_ref().and_then(|f| f.arena) {
+            grants.push(Grant(arena, slots::FORK_ARENA, Rights::ALL));
+        }
         for (i, (id, ends)) in start.pipes.iter().enumerate() {
             let Some(pipe) = l.pipes.iter_mut().find(|p| p.id == *id) else { continue };
             pipe.holders.push((pid, *ends));
@@ -418,6 +448,16 @@ pub fn gone(pid: u64, net: bool) {
         if idle && !ending.is_empty() {
             let _ = ipc::timer_set(*tree_ntf, TREE_MS, 1);
         }
+    }
+    // A tree's shared memory goes with its last process.
+    let tree = l.tree_of(pid);
+    if !l.procs.iter().any(|p| p.running && (p.pid == tree || p.root == tree)) {
+        l.segments.retain(|s| {
+            if s.tree == tree {
+                let _ = cap::delete(s.cap);
+            }
+            s.tree != tree
+        });
     }
     l.offers.retain(|(p, _)| *p != pid);
     if l.locks.drop_process(pid) {
@@ -550,10 +590,58 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
     // On its parent's network (the same interface, or both on the node's outbound
     // address) the child may hold the sockets its parent offered.
     let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
-    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached };
+    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached, fork: None };
     // The console the parent handed over (its own); the spawn takes this copy and drops it.
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
+}
+
+/// `link::FORK`: a new process of the caller's own program with the caller's memory. It
+/// is made as a spawned child of the same program would be: the caller needs `spawn`, the
+/// child has the services of the caller's that a child may have (so the caller's rights
+/// or fewer), its principal, its budget and its network interface.
+fn fork(caller: u64, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<CapSlot>, mem: Fork) -> Result<u64, (u64, String)> {
+    let parent = {
+        let t = crate::TABLE.lock();
+        t.procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| (p.services.clone(), p.console_ref.clone(), p.priority, p.label.clone(), p.vif.map(|v| v.0)))
+    };
+    let (services, console_ref, priority, label, interface) = parent.ok_or((ESRCH, String::from("no such process")))?;
+    let offered = {
+        let mut l = LINKS.lock();
+        l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
+    };
+    if !services.iter().any(|s| s == "spawn") {
+        return Err((EACCES, alloc::format!("{label} may not start programs (its manifest does not list `spawn`)")));
+    }
+    if services.iter().any(|s| s == "linux") {
+        return Err((EINVAL, String::from("not a native program")));
+    }
+    // Its own program: the manifest names the file (a spawned child's label is the
+    // program alone, a workload's is program/component).
+    let mut names = label.split('/');
+    let (program, component) = (names.next().unwrap_or(""), names.next());
+    let manifest = crate::load_manifest(program, "").map_err(|e| (ENOENT, e))?;
+    let binary = match (component, manifest.components.as_slice()) {
+        (Some(c), all) if all.iter().any(|k| k.name == c) => all.iter().find(|k| k.name == c).map(|k| k.binary.clone()),
+        (_, [one]) => Some(one.binary.clone()),
+        _ => None,
+    }
+    .ok_or((EINVAL, alloc::format!("{label}: which program file it runs is not known")))?;
+    {
+        let l = LINKS.lock();
+        for (id, ends) in &pipes {
+            let held = l.pipes.iter().find(|p| p.id == *id).and_then(|p| p.holders.iter().find(|(p, _)| *p == caller)).map_or(0, |(_, e)| *e);
+            if *ends == 0 || ends & !held != 0 {
+                return Err((EINVAL, alloc::format!("pipe {id}: not the caller's to hand over")));
+            }
+        }
+    }
+    let parent_net = interface.is_some() || services.iter().any(|s| s == "net");
+    let services = child_services(&services, &services);
+    let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
+    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached: false, fork: Some(mem) };
+    let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
+    crate::spawn_local_with(&binary, "", &console_ref, program, &alloc::format!("fork of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
 }
 
 /// The thread that answers `slots::LINK` requests.
@@ -596,6 +684,72 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         }
                     },
                     _ => error(EINVAL),
+                }
+            }
+            link::FORK => {
+                let n = words[0] as usize;
+                // The block, the console and the snapshot; the clone of its mapped memory if it has any.
+                match caps.as_slice() {
+                    [block, console, snap, rest @ ..] if n <= link::SPAWN_PIPES => {
+                        let pipes: Vec<(u64, u64)> = (0..n).map(|i| msg.word(1 + i)).map(|w| (w & 0xffff_ffff, w >> 32)).collect();
+                        let mem = Fork { snap: *snap, arena: rest.first().copied(), entry: msg.word(1 + n), stack: msg.word(2 + n), arg: msg.word(3 + n) };
+                        match fork(caller, pipes, *block, Some(*console), mem) {
+                            Ok(pid) => ipc::Message::new(0).word(pid),
+                            Err((errno, why)) => {
+                                dprintln!("procd: {caller} could not fork: {why}");
+                                error(errno)
+                            }
+                        }
+                    }
+                    _ => error(EINVAL),
+                }
+            }
+            link::SEG_MAKE => {
+                let (key, pages, flags) = (words[0], words[1], words[2]);
+                let mut l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                let there = l.segments.iter().find(|s| key != 0 && s.tree == tree && s.key == key).map(|s| (s.id, s.pages));
+                match (there, caps.first()) {
+                    _ if tree == 0 => error(ESRCH),
+                    (Some(_), _) if flags & link::SEG_CREATE != 0 && flags & link::SEG_EXCLUSIVE != 0 => error(EEXIST),
+                    // (A segment that is there is at least as large as what is asked for.)
+                    (Some((_, has)), _) if pages > has => error(EINVAL),
+                    (Some((id, has)), _) => ipc::Message::new(0).word(id).word(has).word(0),
+                    (None, _) if flags & link::SEG_CREATE == 0 && key != 0 => error(ENOENT),
+                    (None, _) if l.segments.iter().filter(|s| s.tree == tree).count() >= link::SEG_MAX => error(28),
+                    (None, Some(&object)) if pages != 0 && matches!(cap::identify(object), Ok((prism_abi::ObjectKind::AnonMem, _))) => match cap::copy(0, object, 0, Rights::ALL) {
+                        Ok(kept) => {
+                            let id = l.next_id;
+                            l.next_id += 1;
+                            l.segments.push(Segment { id, tree, key, cap: kept, pages });
+                            ipc::Message::new(0).word(id).word(pages).word(1)
+                        }
+                        Err(_) => error(ENOMEM),
+                    },
+                    _ => error(EINVAL),
+                }
+            }
+            link::SEG_TAKE => {
+                let l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                match l.segments.iter().find(|s| tree != 0 && s.tree == tree && s.id == words[0]).map(|s| (s.pages, cap::copy(0, s.cap, 0, Rights::ALL))) {
+                    Some((pages, Ok(copy))) => {
+                        minted = Some(copy);
+                        ipc::Message::new(0).word(pages).cap(copy)
+                    }
+                    Some(_) => error(ENOMEM),
+                    None => error(EINVAL),
+                }
+            }
+            link::SEG_DROP => {
+                let mut l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                match l.segments.iter_mut().find(|s| tree != 0 && s.tree == tree && s.id == words[0]) {
+                    Some(s) => {
+                        s.key = 0;
+                        ipc::Message::new(0)
+                    }
+                    None => error(EINVAL),
                 }
             }
             link::EXIT => {

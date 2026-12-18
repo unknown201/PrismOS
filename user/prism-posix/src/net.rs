@@ -710,6 +710,21 @@ fn udp_recv(desc: &Arc<Mutex<Desc>>, out: &mut [u8], from: (i64, i64)) -> R {
 /// is one of their holders, and says which when it closes one (`net::TCP_HOLD`).
 static INHERITED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// In a forked child (`fork.rs`): the frames data crosses to netd in are its parent's
+/// (it gets its own at first use), and what it holds of its parent's sockets is said by
+/// its start block, read after this.
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe {
+        TCP_BULK.force_unlock();
+        BULK.force_unlock();
+        INHERITED.force_unlock();
+    }
+    *TCP_BULK.lock() = None;
+    *BULK.lock() = None;
+    INHERITED.lock().clear();
+}
+
 /// A socket a parent handed over (`proc.rs`): a connection, or a listener with its port
 /// and address.
 pub(crate) fn inherited(handle: u64, listener: Option<(u16, u32)>) -> Sock {

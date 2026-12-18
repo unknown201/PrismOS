@@ -416,6 +416,12 @@ pub mod heap {
     /// The big heap: the linked list and how much of its range is mapped.
     struct Linked(Mutex<State>);
 
+    // Slabs are mapped sixteen at a time (1 MiB): one frame capability per group
+    // instead of one per slab (a process's capability table is not endless).
+    const GROUP: usize = 16;
+    /// Which groups of slabs are mapped, a bit each.
+    static MAPPED: Mutex<[u64; crate::small::MAX_SLABS / GROUP / 64]> = Mutex::new([0; crate::small::MAX_SLABS / GROUP / 64]);
+
     /// The small blocks' region, after the big heap's range.
     const SMALL_BASE: u64 = HEAP_BASE + (4 << 30);
 
@@ -425,10 +431,6 @@ pub mod heap {
         }
 
         fn map_slab(&self, index: usize) -> bool {
-            // Slabs are mapped sixteen at a time (1 MiB): one frame capability per group
-            // instead of one per slab (a process's capability table is not endless).
-            const GROUP: usize = 16;
-            static MAPPED: Mutex<[u64; crate::small::MAX_SLABS / GROUP / 64]> = Mutex::new([0; crate::small::MAX_SLABS / GROUP / 64]);
             let group = index / GROUP;
             let mut mapped = MAPPED.lock();
             if mapped[group / 64] & 1 << (group % 64) != 0 {
@@ -534,6 +536,69 @@ pub mod heap {
                 None => unsafe { self.0.realloc(ptr, layout, new_size) },
             }
         }
+    }
+
+    /// The heap held still (`freeze`): until this is dropped no thread allocates or frees,
+    /// the caller included (it would wait for itself).
+    pub struct Frozen(spin::MutexGuard<'static, State>, spin::MutexGuard<'static, [u64; crate::small::MAX_SLABS / GROUP / 64]>);
+
+    /// Hold the heap still, for `fork` to copy it (user/prism-posix/src/fork.rs).
+    pub fn freeze() -> Frozen {
+        let mapped = MAPPED.lock();
+        HEAP.0.freeze();
+        Frozen(HEAP.0.backing().0.lock(), mapped)
+    }
+
+    impl Frozen {
+        /// Every range of addresses the heap has memory at: (address, pages).
+        pub fn ranges(&self, mut f: impl FnMut(u64, u64)) {
+            if self.0.mapped != 0 {
+                f(HEAP_BASE, self.0.mapped / PAGE_SIZE);
+            }
+            let group_pages = (GROUP * crate::small::SLAB) as u64 / PAGE_SIZE;
+            let groups = crate::small::MAX_SLABS / GROUP;
+            let on = |g: usize| g < groups && self.1[g / 64] & 1 << (g % 64) != 0;
+            let mut g = 0;
+            while g < groups {
+                if !on(g) {
+                    g += 1;
+                    continue;
+                }
+                let first = g;
+                while on(g) {
+                    g += 1;
+                }
+                f(SMALL_BASE + first as u64 * group_pages * PAGE_SIZE, (g - first) as u64 * group_pages);
+            }
+        }
+    }
+
+    impl Drop for Frozen {
+        fn drop(&mut self) {
+            HEAP.0.thaw();
+        }
+    }
+
+    /// The word of the calling thread's block that names its cache of small blocks.
+    pub fn thread_cache() -> u64 {
+        crate::thread_block()._reserved[CACHE_WORD]
+    }
+
+    /// The first thing a forked child does: its heap is its parent's as `freeze` held
+    /// it, locks and all. `cache`: the forking thread's `thread_cache()`, which the one
+    /// thread there is here takes over.
+    ///
+    /// # Safety
+    /// Only in a forked child before anything allocates: no other thread exists.
+    pub unsafe fn after_fork(cache: u64) {
+        // SAFETY: the locks were held by the thread that forked, which this thread is
+        // the copy of; nobody else holds them.
+        unsafe {
+            MAPPED.force_unlock();
+            HEAP.0.backing().0.force_unlock();
+        }
+        HEAP.0.thaw();
+        crate::thread_block()._reserved[CACHE_WORD] = cache;
     }
 
     pub fn init() {

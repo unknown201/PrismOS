@@ -161,6 +161,22 @@ impl<B: Backing> Classes<B> {
         &self.backing
     }
 
+    /// Take every list's lock (`mem::heap::freeze`): nothing is allocated or freed
+    /// through them until `thaw`.
+    pub fn freeze(&self) {
+        for l in self.lists.iter().chain(&self.chains) {
+            l.lock();
+        }
+    }
+
+    /// Let the lists go again; in a forked child, whose copy of them was taken while
+    /// they were held, this is what frees them.
+    pub fn thaw(&self) {
+        for l in self.lists.iter().chain(&self.chains) {
+            l.unlock();
+        }
+    }
+
     /// The size class of the slab `ptr` lies in; None when it is not a small block.
     #[inline]
     fn slab_class(&self, ptr: *mut u8) -> Option<usize> {

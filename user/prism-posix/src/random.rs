@@ -20,6 +20,13 @@ use rand_chacha::rand_core::{RngCore, SeedableRng};
 use spin::Mutex;
 
 static RNG: Mutex<Option<(ChaCha20Rng, usize)>> = Mutex::new(None);
+
+/// In a forked child (`fork.rs`): its random bytes are not its parent's; it seeds anew.
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe { RNG.force_unlock() };
+    *RNG.lock() = None;
+}
 const REKEY_AFTER: usize = 64 * 1024;
 
 fn step(f: impl Fn(&mut u64) -> i32) -> Option<u64> {

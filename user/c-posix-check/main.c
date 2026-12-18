@@ -58,6 +58,147 @@ static void step(const char *what, int ok, const char *format, ...)
 	if (!ok) failed++;
 }
 
+/* `run c-fork-check`: fork for a native program. */
+static int fork_global = 7;
+static void *fork_thread(void *arg)
+{
+	int p[2];
+	if (pipe(p)) return (void *)1;
+	pid_t k = fork();
+	if (k == 0) {
+		/* Only this thread exists here; its stack and its thread-local errno are its own. */
+		errno = 0;
+		char c = (char)(*(int *)arg);
+		_exit(write(p[1], &c, 1) == 1 ? 9 : 1);
+	}
+	int st = 0;
+	char c = 0;
+	int ok = k > 0 && waitpid(k, &st, 0) == k && WIFEXITED(st) && WEXITSTATUS(st) == 9 && read(p[0], &c, 1) == 1 && c == 'T';
+	close(p[0]);
+	close(p[1]);
+	return (void *)(long)!ok;
+}
+
+static void forks(void)
+{
+	/* Memory: the child has the parent's as it was, and each side's writes are its own. */
+	int local = 11, p[2], back[2];
+	char *heap = malloc(1 << 20);
+	char *map = mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	memset(heap, 'h', 1 << 20);
+	memset(map, 'm', 4 << 20);
+	int piped = pipe(p) == 0 && pipe(back) == 0;
+	pid_t me = getpid();
+	fflush(stdout);
+	pid_t kid = fork();
+	if (kid == 0) {
+		int ok = fork_global == 7 && local == 11 && heap[0] == 'h' && heap[(1 << 20) - 1] == 'h' && map[0] == 'm' && map[(4 << 20) - 1] == 'm';
+		ok = ok && getpid() != me && getppid() == me;
+		fork_global = 8;
+		local = 12;
+		heap[0] = 'H';
+		map[(4 << 20) - 1] = 'M';
+		char *more = malloc(3 << 20);
+		ok = ok && more != NULL;
+		if (more) memset(more, 1, 3 << 20);
+		/* Wait for the parent to have written its side, then look again. */
+		char go = 0;
+		ok = ok && read(p[0], &go, 1) == 1 && go == 'g';
+		ok = ok && fork_global == 8 && local == 12 && heap[0] == 'H' && heap[1] == 'h' && map[0] == 'm' && map[(4 << 20) - 1] == 'M';
+		char answer = ok ? 'y' : 'n';
+		write(back[1], &answer, 1);
+		_exit(ok ? 42 : 1);
+	}
+	fork_global = 9;
+	local = 13;
+	heap[1] = 'P';
+	map[0] = 'P';
+	char answer = 0;
+	int status = 0;
+	int told = kid > 0 && piped && write(p[1], "g", 1) == 1 && read(back[0], &answer, 1) == 1;
+	int waited = kid > 0 && waitpid(kid, &status, 0) == kid;
+	step("fork: the child has the parent's memory, each side's writes are its own, pipes are shared, the exit status comes back", kid > 0 && told && answer == 'y' && waited && WIFEXITED(status) && WEXITSTATUS(status) == 42 && fork_global == 9 && local == 13 && heap[0] == 'h' && heap[1] == 'P' && map[0] == 'P' && map[(4 << 20) - 1] == 'm', "fork %d (errno %d), answer '%c', status %#x", (int)kid, kid < 0 ? errno : 0, answer ? answer : '?', status);
+
+	/* A child's child, and a child that a signal ends. */
+	kid = fork();
+	if (kid == 0) {
+		pid_t grand = fork();
+		if (grand == 0) _exit(5);
+		int st = 0;
+		_exit(grand > 0 && waitpid(grand, &st, 0) == grand && WIFEXITED(st) && WEXITSTATUS(st) == 5 ? 6 : 1);
+	}
+	status = 0;
+	waited = kid > 0 && waitpid(kid, &status, 0) == kid;
+	pid_t slow = fork();
+	if (slow == 0) {
+		for (;;) pause();
+	}
+	int st2 = 0;
+	int killed = slow > 0 && kill(slow, SIGTERM) == 0 && waitpid(slow, &st2, 0) == slow && WIFSIGNALED(st2) && WTERMSIG(st2) == SIGTERM;
+	step("fork: a forked child forks and waits for its own child; a signal ends a forked child", waited && WIFEXITED(status) && WEXITSTATUS(status) == 6 && killed, "status %#x, killed %d (status %#x)", status, killed, st2);
+
+	/* An open file and stdio: the child writes through the descriptors it was left. */
+	int fd = open("fork-check.txt", O_CREAT | O_TRUNC | O_RDWR | O_APPEND, 0644);
+	int wrote = fd >= 0 && write(fd, "parent\n", 7) == 7;
+	kid = fork();
+	if (kid == 0) {
+		_exit(write(fd, "child\n", 6) == 6 ? 0 : 1);
+	}
+	status = 0;
+	waited = kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+	char text[32] = "";
+	int got = fd >= 0 ? (int)pread(fd, text, sizeof text - 1, 0) : -1;
+	if (fd >= 0) close(fd);
+	unlink("fork-check.txt");
+	step("fork: the child appends to a file the parent opened", wrote && waited && got == 13 && !memcmp(text, "parent\nchild\n", 13), "wrote %d, waited %d, read %d bytes", wrote, waited, got);
+
+	/* From a thread that is not the first: the child is that thread alone. */
+	pthread_t t;
+	int letter = 'T';
+	void *r = (void *)1;
+	int threaded = pthread_create(&t, NULL, fork_thread, &letter) == 0 && pthread_join(t, &r) == 0 && r == NULL;
+	step("fork from a second thread: the child runs on that thread's stack and ends with its status", threaded, "thread result %ld", (long)r);
+
+	/* A server that forks its workers: a listening socket made before the fork. */
+	int l = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(PORT + 20) };
+	at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int listening = bind(l, (struct sockaddr *)&at, sizeof at) == 0 && listen(l, 16) == 0;
+	int *count = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	pid_t w[2] = {0, 0};
+	for (int i = 0; listening && i < 2; i++) {
+		w[i] = fork();
+		if (w[i] == 0) {
+			for (int n = 0; n < 4; n++) {
+				int c = accept(l, NULL, NULL);
+				if (c < 0) _exit(1);
+				char id = (char)('a' + i);
+				write(c, &id, 1);
+				close(c);
+				__sync_fetch_and_add(count, 1);
+			}
+			_exit(0);
+		}
+	}
+	int served[2] = {0, 0}, bad = 0;
+	for (int n = 0; listening && n < 8; n++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		char id = 0;
+		if (connect(c, (struct sockaddr *)&at, sizeof at) || read(c, &id, 1) != 1 || (id != 'a' && id != 'b')) bad++;
+		else served[id - 'a']++;
+		close(c);
+	}
+	int ended = 0;
+	for (int i = 0; i < 2; i++) {
+		int st = 0;
+		ended += w[i] > 0 && waitpid(w[i], &st, 0) == w[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	}
+	close(l);
+	step("a server forks two workers that accept on its listening socket and count in shared memory", listening && bad == 0 && served[0] == 4 && served[1] == 4 && ended == 2 && count != MAP_FAILED && *count == 8, "listening %d, served %d and %d, %d failed, %d workers ended well, shared count %d", listening, served[0], served[1], bad, ended, count != MAP_FAILED ? *count : -1);
+	free(heap);
+	munmap(map, 4 << 20);
+}
+
 static long ms_now(void)
 {
 	struct timespec t;
@@ -1390,6 +1531,11 @@ int main(int argc, char **argv)
 		void *s = mmap(NULL, 8 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
 		step("MAP_POPULATE beyond the budget is ENOMEM; within it, given; address space without memory (MAP_NORESERVE) is not counted", m == MAP_FAILED && e == ENOMEM && l != MAP_FAILED && s != MAP_FAILED, "%p errno %d, %p, %p", m, e, l, s);
 		puts(failed ? "c-posix-check: oom FAILED" : "c-posix-check: oom OK");
+		return failed != 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "fork")) {
+		forks();
+		puts(failed ? "c-posix-check: fork FAILED" : "c-posix-check: fork OK");
 		return failed != 0;
 	}
 	if (argc > 1 && !strcmp(argv[1], "peer")) {

@@ -697,6 +697,9 @@ pub mod slots {
     pub const SPAWN_BLOCK: CapSlot = 19;
     /// The shared pipes a child inherits: frame `i` of `link::SPAWN` at `PIPE0 + i`.
     pub const PIPE0: CapSlot = 20;
+    /// A forked child's own copy of its parent's mapped memory (`link::FORK`): the
+    /// anonymous-memory object its C library maps its `mmap` regions from.
+    pub const FORK_ARENA: CapSlot = PIPE0 + crate::link::SPAWN_PIPES as CapSlot;
 }
 
 /// A native process and procd (docs/proposals/2026-11-29-native-node.md, "Processes"):
@@ -842,6 +845,44 @@ pub mod link {
     pub const TAKE: u64 = 27;
     pub const PASS_MAX: usize = 8;
     pub const PASS_WORDS: usize = 6;
+    /// `fork` (docs/proposals/2026-11-29-native-node.md, "fork for native programs"): a
+    /// new process of the caller's own program, principal, budget and network, with the
+    /// caller's memory. data[0] = the count of pipes handed over (as `SPAWN`), then one
+    /// word per pipe, then the address the child's first thread starts at, its stack
+    /// pointer and its argument. Capabilities: the start block's frame (the descriptors,
+    /// as `SPAWN`), the caller's console, the snapshot (an anonymous-memory object: its
+    /// first pages are a table, `FORK_MAGIC`, the count of entries, then per entry the
+    /// address, the object's page and the count of pages, eight bytes each; what the
+    /// entries name follows) and, if the caller has one, a clone of the object its
+    /// `mmap` regions are ranges of, which the child gets at `slots::FORK_ARENA`. procd
+    /// maps the program's image as for any process, takes the image's writable pages
+    /// from the snapshot and maps the snapshot's other entries where they say, never
+    /// executable. Reply: data[0] = the child's process id.
+    pub const FORK: u64 = 28;
+    pub const FORK_MAGIC: u64 = 0x4b52_4f46_4d53_5250;
+    /// The most pages a snapshot's table has.
+    pub const FORK_TABLE_PAGES: u64 = 16;
+
+    /// Shared memory among the processes of one tree (a workload's first process and
+    /// what descends from it): `mmap(MAP_SHARED | MAP_ANONYMOUS)` across a fork, and
+    /// System V segments. procd keeps the segment's anonymous-memory object for the tree
+    /// and hands it to a process of the tree that asks; it goes when the tree has ended.
+    /// `SEG_MAKE`: data[0] = the key (0: none, always a new segment), data[1] = pages,
+    /// data[2] = `SEG_CREATE` | `SEG_EXCLUSIVE`, capability: the object, made by the
+    /// caller in its own budget. Reply: data[0] = the segment's id, data[1] = its pages,
+    /// data[2] = 1 if the caller's object became the segment (0: one with that key was
+    /// there; the caller's is not kept). Refused with ENOENT (no such key and not
+    /// `SEG_CREATE`), EEXIST, EINVAL, ENOSPC (`SEG_MAX` segments in the tree).
+    pub const SEG_MAKE: u64 = 29;
+    /// data[0] = a segment's id. Reply: data[0] = its pages, the object.
+    pub const SEG_TAKE: u64 = 30;
+    /// data[0] = a segment's id: its key is free again (`IPC_RMID`). Processes that have
+    /// it keep it, and a forked child of one still gets it.
+    pub const SEG_DROP: u64 = 31;
+    pub const SEG_CREATE: u64 = 1;
+    pub const SEG_EXCLUSIVE: u64 = 2;
+    pub const SEG_MAX: usize = 256;
+
     pub const PASS_PIPE_READ: u64 = 0;
     pub const PASS_PIPE_WRITE: u64 = 1;
     pub const PASS_PAIR: u64 = 2;
