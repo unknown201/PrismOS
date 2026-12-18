@@ -573,6 +573,7 @@ fn store_segment(camera: &Camera, segment: &Segment) -> Result<usize, String> {
 /// One connection's life: from the first request until it fails or stalls.
 fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) -> Result<(), String> {
     let mut session = Session::new(&camera.url).ok_or("not an rtsp:// URL")?;
+    let mut said_resync = 0u64;
     // A detect stream: the decoder first (without it there is nothing to connect for).
     let mut decoder = match camera.detect {
         Some(spec) => Some(Decoder::open(spec).map_err(|e| format!("no video decoder: {e}"))?),
@@ -607,8 +608,17 @@ fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) ->
             }
             last_data = sys::uptime_ms();
             out.clear();
+            let resyncs = session.resyncs;
             if let Err(e) = session.received(data, &mut out, &mut segments) {
                 return Err(e.0);
+            }
+            // The stream lost its framing and found it again: said at most once a minute.
+            if session.resyncs != resyncs {
+                let now = sys::uptime_ms();
+                if now.saturating_sub(said_resync) >= 60_000 {
+                    said_resync = now;
+                    dprintln!("recorderd: {}: the stream lost its framing and found it again ({} times this session, {} bytes skipped)", camera.name, session.resyncs, session.skipped);
+                }
             }
             if !out.is_empty() {
                 tcp.send(&out, ntf)?;

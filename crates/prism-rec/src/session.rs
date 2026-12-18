@@ -52,6 +52,10 @@ pub struct Session {
     /// Packets whose payload could not be used (lost fragments' leftovers), for the log.
     pub bad_payloads: u64,
     pub packets: u64,
+    /// Times the stream lost its framing mid-way and was found again (`resync`), and the
+    /// bytes skipped to find it, for the log.
+    pub resyncs: u64,
+    pub skipped: u64,
     segment_seconds: u32,
     /// Whether segments are made (a stream that is only decoded makes none).
     pub record: bool,
@@ -83,6 +87,8 @@ impl Session {
             audio_frames: 0,
             bad_audio: 0,
             incoming: Vec::new(),
+            resyncs: 0,
+            skipped: 0,
             depacketizer: None,
             assembler: None,
             segmenter: None,
@@ -182,6 +188,31 @@ impl Session {
                     at += used;
                 }
                 Ok(None) => break,
+                Err(_) if self.state == State::Playing => {
+                    // Mid-stream, the framing was lost: some cameras cut an interleaved
+                    // packet short when the connection's window is full (the porch
+                    // camera, ~5,000 times in a week of sessions ended and begun again).
+                    // Skip to the next point the stream is whole again; the depacketizer
+                    // sees the sequence gap and drops the unit it broke.
+                    match resync(&self.incoming[at + 1..]) {
+                        Some(skip) => {
+                            self.resyncs += 1;
+                            self.skipped += 1 + skip as u64;
+                            at += 1 + skip;
+                        }
+                        None => {
+                            // No point found yet: keep the tail, which may be its start.
+                            let keep = self.incoming.len().saturating_sub(at).min(RESYNC_TAIL);
+                            let drop = self.incoming.len() - at - keep;
+                            self.skipped += drop as u64;
+                            at += drop;
+                            if self.skipped > RESYNC_GIVE_UP && self.resyncs == 0 {
+                                return Err(Failed(String::from("the camera's stream lost its framing and did not find it again")));
+                            }
+                            break;
+                        }
+                    }
+                }
                 Err(_) => {
                     // The first bytes, as hex and printable text (what the camera sent: a
                     // reply's start or binary data, never the URL we were given).
@@ -339,5 +370,52 @@ impl Session {
         if let Some(s) = &mut self.segmenter {
             s.target = seconds * crate::segment::TICKS_PER_SECOND;
         }
+    }
+}
+
+/// Bytes kept, while looking for the framing again, that may be the start of what is next.
+const RESYNC_TAIL: usize = 8;
+/// Bytes skipped without the framing found even once: the session is given up.
+const RESYNC_GIVE_UP: u64 = 4 << 20;
+
+/// Where in `buffer` the stream is whole again: an interleaved packet (`$`, a channel of
+/// this session's four, a length up to 64 KiB less its header) followed, if its end is
+/// there, by another `$` or the start of an RTSP message; or `RTSP/1.0 ` itself. None:
+/// no such point in what has come.
+fn resync(buffer: &[u8]) -> Option<usize> {
+    for p in 0..buffer.len() {
+        match buffer[p] {
+            b'$' if buffer.len() >= p + 4 && buffer[p + 1] < 4 => {
+                let n = u16::from_be_bytes([buffer[p + 2], buffer[p + 3]]) as usize;
+                if n < 12 && buffer[p + 1] % 2 == 0 {
+                    continue; // an RTP packet is never shorter than its header
+                }
+                match buffer.get(p + 4 + n) {
+                    Some(b'$') | Some(b'R') => return Some(p),
+                    Some(_) => continue,
+                    // Its end has not come: take it if it looks like RTP version 2.
+                    None if buffer[p + 1] % 2 == 1 || buffer.get(p + 4).is_some_and(|b| b >> 6 == 2) => return Some(p),
+                    None => continue,
+                }
+            }
+            b'R' if buffer[p..].starts_with(b"RTSP/1.0 ") => return Some(p),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod resync_tests {
+    use super::resync;
+
+    #[test]
+    fn finds_the_next_whole_packet() {
+        let mut b = alloc::vec![0x7b, 0xae, 0x24, 0x09, 0x10];
+        // `$` with channel 9 is not ours; then a real packet of 12 bytes and the next `$`.
+        b.extend_from_slice(&[b'$', 0, 0, 12, 0x80, 0x60, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, b'$']);
+        assert_eq!(resync(&b), Some(5));
+        assert_eq!(resync(&[1, 2, 3]), None);
+        assert_eq!(resync(b"xxRTSP/1.0 200 OK\r\n"), Some(2));
     }
 }
