@@ -1,0 +1,12 @@
+# Test (`run rust-tokio-check`): tokio's multi-threaded runtime on the native C library.
+[program]
+name = "rust-tokio-check"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+
+[[component]]
+name = "rust-tokio-check"
+binary = "rust-tokio-check"
+services = ["net", "store"]

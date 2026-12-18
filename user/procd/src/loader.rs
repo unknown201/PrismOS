@@ -41,6 +41,58 @@ pub struct SpawnSpec<'a> {
     /// The shared C library, for a dynamically linked program: loaded at
     /// `prism_abi::LIBC_BASE`, and the program starts at its entry point.
     pub interp: Option<&'a [u8]>,
+    /// A forked child (`link::FORK`): its parent's memory, and where its thread starts.
+    pub fork: Option<&'a crate::links::Fork>,
+}
+
+/// The memory a forking process copied for its child (`link::FORK`): the table of what
+/// lies where. Everything in it is the parent's word: it is checked before it is used,
+/// and what it can do is put the parent's own bytes, never executable, into a process
+/// of the parent's own principal.
+struct Snapshot {
+    cap: CapSlot,
+    /// (address, the object's page, pages).
+    entries: Vec<(u64, u64, u64)>,
+}
+
+impl Snapshot {
+    fn read(cap: CapSlot) -> Result<Snapshot, String> {
+        let bad = || String::from("fork: the snapshot's table is not one");
+        let words = |pages: u64| -> Result<Vec<u64>, String> {
+            let at = mem::map_anywhere(cap, Rights::READ, 0, pages).map_err(|e| alloc::format!("fork: the snapshot cannot be read: {e:?}"))?;
+            // SAFETY: `pages` pages just mapped readable.
+            let v = unsafe { core::slice::from_raw_parts(at as *const u64, (pages * PAGE_SIZE / 8) as usize) }.to_vec();
+            let _ = mem::unmap_from(0, at, pages);
+            Ok(v)
+        };
+        let head = words(1)?;
+        let n = head[1];
+        let pages = ((2 + 3 * n.min(1 << 20)) * 8).div_ceil(PAGE_SIZE);
+        if head[0] != prism_abi::link::FORK_MAGIC || pages > prism_abi::link::FORK_TABLE_PAGES {
+            return Err(bad());
+        }
+        let all = if pages > 1 { words(pages)? } else { head };
+        let mut entries = Vec::with_capacity(n as usize);
+        for e in all[2..2 + 3 * n as usize].chunks_exact(3) {
+            let (at, first, count) = (e[0], e[1], e[2]);
+            // In the user half below the first stack's top, whole pages, no wrap.
+            let end = count.checked_mul(PAGE_SIZE).and_then(|len| at.checked_add(len)).ok_or_else(bad)?;
+            if at % PAGE_SIZE != 0 || at < 0x1_0000 || count == 0 || end > INIT_STACK_TOP || first < pages || first.checked_add(count).is_none() {
+                return Err(bad());
+            }
+            entries.push((at, first, count));
+        }
+        Ok(Snapshot { cap, entries })
+    }
+
+    /// The object's page that holds `at`, and how many of `count` pages from there the
+    /// same entry holds.
+    fn find(&self, at: u64, count: u64) -> Option<(u64, u64)> {
+        self.entries.iter().find(|(a, _, c)| *a <= at && at < a + c * PAGE_SIZE).map(|(a, first, c)| {
+            let skip = (at - a) / PAGE_SIZE;
+            (first + skip, (c - skip).min(count))
+        })
+    }
 }
 
 /// Load an image into `process` at `load_base`: its relative relocations applied, each
@@ -171,7 +223,9 @@ impl Image {
     }
 
     /// Into `process`, runs of pages with the same rights at a time.
-    fn map(&self, process: CapSlot, pool: CapSlot) -> Result<(), String> {
+    /// `snap`: for a forked child, whose writable pages are its parent's as the snapshot
+    /// holds them; what a process may not write is this image's, as for any process.
+    fn map(&self, process: CapSlot, pool: CapSlot, snap: Option<&Snapshot>) -> Result<(), String> {
         let mut page = 0;
         while page < self.pages {
             let bits = self.perms[page as usize];
@@ -184,6 +238,17 @@ impl Image {
             let at = self.load_base + page * PAGE_SIZE;
             if !in_frame && rights.is_empty() {
                 // (Past the kept pages and in no segment: nothing to map.)
+            } else if let Some(snap) = snap
+                && rights.contains(Rights::WRITE)
+            {
+                // (A run of the image's pages may lie in several of the snapshot's ranges.)
+                let mut done = 0;
+                while done < count {
+                    let here = at + done * PAGE_SIZE;
+                    let (first, n) = snap.find(here, count - done).ok_or_else(|| alloc::format!("fork: the snapshot lacks the image's writable page at {here:#x}"))?;
+                    mem::map_into(process, snap.cap, here, Rights::RW, first, n).map_err(|e| alloc::format!("fork: map the image's data: {e:?}"))?;
+                    done += n;
+                }
             } else if self.shared && (rights.contains(Rights::WRITE) || !in_frame) {
                 // Its own pages, charged to it: a copy of what it may write, and fresh
                 // zeroed pages for what the image does not hold (`.bss`).
@@ -374,7 +439,11 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
     // Its kernel memory is its own budget's (D4), not procd's.
     let process = thread::process_create_charged(flags, spec.cap_slots, spec.pool).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, spec.binary);
-    image.map(process, spec.pool)?;
+    let snap = spec.fork.map(|f| Snapshot::read(f.snap)).transpose()?;
+    if snap.is_some() && image.interp {
+        return Err(String::from("fork: not for a dynamically linked program yet"));
+    }
+    image.map(process, spec.pool, snap.as_ref())?;
     let entry_point = image.entry;
     // A dynamically linked program starts in the shared C library, which links it.
     let entry_point = match spec.interp {
@@ -389,11 +458,27 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
         _ => entry_point,
     };
 
-    let stack_pages = INIT_STACK_SIZE / PAGE_SIZE;
-    let stack = mem::alloc_frames_from(spec.pool, stack_pages, 1).map_err(|e| alloc::format!("stack: {e:?} (memory budget)"))?;
-    mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages)
-        .map_err(|e| alloc::format!("map stack: {e:?}"))?;
-    let _ = cap::delete(stack);
+    if let Some(snap) = &snap {
+        // The parent's first stack and library heap, where they are in the parent; the
+        // entries inside the image were taken above, page by page as the image allows.
+        let (base, end) = (image.load_base, image.load_base + image.pages * PAGE_SIZE);
+        for &(at, first, count) in &snap.entries {
+            let to = at + count * PAGE_SIZE;
+            if at >= base && to <= end {
+                continue;
+            }
+            if at < end && to > base {
+                return Err(String::from("fork: a range of the snapshot lies across the image's end"));
+            }
+            mem::map_into(process, snap.cap, at, Rights::RW, first, count).map_err(|e| alloc::format!("fork: map the parent's memory at {at:#x}: {e:?}"))?;
+        }
+    } else {
+        let stack_pages = INIT_STACK_SIZE / PAGE_SIZE;
+        let stack = mem::alloc_frames_from(spec.pool, stack_pages, 1).map_err(|e| alloc::format!("stack: {e:?} (memory budget)"))?;
+        mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages)
+            .map_err(|e| alloc::format!("map stack: {e:?}"))?;
+        let _ = cap::delete(stack);
+    }
 
     write_program_info(process, spec.framebuffer, spec.args, spec.node)?;
 
@@ -403,7 +488,10 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
     }
 
     let ipc_frame = mem::alloc_frames_from(spec.pool, 1, 1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
-    let t = thread::create(process, entry_point, INIT_STACK_TOP - 8, 0, ipc_frame)
+    // (A forked child's thread starts in the C library, which continues where the parent
+    // forked: an address of the parent's own program, in a process that runs only that.)
+    let (entry_point, stack_top, arg) = spec.fork.map_or((entry_point, INIT_STACK_TOP - 8, 0), |f| (f.entry, f.stack, f.arg));
+    let t = thread::create(process, entry_point, stack_top, arg, ipc_frame)
         .map_err(|e| alloc::format!("thread: {e:?}"))?;
     let _ = thread::set_priority(t, spec.priority.min(11)); // realtime is reserved for init
     thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;

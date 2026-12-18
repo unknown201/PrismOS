@@ -16,6 +16,7 @@
 extern crate alloc;
 
 mod app;
+mod fork;
 mod fs;
 mod local;
 mod lock;
@@ -25,6 +26,7 @@ pub mod proc;
 pub mod signal;
 mod random;
 mod stats;
+mod sysv;
 pub mod thread;
 mod tty;
 mod unix;
@@ -128,6 +130,22 @@ pub mod nr {
     pub const GETPID: i64 = 39;
     pub const DUP: i64 = 32;
     pub const DUP2: i64 = 33;
+    pub const SHMGET: i64 = 29;
+    pub const SHMAT: i64 = 30;
+    pub const SHMCTL: i64 = 31;
+    pub const SEMGET: i64 = 64;
+    pub const SEMOP: i64 = 65;
+    pub const SEMCTL: i64 = 66;
+    pub const SHMDT: i64 = 67;
+    pub const SEMTIMEDOP: i64 = 220;
+    pub const FORK: i64 = 57;
+    pub const EXECVE: i64 = 59;
+    pub const SETPGID: i64 = 109;
+    pub const GETPGRP: i64 = 111;
+    pub const SETSID: i64 = 112;
+    pub const GETPGID: i64 = 121;
+    pub const GETSID: i64 = 124;
+    pub const VFORK: i64 = 58;
     pub const WAIT4: i64 = 61;
     pub const KILL: i64 = 62;
     pub const GETPPID: i64 = 110;
@@ -308,6 +326,44 @@ impl State {
             let _ = self.files.release(desc);
         }
     }
+}
+
+/// In a forked child (`fork.rs`), on its first thread before the program runs again:
+/// everything the library keeps about the process is its parent's. Each file forgets
+/// what names the parent's capabilities and threads; then the descriptors are built
+/// from the child's own start block and the mapped regions are mapped again from its own
+/// copy of the parent's memory. `index`: the parent's thread that forked.
+pub(crate) fn after_fork(index: u64, arena: bool) {
+    STATE.word.store(0, Ordering::Release);
+    signal::after_fork(index);
+    proc::after_fork();
+    fs::after_fork();
+    net::after_fork();
+    lock::after_fork();
+    local::after_fork();
+    unix::after_fork();
+    watch::after_fork();
+    tty::after_fork();
+    app::after_fork();
+    random::after_fork();
+    sysv::after_fork();
+    let mut guard = STATE.lock();
+    let mut mm = match guard.take() {
+        Some(State { files, mm }) => {
+            // (Not dropped: closing them would close the parent's.)
+            core::mem::forget(files);
+            mm
+        }
+        None => mm::Map::new(),
+    };
+    if !mm.after_fork(arena) {
+        dprintln!("prism-posix: a forked child could not map all of its parent's memory");
+        drop(guard);
+        proc::report_exit(127 << 8);
+        let _ = prism_rt::thread::process_destroy(prism_abi::slots::SELF_PROCESS);
+        prism_rt::sys::thread_exit()
+    }
+    *guard = Some(State { files: proc::initial_files(), mm });
 }
 
 pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -659,15 +715,32 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
             signal::dump();
             Ok(0)
         }
+        // (`vfork` is `fork`: the child's memory is not copied until it is written anyway.)
+        nr::FORK | nr::VFORK => fork::fork(),
+        nr::SHMGET => sysv::shmget(a, b, c),
+        nr::SHMAT => sysv::shmat(a, b, c),
+        nr::SHMDT => sysv::shmdt(a),
+        nr::SHMCTL => sysv::shmctl(a, b, c),
+        nr::SEMGET => sysv::semget(a, b, c),
+        nr::SEMOP => sysv::semop(a, b, c, 0),
+        nr::SEMTIMEDOP => sysv::semop(a, b, c, d),
+        nr::SEMCTL => sysv::semctl(a, b, c, d),
         nr::WAIT4 => proc::wait4(a, b, c, d),
         nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
         // The program itself (its process group is itself), or a child.
-        nr::KILL if a == 0 || a as u64 == proc::pid() => {
+        nr::KILL if a as u64 == proc::pid() => {
             signal::send_process(b as u32);
             Ok(0)
         }
         nr::KILL if a > 0 => proc::kill_child(a, b),
-        nr::KILL => Err(EPERM),
+        nr::KILL => proc::kill_group(if a == -1 { 0 } else { a.unsigned_abs() }, a == -1, b),
+        nr::SETPGID => proc::group(prism_abi::link::GROUP_SET, a, b),
+        nr::GETPGID => proc::group(prism_abi::link::GROUP_GET, a, 0),
+        nr::GETPGRP => proc::group(prism_abi::link::GROUP_GET, 0, 0),
+        nr::GETSID => proc::group(prism_abi::link::GROUP_SESSION, a, 0),
+        nr::SETSID => proc::group(prism_abi::link::GROUP_NEW_SESSION, 0, 0),
+        // SAFETY: the C library's arguments.
+        nr::EXECVE => unsafe { proc::exec(a, b, c) },
         // ARCH_SET_FS: the C library's thread pointer (the kernel keeps it with the thread).
         nr::ARCH_PRCTL if a == 0x1002 => prism_rt::thread::set_fs_base(b as u64).map(|_| 0).map_err(|_| EINVAL),
         nr::ARCH_PRCTL => Err(EINVAL),

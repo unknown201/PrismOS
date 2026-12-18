@@ -311,6 +311,17 @@ const PATH_MAX: usize = 4096;
 /// The last lookup `real` made, for the call that asked: it would make the same one next.
 static LOOKED_UP: Mutex<Option<(String, Result<prism_store::Resolved, prism_store::Error>)>> = Mutex::new(None);
 
+/// In a forked child (`fork.rs`).
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe {
+        LOOKED_UP.force_unlock();
+        TIMES_SET.force_unlock();
+    }
+    *LOOKED_UP.lock() = None;
+    prism_store::after_fork();
+}
+
 /// The store's lookup of `path`, taken from `real`'s if that was the same path just now.
 fn resolve(path: &str) -> Result<prism_store::Resolved, prism_store::Error> {
     if let Some((p, r)) = LOOKED_UP.lock().take()

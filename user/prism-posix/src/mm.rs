@@ -124,7 +124,21 @@ impl SharedMap {
     }
 }
 
+/// Memory shared among the processes of this one's tree (`link::SEG_MAKE`): what
+/// `mmap(MAP_SHARED | MAP_ANONYMOUS)` gives, and an attached System V segment. An object
+/// of its own, not a range of the arena's (whose pages a fork copies).
+struct Seg {
+    end: u64,
+    object: CapSlot,
+    /// Its id at procd (0: procd does not keep it yet; a fork has it kept).
+    id: u64,
+    /// The object's pages before the ones mapped (a System V segment's page of facts).
+    skip: u64,
+}
+
 pub struct Map {
+    /// The shared memory, by where it starts; each is a region too.
+    segs: BTreeMap<u64, Seg>,
     /// The address ranges procd mapped from an installed library, readable and
     /// executable ("Dynamic linking"): never this program's to change.
     libs: Vec<(u64, u64)>,
@@ -170,7 +184,128 @@ fn map_error(e: prism_abi::Error) -> i64 {
 
 impl Map {
     pub const fn new() -> Map {
-        Map { libs: Vec::new(), shared: BTreeMap::new(), released: Vec::new(), anon: None, regions: BTreeMap::new(), cursor: BASE }
+        Map { segs: BTreeMap::new(), libs: Vec::new(), shared: BTreeMap::new(), released: Vec::new(), anon: None, regions: BTreeMap::new(), cursor: BASE }
+    }
+
+    /// The object the mappings are ranges of, if any was made yet (`fork.rs` clones it).
+    pub(crate) fn arena(&self) -> Option<CapSlot> {
+        self.anon
+    }
+
+    /// Whether procd mapped libraries into this program (a dynamically linked one).
+    pub(crate) fn has_libs(&self) -> bool {
+        !self.libs.is_empty()
+    }
+
+    /// In a forked child: the regions are the parent's, and nothing of them is mapped
+    /// here yet. `arena`: procd gave this process its own copy of the parent's object
+    /// (at `slots::FORK_ARENA`); every region is mapped from it again with the rights it
+    /// had. A shared mapping of a file is not carried over: its pages are the parent's
+    /// frame, and the child has nothing at those addresses (it maps the file again if it
+    /// wants it). Returns false if a region could not be mapped.
+    pub(crate) fn after_fork(&mut self, arena: bool) -> bool {
+        self.anon = arena.then_some(slots::FORK_ARENA);
+        // (Forgotten, not dropped: what they hold are the parent's capabilities and files.)
+        let shared = core::mem::take(&mut self.shared);
+        for start in shared.keys() {
+            self.regions.remove(start);
+        }
+        core::mem::forget(shared);
+        core::mem::forget(core::mem::take(&mut self.released));
+        // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+        unsafe { CROSS.force_unlock() };
+        let mut ok = true;
+        // Shared memory: the same objects as the parent's, which procd keeps for the tree.
+        {
+            let mut cross = CROSS.lock();
+            cross.clear();
+            for (&start, seg) in self.segs.iter_mut() {
+                let prot = self.regions.get(&start).map_or(0, |r| r.1);
+                match crate::proc::ask(ipc::Message::new(link::SEG_TAKE).word(seg.id)).ok().and_then(|r| r.caps().first().copied()) {
+                    Some(object) => {
+                        seg.object = object;
+                        ok &= prot == 0 || mem::map_into(0, object, start, rights(prot), seg.skip, (seg.end - start) / PAGE).is_ok();
+                    }
+                    None => ok = false,
+                }
+                cross.push((start, seg.end));
+            }
+            CROSS_COUNT.store(cross.len(), Ordering::Release);
+        }
+        let Some(obj) = self.anon else { return ok && self.regions.len() == self.segs.len() };
+        for (&start, &(end, prot)) in &self.regions {
+            if prot != 0 && !self.segs.contains_key(&start) && mem::map_into(0, obj, start, rights(prot), (start - BASE) / PAGE, (end - start) / PAGE).is_err() {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// Before a fork: procd keeps every shared mapping's object for the child to take.
+    pub(crate) fn keep_segs(&mut self) -> Result<(), i64> {
+        for (start, seg) in self.segs.iter_mut().filter(|(_, s)| s.id == 0) {
+            let r = crate::proc::ask(ipc::Message::new(link::SEG_MAKE).word(0).word((seg.end - start) / PAGE + seg.skip).word(link::SEG_CREATE).cap(seg.object))?;
+            seg.id = r.word(0);
+        }
+        Ok(())
+    }
+
+    /// Map shared memory at `start` (free addresses of the arena's range, or None for
+    /// any): `pages` pages of `object`, after its first `skip`.
+    pub(crate) fn attach(&mut self, start: Option<u64>, object: CapSlot, id: u64, skip: u64, pages: u64, prot: u32) -> Result<u64, i64> {
+        let len = pages * PAGE;
+        let start = match start {
+            Some(s) => s,
+            None => self.find(len).ok_or(ENOMEM)?,
+        };
+        if prot != 0 {
+            mem::map_into(0, object, start, rights(prot), skip, pages).map_err(map_error)?;
+        }
+        self.regions.insert(start, (start + len, prot));
+        self.segs.insert(start, Seg { end: start + len, object, id, skip });
+        CROSS.lock().push((start, start + len));
+        CROSS_COUNT.fetch_add(1, Ordering::AcqRel);
+        Ok(start)
+    }
+
+    /// The shared memory wholly inside [start, end); EINVAL if one is partly inside.
+    fn segs_in(&self, start: u64, end: u64) -> Result<Vec<u64>, i64> {
+        let hit: Vec<u64> = self.segs.range(..end).filter(|(_, m)| m.end > start).map(|(s, _)| *s).collect();
+        if hit.iter().any(|s| *s < start || self.segs[s].end > end) {
+            return Err(EINVAL);
+        }
+        Ok(hit)
+    }
+
+    /// Shared memory is unmapped here (`munmap`, `shmdt`); the others that have it keep it.
+    pub(crate) fn detach(&mut self, start: u64) -> R {
+        let object = self.detach_keep(start)?;
+        let _ = cap::delete(object);
+        Ok(0)
+    }
+
+    /// One page of `object` (its page `page`), mapped for the length of `f`.
+    pub(crate) fn peek<T>(&mut self, object: CapSlot, page: u64, f: impl FnOnce(*mut u8) -> T) -> Result<T, i64> {
+        let at = self.find(PAGE).ok_or(ENOMEM)?;
+        mem::map_into(0, object, at, rights(PROT_READ | PROT_WRITE), page, 1).map_err(map_error)?;
+        let r = f(at as *mut u8);
+        let _ = mem::unmap_from(0, at, 1);
+        Ok(r)
+    }
+
+    /// As `detach`, and the object is the caller's to delete.
+    pub(crate) fn detach_keep(&mut self, start: u64) -> Result<CapSlot, i64> {
+        let seg = self.segs.remove(&start).ok_or(EINVAL)?;
+        if self.regions.remove(&start).is_some_and(|(_, prot)| prot != 0) {
+            let _ = mem::unmap_from(0, start, (seg.end - start) / PAGE);
+        }
+        let mut cross = CROSS.lock();
+        if let Some(at) = cross.iter().position(|(s, _)| *s == start) {
+            cross.swap_remove(at);
+            CROSS_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.cursor = self.cursor.min(start);
+        Ok(seg.object)
     }
 
     fn object(&mut self) -> Result<CapSlot, i64> {
@@ -291,6 +426,20 @@ impl Map {
         } else {
             self.find(len).ok_or(ENOMEM)?
         };
+        // Shared with the children a fork makes: an object of its own.
+        if flags & MAP_SHARED != 0 {
+            if wx(prot) {
+                return Err(EACCES);
+            }
+            let object = mem::anon_create(slots::MEMORY_POOL, len / PAGE).map_err(|_| ENOMEM)?;
+            return match self.attach(Some(start), object, 0, 0, len / PAGE, prot) {
+                Ok(at) => Ok(at as i64),
+                Err(e) => {
+                    let _ = cap::delete(object);
+                    Err(e)
+                }
+            };
+        }
         let obj = self.object()?;
         if prot != 0 {
             mem::map_into(0, obj, start, rights(prot), (start - BASE) / PAGE, len / PAGE).map_err(|e| {
@@ -554,6 +703,9 @@ impl Map {
         for start in self.shared_in(addr, addr + len)? {
             self.unmap_shared(start);
         }
+        for start in self.segs_in(addr, addr + len)? {
+            self.detach(start)?;
+        }
         self.forget_library(addr, addr + len);
         let Some(obj) = self.anon else { return Ok(0) };
         for (s, e, prot) in self.pieces(addr, addr + len) {
@@ -593,6 +745,22 @@ impl Map {
         // A library's code is procd's mapping: as it is, or not at all.
         if self.libs.iter().any(|(s, e)| *s < addr + len && addr < *e) {
             return if prot == PROT_READ | PROT_EXEC { Ok(0) } else { Err(EACCES) };
+        }
+        // Shared memory: whole, never executable.
+        let segs = self.segs_in(addr, addr + len).map_err(|_| EACCES)?;
+        if !segs.is_empty() {
+            if prot & PROT_EXEC != 0 || segs.len() != 1 || segs[0] != addr || self.segs[&addr].end != addr + len {
+                return Err(EACCES);
+            }
+            let (pages, old) = (len / PAGE, self.regions[&addr].1);
+            if old != 0 {
+                mem::unmap_from(0, addr, pages).map_err(|_| ENOMEM)?;
+            }
+            if prot != 0 {
+                mem::map_into(0, self.segs[&addr].object, addr, rights(prot), self.segs[&addr].skip, pages).map_err(|_| ENOMEM)?;
+            }
+            self.regions.insert(addr, (addr + len, prot));
+            return Ok(0);
         }
         // A shared mapping: whole, never executable, writable only if its file is.
         for start in self.shared_in(addr, addr + len).map_err(|_| EACCES)? {

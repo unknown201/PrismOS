@@ -3237,6 +3237,199 @@ cluster tests (not among the 1,959; they are what the shared listener is for and
 72 of 88 in round five), `test_process_tree.py`, `test_app_install.py`,
 `test_pkg_faults.py`, `run c-oom-check` on the final head (it passed on bc494ee).
 
+## Seventh round (2026-12-18, on 50eecc1)
+
+### What sends to its own address stays inside (c-sock-check, 8c4b2dc)
+
+50eecc1 turns a frame for an interface's own address round inside netd. The check asked
+for: a second workload (`c-sock-peer`, its own interface and address) listens on a port;
+`c-sock-check` connects to that port on the loopback address and on its own address. Both
+are refused (ECONNREFUSED within 2 ms) and the peer accepts nothing: the turn-round is
+per interface and never looks at another interface's sockets. Reaching the peer by the
+peer's address goes over the wire and through the network rules as before (not changed,
+covered by `tools/test_vlan.py`).
+
+### libuv's poll_duplex: netd called an orderly close an error (8c4b2dc)
+
+A poll callback got EBADF (test-poll.c line 212). Cause: netd's readiness reported
+`READY_ERROR` for every connection in state Closed, and a connection both sides had
+finished in order (FIN each way, the last ACK seen) reaches Closed too. libuv's epoll
+backend turns EPOLLERR on a polled descriptor into that error. netd now remembers that a
+connection went through the closing states (`TcpConn.finished`) and reports an error only
+for one that was reset or timed out. `poll_duplex` alone: failed 2 of 2 before, passed 2
+of 2 after. The cause is netd's close handling, older than round six; what round six
+changed was only the timing that exposed it.
+
+The general-protection fault at address 0 in one Node process (round six's run): the
+instruction is inside V8's optimizing compiler (turboshaft's `MachineOptimizationReducer`),
+in a worker-thread heap-snapshot test, beside tests that ended with `std::bad_alloc` in
+the same minute. Read from the log of that run only; not reproduced, not explained further.
+
+### fork for native programs (64f1e80; no kernel change)
+
+What Josh allowed on 2026-12-18 and the scoping in `docs/app-compat-status.md` proposed.
+procd alone makes processes, as before: `fork()` is a request to it (`link::FORK`), under
+the same rule as `posix_spawn` (the program needs `spawn` among its services). The child
+is a new process of the same program: the parent's principal, budget and network
+interface, the services a child may have. Nothing the caller says about itself is used;
+what it hands over is memory and descriptors that are already its own.
+
+Memory, in three kinds:
+
+| What | How it reaches the child |
+|---|---|
+| What the program mapped (`mmap`, and so `malloc`: the C library keeps all of it in one anonymous object) | The kernel's existing copy-on-write clone of that object (`AnonClone`, 4 KiB pages), handed over at `slots::FORK_ARENA`. The child's library maps each range where the parent has it |
+| The image's writable pages, the first stack, the Rust half's own heap | Copied by the parent into a snapshot object whose first pages list (address, pages). procd maps them at those addresses, read-write, never executable |
+| Code and read-only data | From procd's own image of the program, as for any start. The caller cannot supply them |
+
+So a fork costs a copy of the image's data and the library's own heap (some hundred KiB
+for the C check) and nothing for the program's heap until either side writes. procd
+checks the snapshot's table (ranges inside user space, page aligned, not overlapping,
+writable image pages present) and refuses what does not fit.
+
+Descriptors travel as for `posix_spawn`, in the start block, with a flag that keeps the
+close-on-exec ones: pipes (procd's holder lists), TCP sockets and listeners (netd's
+holder lists, told by procd), files (opened again by the child at the parent's offset),
+the console. The child's first thread starts on a small static stack inside the library,
+makes every module forget what named the parent's capabilities, threads and locks, sets
+its thread pointer, and returns 0 from `fork` on a copy of the calling thread's stack.
+Only the calling thread exists in the child, as POSIX says; `fork` from a second thread
+is a step of the check.
+
+Limits, each with its error or log line rather than a pretence:
+
+- A dynamically linked program cannot fork (ENOSYS): its libraries are procd-mapped per
+  process, and the hand-over for them is not built.
+- A file's offset is copied, not shared, between parent and child (O_APPEND writes land
+  in order all the same; the check appends from both sides).
+- Descriptor kinds `posix_spawn` cannot hand over either (an epoll set, a UDP socket, a
+  Unix listener, an eventfd, an inotify set) are absent in the child, with one log line
+  each. File locks are not inherited (as POSIX says); shared file mappings are not carried.
+- The program's image must be the one procd started the parent from (an update of the
+  package between the parent's start and the fork refuses the fork).
+
+### Memory shared by a tree; System V segments and semaphores (d7c281a, 45eb3ec)
+
+`mmap(MAP_SHARED | MAP_ANONYMOUS)` is an object of its own now, not a range of the
+copied arena. At a fork the parent gives each such object to procd (`link::SEG_MAKE`),
+the child takes it (`link::SEG_TAKE`) and maps it at the same address, and the C
+library's futex uses the kernel's frame-keyed wait there (K8), so a mutex or a counter
+in it works across the two processes.
+
+procd keeps these per tree (a workload's first process and what descends from it). A
+key names a segment within its tree only: no other workload can reach one, whatever key
+it asks for, and procd deletes a tree's segments when its last process has ended. At
+most 256 a tree. The memory is counted in the budget of the process that made it.
+
+On that: `shmget`, `shmat`, `shmdt`, `shmctl` (IPC_RMID, IPC_STAT), and `semget`,
+`semop`, `semtimedop`, `semctl`. A semaphore set is one shared page (a lock, a change
+counter, the values); `semop` does all of its operations or none and sleeps on the
+counter. Not done: SEM_UNDO is accepted and ignored (a process that dies holding a
+semaphore leaves it taken); `shm_nattch` does not count a forked child's inherited
+attachment or a process that died attached; message queues (`msgget`) are ENOSYS.
+
+### exec, signals within a tree, process groups and sessions (15419a6)
+
+`execve` (`link::EXEC`): the program named by the last part of the path takes the
+caller's place. procd starts it exactly as a spawned child (same rule: another program
+than the caller's own needs the principal's `run` permission for it), then gives it the
+caller's parent, children, process group, session and the id the parent knows, and ends
+the caller. The parent's `waitpid` and `kill` go on working with the id `fork` gave it.
+Carried: arguments, environment, working directory, descriptors that are not
+close-on-exec. Not carried: the signal mask and ignored signals; and the new program's
+own `getpid` is a new number (the kernel names a process once). A workload's first
+process cannot exec (ENOSYS, with a log line): the workload's record is that process.
+There is no `/bin/sh`, so `system`, `popen` and `wordexp` still fail.
+
+Signals: any running process may be signalled or ended by any process of its own tree
+(before: by its parent, or by anyone in the tree if it was a detached child). A tree is
+one workload or one command, one principal and one budget; nothing outside it can be
+named, since procd looks a target up among the caller's tree only.
+
+Process groups and sessions are names procd keeps per process, within a tree
+(`link::GROUP`): `getpgid`, `setpgid`, `getpgrp`, `getsid`, `setsid`, and `kill(0)`,
+`kill(-group)`, `kill(-1)` reach the tree's processes in that group, or all of them.
+They change nothing about who ends what: a tree still ends with its first process, and
+the check leaves a child behind that called `setsid` and ignores SIGTERM, which procd
+ends 2 s after the first process ("had not left 2000 ms after the process that started
+its tree: ended").
+
+The kernel table has no new row for any of this: fork uses `AnonClone` and the
+frame-keyed futex that were there.
+
+### Rust: unwinding, UDP and Unix sockets, tokio (c1ffc6a, 41dcaa9)
+
+std is built with `panic_unwind` against the SDK's libunwind. `rust-std-check` has three
+more steps: `catch_unwind` with the payload, a panicking thread as its join's error,
+`resume_unwind`, destructors run on the way; `UdpSocket` unconnected and connected, with
+a read timeout; `UnixStream::pair` and a `UnixListener` by path. `UnixDatagram::pair` is
+"Not supported" (the C library has stream pairs only) and the step says so.
+
+tokio 1.54.1 was in this PC's cargo cache with what it needs (mio, socket2,
+pin-project-lite, bytes, libc). `python tools/build_rust.py tokio` makes a folder of
+crates from rust-src's vendored ones and the cache and builds offline; a crate in
+neither place ends the build. `run rust-tokio-check`: the multi-threaded runtime (four
+workers), an echo server with 32 clients at once, a UDP datagram, a channel, a
+semaphore, `spawn_blocking`, a timeout, a panicking task. All pass. One thing seen and
+not looked into: `tokio::time::sleep(50 ms)` took 100 ms (std's `thread::sleep(50 ms)`
+takes 51 ms in the other check), so a timed wait on the event loop rounds up coarsely
+somewhere.
+
+### Checks
+
+| Check | What it covers |
+|---|---|
+| `run c-fork-check` (with `policy allow run program:c-sock-child to svc:c-fork-check`) expects `fork OK` | ten steps: memory on both sides and pipes; a child's child and a signal ending a child; a file appended from both; fork from a second thread; two forked workers accepting on one listener and counting in shared memory; a System V segment and semaphore, 4,000 increments from two processes; fork then exec; a child signalling its sibling and its parent; setsid and a group ended by one `kill(-group)` |
+| `run libc-test` | the fork cases are built now: `fcntl`, `ipc_sem`, `ipc_shm`, `daemon-failure`, `fflush-exit`, `raise-race` pass. **115 of 125** (was 110 of 119; the same nine fail). Still left out for a shell, exec of a program that is not there, message queues or resource limits: `popen`, `vfork`, `execle-env`, `wordexp`, `spawn`, `ipc_msg`, `pthread_atfork-errno-clobber` |
+| `run c-sock-check` (with `run c-sock-peer` before it) | the cross-workload step above, and a connected datagram socket that keeps its peer when passed |
+| `run rust-std-check`, `run rust-tokio-check` | above |
+
+### Results on the seventh round's head (run 2026-12-18)
+
+Before the fork work, on 8c4b2dc with Node relinked: `tools/regress_linux.sh` in full
+(all pass but `stress` and `node-bun`, the known two), `test_vlan.py` 24 of 30 (the six
+Linux cases lacked their prepared file), Node's cluster tests 73 of 88,
+`test_process_tree.py`, `test_app_install.py`, `test_pkg_faults.py`, `run c-oom-check`,
+`run rust-std-check`: pass.
+
+At the end, once, on the code of 2e934d1 (Node relinked; libuv, the Rust checks,
+libc-test and the test volume rebuilt on it), QEMU with WHPX:
+
+| Run | Result | Before |
+|---|---|---|
+| `run c-fork-check`, `run c-oom-check`, `run rust-std-check`, `run rust-tokio-check` | pass | (new, pass, pass, new) |
+| `run libc-test` | **115 of 125** | 110 of 119 |
+| Node's tests, groups child-process, cluster and net, four at a time, 4 CPUs | 383 tests: **294 ok, 66 FAIL, 6 TIMEOUT, 17 skip** (child-process 70 of 121, net 152 of 174, cluster 72 of 88) | 293 in round five; child-process 70, net 153 in round six; cluster 73 earlier this round |
+| libuv's suite | 450 tests: **359 pass, 31 skip, 60 fail** (`poll_duplex` passes) | 359 / 31 / 60 |
+| `test_process_tree.py`, `test_app_install.py`, `test_pkg_faults.py` | pass | pass |
+| `test_vlan.py` (after its `prepare`) | **30 of 30** | 24 of 30 |
+| `tools/regress_native.sh` | first run: `c-spawn-check` failed on two steps that asserted the old rules (fork is ENOSYS; a plain grandchild cannot be signalled) and `c-signal-check` failed once on 2 CPUs (below). After the check was brought up to the new rules (the commit after 2e934d1): **all six parts pass** | all pass |
+| `tools/regress_linux.sh` | all pass but `stress` (stops after exitbusy) and `node-bun` (bun without `-cpu max`); `loader-python`, `isolation` and `stress` had to be run again on port base 5900 (below) | the same two, known |
+
+The Node run is not the full 1,959: only the three groups that use processes and
+sockets were run on the final head. The one cluster test that passed earlier in the
+round and not here (`test-cluster-port-reuse-between-workers`) ended with `spawn ENOMEM`
+while four tests ran at once and the workload's budget was at 0 KiB (the known kind of
+failure of a four-at-a-time run); not run again alone.
+
+Unexplained, or seen once:
+
+- `c-signal-check`, step "a thread asleep on a semaphore, or about to be: the handler
+  runs at once, 200 times": 1 of 200 late in one run on 2 CPUs. Four runs after it and
+  the 4-CPU run: 0 late. Not seen in earlier rounds; nothing in this round's change is
+  known to touch that path, and it was not looked into further.
+- tokio's `sleep(50 ms)` took 100 ms (above).
+- The general-protection fault inside V8's compiler from round six: not seen again
+  (this round's Node runs had four SIGSEGV lines, all with the library's out-of-memory
+  text).
+
+Ports: this worktree's tests moved to `PRISM_TEST_PORTS=5700` in this round (another
+thread's QEMU holds base 5500). At 5700 `tools/test_linux_loader.py` wants the serial
+port 20355, which is that other QEMU's serial port (14855 + 5500), so its three parts
+did not boot; they were run on base 5900. A base for this worktree has to be free for
+both tools: 5900 is, 5700 is not while that QEMU runs.
+
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

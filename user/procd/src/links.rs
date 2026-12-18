@@ -24,6 +24,8 @@ use spin::Mutex;
 use crate::loader::Grant;
 use crate::locks::{Owner, Table};
 
+const EPERM: u64 = 1;
+const ENOSYS: u64 = 38;
 const ESRCH: u64 = 3;
 const ECHILD: u64 = 10;
 const EAGAIN: u64 = 11;
@@ -62,14 +64,34 @@ struct Linked {
     /// Started as one that goes on after its parent (`link::SPAWN_DETACHED`): any
     /// process of its tree may signal it. It ends with the tree like the others.
     detached: bool,
+    /// Its process group and session: names within its tree (`link::GROUP`).
+    pgid: u64,
+    sid: u64,
+    /// The id its parent knows it by, if it took another process's place (`link::EXEC`);
+    /// 0: its own.
+    shown: u64,
 }
 
 impl Linked {
     /// Whether `caller`, of the tree `tree`, may signal or end this process: its parent
-    /// may, and for a detached one every process of the same tree (a running one only:
-    /// an ended one is its parent's to wait for).
+    /// may, and every process of the same tree while it runs (an ended one is its
+    /// parent's to wait for). A tree is one workload or one command: one principal, one
+    /// budget; nothing outside it is reached.
     fn reached_by(&self, caller: u64, tree: u64) -> bool {
-        self.parent == caller || (self.detached && self.running && tree != 0 && self.pid != caller && if self.root == 0 { self.pid } else { self.root } == tree)
+        self.parent == caller || (self.running && tree != 0 && self.pid != caller && self.tree() == tree)
+    }
+
+    fn tree(&self) -> u64 {
+        if self.root == 0 { self.pid } else { self.root }
+    }
+
+    /// The id its parent knows it by.
+    fn id(&self) -> u64 {
+        if self.shown != 0 { self.shown } else { self.pid }
+    }
+
+    fn is(&self, id: u64) -> bool {
+        id != 0 && (self.pid == id || self.shown == id)
     }
 }
 
@@ -191,6 +213,17 @@ fn load_library(name: &str) -> Result<(CapSlot, u64, Vec<(u64, u64)>), u64> {
     Ok((frame, bytes.len() as u64, exec))
 }
 
+/// Memory the processes of one tree share (`link::SEG_MAKE`).
+struct Segment {
+    id: u64,
+    /// The tree's first process.
+    tree: u64,
+    /// The System V key (0: none, or removed).
+    key: u64,
+    cap: CapSlot,
+    pages: u64,
+}
+
 struct Links {
     libraries: Vec<Library>,
     /// The sockets a process offered its next child (`link::NET_OFFER`).
@@ -214,9 +247,11 @@ struct Links {
     ending: Vec<(u64, String, u64)>,
     /// Wakes the thread that ends them.
     tree_ntf: CapSlot,
+    /// Shared memory of trees (`link::SEG_MAKE`).
+    segments: Vec<Segment>,
 }
 
-static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0 });
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0, segments: Vec::new() });
 
 impl Links {
     /// The first process of the tree `pid` is in (itself, if it is one); 0: not known.
@@ -331,6 +366,20 @@ pub struct Start {
     pub sockets: Vec<u64>,
     pub net: u64,
     pub detached: bool,
+    /// The child is a fork of its parent (`link::FORK`).
+    pub fork: Option<Fork>,
+}
+
+/// What a forking process handed over for its child (procd's received copies).
+pub struct Fork {
+    /// The snapshot: an anonymous-memory object, its table first.
+    pub snap: CapSlot,
+    /// A clone of the object the parent's `mmap` regions are ranges of, if it has one.
+    pub arena: Option<CapSlot>,
+    /// Where the child's thread starts, its stack pointer and its argument.
+    pub entry: u64,
+    pub stack: u64,
+    pub arg: u64,
 }
 
 /// A process is about to start with a link: its record, and the capabilities it gets
@@ -350,6 +399,9 @@ pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlo
     let mut grants = alloc::vec![Grant(badged, slots::LINK, Rights::SEND | Rights::GRANT), Grant(ntf, slots::LINK_NTF, Rights::RECV)];
     if let Some(start) = child {
         grants.push(Grant(start.block, slots::SPAWN_BLOCK, Rights::READ | Rights::MAP));
+        if let Some(arena) = start.fork.as_ref().and_then(|f| f.arena) {
+            grants.push(Grant(arena, slots::FORK_ARENA, Rights::ALL));
+        }
         for (i, (id, ends)) in start.pipes.iter().enumerate() {
             let Some(pipe) = l.pipes.iter_mut().find(|p| p.id == *id) else { continue };
             pipe.holders.push((pid, *ends));
@@ -381,7 +433,9 @@ pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlo
     // (A parent that is not known any more cannot be: it asked for this child just now.)
     let root = l.procs.iter().find(|p| p.pid == parent && parent != 0).map_or(parent, |p| if p.root != 0 { p.root } else { p.pid });
     let label = if root == 0 { String::from(label) } else { String::new() };
-    l.procs.push(Linked { pid, parent, ntf, running: true, status: None, signals: 0, sockets, root, label, detached: child.is_some_and(|s| s.detached) });
+    // A child is in its parent's group and session; a tree's first process leads its own.
+    let (pgid, sid) = l.procs.iter().find(|p| p.pid == parent && parent != 0).map_or((pid, pid), |p| (p.pgid, p.sid));
+    l.procs.push(Linked { pid, parent, ntf, running: true, status: None, signals: 0, sockets, root, label, detached: child.is_some_and(|s| s.detached), pgid, sid, shown: 0 });
     Ok(grants)
 }
 
@@ -418,6 +472,16 @@ pub fn gone(pid: u64, net: bool) {
         if idle && !ending.is_empty() {
             let _ = ipc::timer_set(*tree_ntf, TREE_MS, 1);
         }
+    }
+    // A tree's shared memory goes with its last process.
+    let tree = l.tree_of(pid);
+    if !l.procs.iter().any(|p| p.running && (p.pid == tree || p.root == tree)) {
+        l.segments.retain(|s| {
+            if s.tree == tree {
+                let _ = cap::delete(s.cap);
+            }
+            s.tree != tree
+        });
     }
     l.offers.retain(|(p, _)| *p != pid);
     if l.locks.drop_process(pid) {
@@ -550,10 +614,58 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
     // On its parent's network (the same interface, or both on the node's outbound
     // address) the child may hold the sockets its parent offered.
     let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
-    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached };
+    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached, fork: None };
     // The console the parent handed over (its own); the spawn takes this copy and drops it.
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
+}
+
+/// `link::FORK`: a new process of the caller's own program with the caller's memory. It
+/// is made as a spawned child of the same program would be: the caller needs `spawn`, the
+/// child has the services of the caller's that a child may have (so the caller's rights
+/// or fewer), its principal, its budget and its network interface.
+fn fork(caller: u64, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<CapSlot>, mem: Fork) -> Result<u64, (u64, String)> {
+    let parent = {
+        let t = crate::TABLE.lock();
+        t.procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| (p.services.clone(), p.console_ref.clone(), p.priority, p.label.clone(), p.vif.map(|v| v.0)))
+    };
+    let (services, console_ref, priority, label, interface) = parent.ok_or((ESRCH, String::from("no such process")))?;
+    let offered = {
+        let mut l = LINKS.lock();
+        l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
+    };
+    if !services.iter().any(|s| s == "spawn") {
+        return Err((EACCES, alloc::format!("{label} may not start programs (its manifest does not list `spawn`)")));
+    }
+    if services.iter().any(|s| s == "linux") {
+        return Err((EINVAL, String::from("not a native program")));
+    }
+    // Its own program: the manifest names the file (a spawned child's label is the
+    // program alone, a workload's is program/component).
+    let mut names = label.split('/');
+    let (program, component) = (names.next().unwrap_or(""), names.next());
+    let manifest = crate::load_manifest(program, "").map_err(|e| (ENOENT, e))?;
+    let binary = match (component, manifest.components.as_slice()) {
+        (Some(c), all) if all.iter().any(|k| k.name == c) => all.iter().find(|k| k.name == c).map(|k| k.binary.clone()),
+        (_, [one]) => Some(one.binary.clone()),
+        _ => None,
+    }
+    .ok_or((EINVAL, alloc::format!("{label}: which program file it runs is not known")))?;
+    {
+        let l = LINKS.lock();
+        for (id, ends) in &pipes {
+            let held = l.pipes.iter().find(|p| p.id == *id).and_then(|p| p.holders.iter().find(|(p, _)| *p == caller)).map_or(0, |(_, e)| *e);
+            if *ends == 0 || ends & !held != 0 {
+                return Err((EINVAL, alloc::format!("pipe {id}: not the caller's to hand over")));
+            }
+        }
+    }
+    let parent_net = interface.is_some() || services.iter().any(|s| s == "net");
+    let services = child_services(&services, &services);
+    let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
+    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached: false, fork: Some(mem) };
+    let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
+    crate::spawn_local_with(&binary, "", &console_ref, program, &alloc::format!("fork of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
 }
 
 /// The thread that answers `slots::LINK` requests.
@@ -570,6 +682,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
         // Everything of the request is read before any other call reuses the buffer.
         let (caller, label) = (msg.badge(), msg.label());
         let words: [u64; 5] = [msg.word(0), msg.word(1), msg.word(2), msg.word(3), msg.word(4)];
+        let given = msg.len();
         // The caller's principal, for what is kept by principal (taken before the lock).
         let badge = if (link::LOCK..=link::UNIX_CLOSE).contains(&label) { badge_of(caller) } else { None };
         let caps: Vec<CapSlot> = msg.caps().to_vec();
@@ -598,6 +711,72 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     _ => error(EINVAL),
                 }
             }
+            link::FORK => {
+                let n = words[0] as usize;
+                // The block, the console and the snapshot; the clone of its mapped memory if it has any.
+                match caps.as_slice() {
+                    [block, console, snap, rest @ ..] if n <= link::SPAWN_PIPES => {
+                        let pipes: Vec<(u64, u64)> = (0..n).map(|i| msg.word(1 + i)).map(|w| (w & 0xffff_ffff, w >> 32)).collect();
+                        let mem = Fork { snap: *snap, arena: rest.first().copied(), entry: msg.word(1 + n), stack: msg.word(2 + n), arg: msg.word(3 + n) };
+                        match fork(caller, pipes, *block, Some(*console), mem) {
+                            Ok(pid) => ipc::Message::new(0).word(pid),
+                            Err((errno, why)) => {
+                                dprintln!("procd: {caller} could not fork: {why}");
+                                error(errno)
+                            }
+                        }
+                    }
+                    _ => error(EINVAL),
+                }
+            }
+            link::SEG_MAKE => {
+                let (key, pages, flags) = (words[0], words[1], words[2]);
+                let mut l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                let there = l.segments.iter().find(|s| key != 0 && s.tree == tree && s.key == key).map(|s| (s.id, s.pages));
+                match (there, caps.first()) {
+                    _ if tree == 0 => error(ESRCH),
+                    (Some(_), _) if flags & link::SEG_CREATE != 0 && flags & link::SEG_EXCLUSIVE != 0 => error(17),
+                    // (A segment that is there is at least as large as what is asked for.)
+                    (Some((_, has)), _) if pages > has => error(EINVAL),
+                    (Some((id, has)), _) => ipc::Message::new(0).word(id).word(has).word(0),
+                    (None, _) if flags & link::SEG_CREATE == 0 && key != 0 => error(ENOENT),
+                    (None, _) if l.segments.iter().filter(|s| s.tree == tree).count() >= link::SEG_MAX => error(28),
+                    (None, Some(&object)) if pages != 0 && matches!(cap::identify(object), Ok((prism_abi::ObjectKind::AnonMem, _))) => match cap::copy(0, object, 0, Rights::ALL) {
+                        Ok(kept) => {
+                            let id = l.next_id;
+                            l.next_id += 1;
+                            l.segments.push(Segment { id, tree, key, cap: kept, pages });
+                            ipc::Message::new(0).word(id).word(pages).word(1)
+                        }
+                        Err(_) => error(ENOMEM),
+                    },
+                    _ => error(EINVAL),
+                }
+            }
+            link::SEG_TAKE => {
+                let l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                match l.segments.iter().find(|s| tree != 0 && s.tree == tree && s.id == words[0]).map(|s| (s.pages, cap::copy(0, s.cap, 0, Rights::ALL))) {
+                    Some((pages, Ok(copy))) => {
+                        minted = Some(copy);
+                        ipc::Message::new(0).word(pages).cap(copy)
+                    }
+                    Some(_) => error(ENOMEM),
+                    None => error(EINVAL),
+                }
+            }
+            link::SEG_DROP => {
+                let mut l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                match l.segments.iter_mut().find(|s| tree != 0 && s.tree == tree && s.id == words[0]) {
+                    Some(s) => {
+                        s.key = 0;
+                        ipc::Message::new(0)
+                    }
+                    None => error(EINVAL),
+                }
+            }
             link::EXIT => {
                 let mut l = LINKS.lock();
                 if let Some(p) = l.procs.iter_mut().find(|p| p.pid == caller) {
@@ -607,51 +786,145 @@ pub extern "C" fn serve(_arg: u64) -> ! {
             }
             link::WAIT => {
                 let mut l = LINKS.lock();
-                let mine = |p: &Linked| p.parent == caller && (words[0] == 0 || p.pid == words[0]);
+                let mine = |p: &Linked| p.parent == caller && (words[0] == 0 || p.is(words[0]));
                 match l.procs.iter().position(|p| mine(p) && !p.running) {
                     Some(at) => {
                         let p = l.procs.swap_remove(at);
-                        ipc::Message::new(0).word(p.pid).word(p.status.unwrap_or(SIGKILL))
+                        ipc::Message::new(0).word(p.id()).word(p.status.unwrap_or(SIGKILL))
                     }
                     None if l.procs.iter().any(mine) => ipc::Message::new(2),
                     None => error(ECHILD),
                 }
             }
-            link::KILL => {
-                let child = {
+            link::KILL | link::SIGNAL if label == link::SIGNAL && !(1..=64).contains(&words[1]) => error(EINVAL),
+            link::KILL | link::SIGNAL => {
+                // KILL ends (signal 0 only asks whether anyone is there); SIGNAL leaves a
+                // signal for the process's C library.
+                // (Two words: a process, as before there were groups.)
+                let (sig, to, hard) = (words[1], if given > 2 { words[2] } else { link::TO_PROCESS }, label == link::KILL);
+                let (ended, own, found) = {
                     let mut l = LINKS.lock();
-                    // (Signal 0 only asks whether the child is there.)
                     let tree = l.tree_of(caller);
-                    l.procs.iter_mut().find(|p| p.pid == words[0] && p.reached_by(caller, tree)).map(|p| {
-                        if p.running && words[1] != 0 {
-                            p.status.get_or_insert(words[1] & 0x7f);
+                    let group = if words[0] != 0 { words[0] } else { l.procs.iter().find(|p| p.pid == caller).map_or(0, |p| p.pgid) };
+                    let own = to == link::TO_ALL || (to == link::TO_GROUP && l.procs.iter().any(|p| p.pid == caller && p.pgid == group));
+                    let (mut ended, mut found) = (Vec::new(), false);
+                    for p in l.procs.iter_mut() {
+                        let other = p.running && tree != 0 && p.pid != caller && p.tree() == tree;
+                        let hit = match to {
+                            link::TO_PROCESS => p.is(words[0]) && p.reached_by(caller, tree),
+                            link::TO_GROUP => other && p.pgid == group,
+                            link::TO_ALL => other,
+                            _ => false,
+                        };
+                        if !hit {
+                            continue;
                         }
-                        p.running && words[1] != 0
-                    })
-                };
-                match child {
-                    Some(true) => {
-                        crate::kill_local(words[0]);
-                        ipc::Message::new(0)
-                    }
-                    // Ended already and not waited for yet: there is nothing left to end.
-                    Some(false) => ipc::Message::new(0),
-                    None => error(ESRCH),
-                }
-            }
-            link::SIGNAL => {
-                let mut l = LINKS.lock();
-                let tree = l.tree_of(caller);
-                match l.procs.iter_mut().find(|p| p.pid == words[0] && p.reached_by(caller, tree)) {
-                    Some(p) if (1..=64).contains(&words[1]) => {
-                        if p.running {
-                            p.signals |= 1 << (words[1] - 1);
+                        // (Ended already and not waited for yet: there, with nothing left to do.)
+                        found = true;
+                        if !p.running || sig == 0 {
+                            continue;
+                        }
+                        if hard {
+                            p.status.get_or_insert(sig & 0x7f);
+                            ended.push(p.pid);
+                        } else {
+                            p.signals |= 1 << (sig - 1);
                             let _ = ipc::signal(p.ntf, link::NTF_SIGNAL);
                         }
-                        ipc::Message::new(0)
                     }
-                    Some(_) => error(EINVAL),
-                    None => error(ESRCH),
+                    (ended, own, found)
+                };
+                for pid in ended {
+                    crate::kill_local(pid);
+                }
+                if found || own { ipc::Message::new(0).word(own as u64) } else { error(ESRCH) }
+            }
+            link::GROUP => {
+                let mut l = LINKS.lock();
+                let tree = l.tree_of(caller);
+                let who = if words[1] == 0 { caller } else { words[1] };
+                let at = l.procs.iter().position(|p| p.is(who) && p.running && tree != 0 && p.tree() == tree);
+                let me = l.procs.iter().position(|p| p.pid == caller);
+                match (words[0], at, me) {
+                    (link::GROUP_GET, Some(at), _) => ipc::Message::new(0).word(l.procs[at].pgid),
+                    (link::GROUP_SESSION, Some(at), _) => ipc::Message::new(0).word(l.procs[at].sid),
+                    (link::GROUP_SET, Some(at), Some(me)) => {
+                        let (sid, pid) = (l.procs[at].sid, l.procs[at].pid);
+                        let group = if words[2] == 0 { pid } else { words[2] };
+                        // The caller or a child of its, of the caller's session, not a
+                        // session's leader; into its own group or one of that session.
+                        if pid != caller && l.procs[at].parent != caller {
+                            error(ESRCH)
+                        } else if sid != l.procs[me].sid || sid == pid || !(group == pid || l.procs.iter().any(|p| p.running && p.tree() == tree && p.pgid == group && p.sid == sid)) {
+                            error(EPERM)
+                        } else {
+                            l.procs[at].pgid = group;
+                            ipc::Message::new(0).word(group)
+                        }
+                    }
+                    (link::GROUP_NEW_SESSION, _, Some(me)) => {
+                        // (A group's leader cannot: its group would be in two sessions.)
+                        if l.procs.iter().any(|p| p.running && p.tree() == tree && p.pgid == caller) {
+                            error(EPERM)
+                        } else {
+                            l.procs[me].pgid = caller;
+                            l.procs[me].sid = caller;
+                            ipc::Message::new(0).word(caller)
+                        }
+                    }
+                    (link::GROUP_GET | link::GROUP_SESSION | link::GROUP_SET, None, _) => error(ESRCH),
+                    _ => error(EINVAL),
+                }
+            }
+            link::EXEC => {
+                let n = (words[0] as usize).min(link::SPAWN_PIPES);
+                let pipes: Vec<(u64, u64)> = (0..n).map(|i| msg.word(1 + i)).map(|w| (w & 0xffff_ffff, w >> 32)).collect();
+                let len = msg.bytes_at(1 + n, &mut scratch);
+                let program = core::str::from_utf8(&scratch[..len]).unwrap_or("").to_string();
+                let first = LINKS.lock().procs.iter().find(|p| p.pid == caller).map(|p| p.root == 0);
+                match (first, caps.first()) {
+                    (Some(false), Some(&block)) if words[0] as usize <= link::SPAWN_PIPES => match spawn(caller, &program, pipes, block, caps.get(1).copied(), false) {
+                        Ok(pid) => {
+                            // The new process takes the caller's place among the others.
+                            {
+                                let mut l = LINKS.lock();
+                                let old = l.procs.iter_mut().find(|p| p.pid == caller).map(|o| {
+                                    let was = (o.parent, o.id(), o.pgid, o.sid, o.detached, core::mem::take(&mut o.signals));
+                                    // (Nobody waits for the one that goes.)
+                                    o.parent = 0;
+                                    was
+                                });
+                                if let Some((parent, shown, pgid, sid, detached, signals)) = old {
+                                    for p in l.procs.iter_mut().filter(|p| p.parent == caller) {
+                                        if p.pid == pid {
+                                            (p.parent, p.shown, p.pgid, p.sid, p.detached, p.signals) = (parent, shown, pgid, sid, detached, signals);
+                                        } else {
+                                            p.parent = pid;
+                                        }
+                                    }
+                                    for p in l.procs.iter_mut() {
+                                        if p.pgid == caller {
+                                            p.pgid = pid;
+                                        }
+                                        if p.sid == caller {
+                                            p.sid = pid;
+                                        }
+                                    }
+                                }
+                            }
+                            crate::kill_local(caller);
+                            ipc::Message::new(0)
+                        }
+                        Err((errno, why)) => {
+                            dprintln!("procd: {caller} could not become {program}: {why}");
+                            error(errno)
+                        }
+                    },
+                    (Some(true), _) => {
+                        dprintln!("procd: {caller}: a workload's first process cannot exec (the workload is that process); it can start {program} as a child");
+                        error(ENOSYS)
+                    }
+                    _ => error(EINVAL),
                 }
             }
             link::SIGNALS => {

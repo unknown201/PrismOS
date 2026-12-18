@@ -697,6 +697,9 @@ pub mod slots {
     pub const SPAWN_BLOCK: CapSlot = 19;
     /// The shared pipes a child inherits: frame `i` of `link::SPAWN` at `PIPE0 + i`.
     pub const PIPE0: CapSlot = 20;
+    /// A forked child's own copy of its parent's mapped memory (`link::FORK`): the
+    /// anonymous-memory object its C library maps its `mmap` regions from.
+    pub const FORK_ARENA: CapSlot = PIPE0 + crate::link::SPAWN_PIPES as CapSlot;
 }
 
 /// A native process and procd (docs/proposals/2026-11-29-native-node.md, "Processes"):
@@ -727,7 +730,7 @@ pub mod link {
     /// killed: the signal's number); the child is forgotten. Label 2: none has ended yet.
     /// Label 1 with ECHILD: no such child.
     pub const WAIT: u64 = 4;
-    /// End a child, or a detached process of the caller's tree: data[0] = its process
+    /// End a child, or a running process of the caller's tree: data[0] = its process
     /// id, data[1] = the signal to report as its end.
     pub const KILL: u64 = 5;
     /// Share a pipe with children to come: cap[0] = its frame (`PIPE_PAGES` pages, a
@@ -752,7 +755,7 @@ pub mod link {
     /// The most sockets one `SPAWN` hands over.
     pub const SPAWN_SOCKETS: usize = 64;
 
-    /// A signal for a child, or for a detached process of the caller's tree: data[0] =
+    /// A signal for a child, or for a running process of the caller's tree: data[0] =
     /// its process id, data[1] = the signal. The child's
     /// C library takes it with `SIGNALS` and acts on it (its handler, or the default).
     pub const SIGNAL: u64 = 9;
@@ -842,6 +845,68 @@ pub mod link {
     pub const TAKE: u64 = 27;
     pub const PASS_MAX: usize = 8;
     pub const PASS_WORDS: usize = 6;
+    /// `fork` (docs/proposals/2026-11-29-native-node.md, "fork for native programs"): a
+    /// new process of the caller's own program, principal, budget and network, with the
+    /// caller's memory. data[0] = the count of pipes handed over (as `SPAWN`), then one
+    /// word per pipe, then the address the child's first thread starts at, its stack
+    /// pointer and its argument. Capabilities: the start block's frame (the descriptors,
+    /// as `SPAWN`), the caller's console, the snapshot (an anonymous-memory object: its
+    /// first pages are a table, `FORK_MAGIC`, the count of entries, then per entry the
+    /// address, the object's page and the count of pages, eight bytes each; what the
+    /// entries name follows) and, if the caller has one, a clone of the object its
+    /// `mmap` regions are ranges of, which the child gets at `slots::FORK_ARENA`. procd
+    /// maps the program's image as for any process, takes the image's writable pages
+    /// from the snapshot and maps the snapshot's other entries where they say, never
+    /// executable. Reply: data[0] = the child's process id.
+    pub const FORK: u64 = 28;
+    pub const FORK_MAGIC: u64 = 0x4b52_4f46_4d53_5250;
+    /// The most pages a snapshot's table has.
+    pub const FORK_TABLE_PAGES: u64 = 16;
+
+    /// Shared memory among the processes of one tree (a workload's first process and
+    /// what descends from it): `mmap(MAP_SHARED | MAP_ANONYMOUS)` across a fork, and
+    /// System V segments. procd keeps the segment's anonymous-memory object for the tree
+    /// and hands it to a process of the tree that asks; it goes when the tree has ended.
+    /// `SEG_MAKE`: data[0] = the key (0: none, always a new segment), data[1] = pages,
+    /// data[2] = `SEG_CREATE` | `SEG_EXCLUSIVE`, capability: the object, made by the
+    /// caller in its own budget. Reply: data[0] = the segment's id, data[1] = its pages,
+    /// data[2] = 1 if the caller's object became the segment (0: one with that key was
+    /// there; the caller's is not kept). Refused with ENOENT (no such key and not
+    /// `SEG_CREATE`), EEXIST, EINVAL, ENOSPC (`SEG_MAX` segments in the tree).
+    pub const SEG_MAKE: u64 = 29;
+    /// data[0] = a segment's id. Reply: data[0] = its pages, the object.
+    pub const SEG_TAKE: u64 = 30;
+    /// data[0] = a segment's id: its key is free again (`IPC_RMID`). Processes that have
+    /// it keep it, and a forked child of one still gets it.
+    pub const SEG_DROP: u64 = 31;
+    pub const SEG_CREATE: u64 = 1;
+    pub const SEG_EXCLUSIVE: u64 = 2;
+    pub const SEG_MAX: usize = 256;
+    /// `execve` for a process that is not its tree's first: as `SPAWN` (no detached
+    /// flag), and the new process takes the caller's place: its parent, its children, its
+    /// process group and session, and the id its parent knows it by (`WAIT` reports that
+    /// id; `KILL` and `SIGNAL` take it). The caller is ended; there is no reply then.
+    /// Refused with ENOSYS for a tree's first process (the workload is that process).
+    pub const EXEC: u64 = 32;
+    /// Process groups and sessions, which are names within a tree and nothing more (a
+    /// tree still ends with its first process, whatever session a process is in):
+    /// data[0] = `GROUP_*`, data[1] = a process of the caller's tree (0: the caller),
+    /// data[2] = the group for `GROUP_SET`. Reply: data[0] = the group or session.
+    pub const GROUP: u64 = 33;
+    pub const GROUP_GET: u64 = 0;
+    /// `setpgid`: of the caller or a child of its, into its own group or one of its session.
+    pub const GROUP_SET: u64 = 1;
+    pub const GROUP_SESSION: u64 = 2;
+    /// `setsid`: the caller leads a new session and group (EPERM for a group's leader).
+    pub const GROUP_NEW_SESSION: u64 = 3;
+    /// data[2] of `KILL` and `SIGNAL`: whom data[0] names. `TO_GROUP`: the running
+    /// processes of the caller's tree in the group data[0] (0: the caller's own group),
+    /// `TO_ALL`: every running process of the tree. The caller itself is never signalled
+    /// by procd: the reply's data[0] is 1 if it is among those named.
+    pub const TO_PROCESS: u64 = 0;
+    pub const TO_GROUP: u64 = 1;
+    pub const TO_ALL: u64 = 2;
+
     pub const PASS_PIPE_READ: u64 = 0;
     pub const PASS_PIPE_WRITE: u64 = 1;
     pub const PASS_PAIR: u64 = 2;

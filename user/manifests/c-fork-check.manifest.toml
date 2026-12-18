@@ -1,0 +1,16 @@
+# Test (`run c-fork-check` prints `c-posix-check: fork OK`): fork for a native program
+# (docs/proposals/2026-11-29-native-node.md, "fork for native programs"). A workload with
+# an interface of its own, so that a listening socket is inherited by its forked workers.
+[program]
+name = "c-fork-check"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+memory = "96M"
+
+[[component]]
+name = "c-fork-check"
+binary = "c-posix-check"
+args = "fork"
+services = ["net", "store", "spawn"]

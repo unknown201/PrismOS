@@ -47,6 +47,14 @@ pub struct Listener {
 /// This program's listeners.
 static LISTENERS: Mutex<Vec<Weak<Listener>>> = Mutex::new(Vec::new());
 
+/// In a forked child (`fork.rs`): the listeners are its parent's (a child cannot be
+/// handed one yet).
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe { LISTENERS.force_unlock() };
+    core::mem::forget(core::mem::take(&mut *LISTENERS.lock()));
+}
+
 /// `bind`: the name is this socket's.
 pub fn bind(path: String) -> Result<Arc<Listener>, i64> {
     let mut all = LISTENERS.lock();

@@ -49,6 +49,17 @@ pub(crate) static FREED: Wake = Wake::new();
 /// (file, owner) pairs this process locked: what a close has to give back.
 static HELD: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// In a forked child (`fork.rs`): it holds none of its parent's locks, as POSIX says.
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe {
+        LOCAL.force_unlock();
+        HELD.force_unlock();
+    }
+    *LOCAL.lock() = Table::new();
+    HELD.lock().clear();
+}
+
 /// Is this one of the `fcntl` commands done here? (They may sleep: not under the file
 /// layer's lock.)
 pub fn is_lock_command(cmd: i64) -> bool {

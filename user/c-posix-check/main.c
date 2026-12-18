@@ -23,6 +23,9 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/ipc.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -56,6 +59,264 @@ static void step(const char *what, int ok, const char *format, ...)
 	printf("c-posix-check: %s %s%s%s\n", ok ? "ok  " : "FAIL", what, detail[0] ? ": " : "", detail);
 	fflush(stdout);
 	if (!ok) failed++;
+}
+
+/* `run c-fork-check`: fork for a native program. */
+static int fork_global = 7;
+static void *fork_thread(void *arg)
+{
+	int p[2];
+	if (pipe(p)) return (void *)1;
+	pid_t k = fork();
+	if (k == 0) {
+		/* Only this thread exists here; its stack and its thread-local errno are its own. */
+		errno = 0;
+		char c = (char)(*(int *)arg);
+		_exit(write(p[1], &c, 1) == 1 ? 9 : 1);
+	}
+	int st = 0;
+	char c = 0;
+	int ok = k > 0 && waitpid(k, &st, 0) == k && WIFEXITED(st) && WEXITSTATUS(st) == 9 && read(p[0], &c, 1) == 1 && c == 'T';
+	close(p[0]);
+	close(p[1]);
+	return (void *)(long)!ok;
+}
+
+static volatile sig_atomic_t fork_got;
+static void fork_usr(int sig) { fork_got = sig; }
+
+static void forks(void)
+{
+	/* Memory: the child has the parent's as it was, and each side's writes are its own. */
+	int local = 11, p[2], back[2];
+	char *heap = malloc(1 << 20);
+	char *map = mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	memset(heap, 'h', 1 << 20);
+	memset(map, 'm', 4 << 20);
+	int piped = pipe(p) == 0 && pipe(back) == 0;
+	pid_t me = getpid();
+	fflush(stdout);
+	pid_t kid = fork();
+	if (kid == 0) {
+		int ok = fork_global == 7 && local == 11 && heap[0] == 'h' && heap[(1 << 20) - 1] == 'h' && map[0] == 'm' && map[(4 << 20) - 1] == 'm';
+		ok = ok && getpid() != me && getppid() == me;
+		fork_global = 8;
+		local = 12;
+		heap[0] = 'H';
+		map[(4 << 20) - 1] = 'M';
+		char *more = malloc(3 << 20);
+		ok = ok && more != NULL;
+		if (more) memset(more, 1, 3 << 20);
+		/* Wait for the parent to have written its side, then look again. */
+		char go = 0;
+		ok = ok && read(p[0], &go, 1) == 1 && go == 'g';
+		ok = ok && fork_global == 8 && local == 12 && heap[0] == 'H' && heap[1] == 'h' && map[0] == 'm' && map[(4 << 20) - 1] == 'M';
+		char answer = ok ? 'y' : 'n';
+		write(back[1], &answer, 1);
+		_exit(ok ? 42 : 1);
+	}
+	fork_global = 9;
+	local = 13;
+	heap[1] = 'P';
+	map[0] = 'P';
+	char answer = 0;
+	int status = 0;
+	int told = kid > 0 && piped && write(p[1], "g", 1) == 1 && read(back[0], &answer, 1) == 1;
+	int waited = kid > 0 && waitpid(kid, &status, 0) == kid;
+	step("fork: the child has the parent's memory, each side's writes are its own, pipes are shared, the exit status comes back", kid > 0 && told && answer == 'y' && waited && WIFEXITED(status) && WEXITSTATUS(status) == 42 && fork_global == 9 && local == 13 && heap[0] == 'h' && heap[1] == 'P' && map[0] == 'P' && map[(4 << 20) - 1] == 'm', "fork %d (errno %d), answer '%c', status %#x", (int)kid, kid < 0 ? errno : 0, answer ? answer : '?', status);
+
+	/* A child's child, and a child that a signal ends. */
+	kid = fork();
+	if (kid == 0) {
+		pid_t grand = fork();
+		if (grand == 0) _exit(5);
+		int st = 0;
+		_exit(grand > 0 && waitpid(grand, &st, 0) == grand && WIFEXITED(st) && WEXITSTATUS(st) == 5 ? 6 : 1);
+	}
+	status = 0;
+	waited = kid > 0 && waitpid(kid, &status, 0) == kid;
+	pid_t slow = fork();
+	if (slow == 0) {
+		for (;;) pause();
+	}
+	int st2 = 0;
+	int killed = slow > 0 && kill(slow, SIGTERM) == 0 && waitpid(slow, &st2, 0) == slow && WIFSIGNALED(st2) && WTERMSIG(st2) == SIGTERM;
+	step("fork: a forked child forks and waits for its own child; a signal ends a forked child", waited && WIFEXITED(status) && WEXITSTATUS(status) == 6 && killed, "status %#x, killed %d (status %#x)", status, killed, st2);
+
+	/* An open file and stdio: the child writes through the descriptors it was left. */
+	int fd = open("fork-check.txt", O_CREAT | O_TRUNC | O_RDWR | O_APPEND, 0644);
+	int wrote = fd >= 0 && write(fd, "parent\n", 7) == 7;
+	kid = fork();
+	if (kid == 0) {
+		_exit(write(fd, "child\n", 6) == 6 ? 0 : 1);
+	}
+	status = 0;
+	waited = kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+	char text[32] = "";
+	int got = fd >= 0 ? (int)pread(fd, text, sizeof text - 1, 0) : -1;
+	if (fd >= 0) close(fd);
+	unlink("fork-check.txt");
+	step("fork: the child appends to a file the parent opened", wrote && waited && got == 13 && !memcmp(text, "parent\nchild\n", 13), "wrote %d, waited %d, read %d bytes", wrote, waited, got);
+
+	/* From a thread that is not the first: the child is that thread alone. */
+	pthread_t t;
+	int letter = 'T';
+	void *r = (void *)1;
+	int threaded = pthread_create(&t, NULL, fork_thread, &letter) == 0 && pthread_join(t, &r) == 0 && r == NULL;
+	step("fork from a second thread: the child runs on that thread's stack and ends with its status", threaded, "thread result %ld", (long)r);
+
+	/* A server that forks its workers: a listening socket made before the fork. */
+	int l = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(PORT + 20) };
+	at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int listening = bind(l, (struct sockaddr *)&at, sizeof at) == 0 && listen(l, 16) == 0;
+	int *count = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	pid_t w[2] = {0, 0};
+	for (int i = 0; listening && i < 2; i++) {
+		w[i] = fork();
+		if (w[i] == 0) {
+			for (int n = 0; n < 4; n++) {
+				int c = accept(l, NULL, NULL);
+				if (c < 0) _exit(1);
+				char id = (char)('a' + i);
+				write(c, &id, 1);
+				close(c);
+				__sync_fetch_and_add(count, 1);
+			}
+			_exit(0);
+		}
+	}
+	int served[2] = {0, 0}, bad = 0;
+	for (int n = 0; listening && w[0] > 0 && w[1] > 0 && n < 8; n++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		char id = 0;
+		if (connect(c, (struct sockaddr *)&at, sizeof at) || read(c, &id, 1) != 1 || (id != 'a' && id != 'b')) bad++;
+		else served[id - 'a']++;
+		close(c);
+	}
+	int ended = 0;
+	for (int i = 0; i < 2; i++) {
+		int st = 0;
+		ended += w[i] > 0 && waitpid(w[i], &st, 0) == w[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	}
+	close(l);
+	step("a server forks two workers that accept on its listening socket and count in shared memory", listening && bad == 0 && served[0] == 4 && served[1] == 4 && ended == 2 && count != MAP_FAILED && *count == 8, "listening %d, served %d and %d, %d failed, %d workers ended well, shared count %d", listening, served[0], served[1], bad, ended, count != MAP_FAILED ? *count : -1);
+
+	/* System V: a segment and a semaphore by key; a forked child attaches the segment
+	 * and both sides take turns under the semaphore. */
+	int shm = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), again = shmget(0x5eed, 8192, IPC_CREAT | IPC_EXCL | 0600), eexist = errno;
+	int sem = semget(0x5eed, 1, IPC_CREAT | 0600);
+	long *sv = shm >= 0 ? shmat(shm, NULL, 0) : (void *)-1;
+	struct sembuf down = { 0, -1, 0 }, up = { 0, 1, 0 }, try = { 0, -1, IPC_NOWAIT };
+	int empty = semop(sem, &try, 1) == -1 && errno == EAGAIN;
+	int set1 = semctl(sem, 0, SETVAL, 1) == 0 && semctl(sem, 0, GETVAL) == 1;
+	pid_t sk = (sv != (void *)-1 && sem >= 0) ? fork() : -1;
+	if (sk == 0) {
+		int id = shmget(0x5eed, 0, 0);
+		long *mine = id >= 0 ? shmat(id, NULL, 0) : (void *)-1;
+		if (mine == (void *)-1) _exit(1);
+		for (int i = 0; i < 2000; i++) {
+			if (semop(sem, &down, 1)) _exit(2);
+			long v = mine[0];
+			mine[0] = v + 1;
+			if (semop(sem, &up, 1)) _exit(3);
+		}
+		_exit(shmdt(mine) ? 4 : 0);
+	}
+	for (int i = 0; sk > 0 && i < 2000; i++) {
+		semop(sem, &down, 1);
+		long v = sv[0];
+		sv[0] = v + 1;
+		semop(sem, &up, 1);
+	}
+	int sst = 0;
+	int swaited = sk > 0 && waitpid(sk, &sst, 0) == sk && WIFEXITED(sst) && WEXITSTATUS(sst) == 0;
+	struct shmid_ds ds;
+	int stat = shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_segsz == 8192;
+	long total = sv != (void *)-1 ? sv[0] : -1;
+	int gone = shmctl(shm, IPC_RMID, NULL) == 0 && shmget(0x5eed, 0, 0) == -1 && errno == ENOENT && semctl(sem, 0, IPC_RMID) == 0;
+	step("System V: a segment and a semaphore by key, shared with a forked child; 4000 increments under the semaphore; removed", shm >= 0 && again == -1 && eexist == EEXIST && sem >= 0 && empty && set1 && swaited && total == 4000 && stat && gone, "shmget %d, semget %d, child status %#x, total %ld, stat %d, removed %d", shm, sem, sst, total, stat, gone);
+
+	/* fork, then exec: another program takes the child's place, with the arguments, the
+	 * environment and the descriptors that are not close-on-exec; the parent waits for
+	 * the id fork gave it. A program that is not there: ENOENT, and the child goes on. */
+	int ep[2];
+	pipe(ep);
+	int hidden = fcntl(ep[0], F_DUPFD_CLOEXEC, 50);
+	pid_t ex = fork();
+	if (ex == 0) {
+		char wfd[16], hfd[16];
+		snprintf(wfd, sizeof wfd, "%d", ep[1]);
+		snprintf(hfd, sizeof hfd, "%d", hidden);
+		setenv("FORK_EXEC", "yes", 1);
+		execl("/bin/no-such-program", "no-such-program", (char *)NULL);
+		if (errno != ENOENT) _exit(98);
+		execl("/bin/c-sock-child", "c-sock-child", "execd", wfd, hfd, (char *)NULL);
+		_exit(100 + errno);
+	}
+	close(ep[1]);
+	char said[8] = "";
+	ssize_t sn = ex > 0 ? read(ep[0], said, sizeof said - 1) : -1;
+	int est = 0;
+	pid_t ew = ex > 0 ? waitpid(ex, &est, 0) : -1;
+	close(ep[0]);
+	close(hidden);
+	step("fork then exec: the new program has the arguments, the environment and the open pipe, not the close-on-exec descriptor; its exit status comes back under the forked id", ex > 0 && sn == 3 && !strcmp(said, "Eyc") && ew == ex && WIFEXITED(est) && WEXITSTATUS(est) == 7, "fork %d, said '%s' (%zd), waited %d, status %#x", (int)ex, said, sn, (int)ew, est);
+
+	/* Signals within the tree: a child signals its parent, and a child its sibling. */
+	struct sigaction sa = { .sa_handler = fork_usr };
+	sigaction(SIGUSR2, &sa, NULL);
+	pid_t sa1 = fork();
+	if (sa1 == 0) {
+		sa.sa_handler = fork_usr;
+		sigaction(SIGUSR1, &sa, NULL);
+		for (int i = 0; i < 5000 && !fork_got; i++) usleep(1000);
+		_exit(fork_got == SIGUSR1 ? 3 : 4);
+	}
+	pid_t sa2 = fork();
+	if (sa2 == 0) {
+		usleep(50000);
+		int a = kill(sa1, SIGUSR1), b = kill(getppid(), SIGUSR2);
+		_exit(a == 0 && b == 0 ? 0 : 5);
+	}
+	int sgs1 = 0, sgs2 = 0;
+	while (waitpid(sa1, &sgs1, 0) == -1 && errno == EINTR);
+	while (waitpid(sa2, &sgs2, 0) == -1 && errno == EINTR);
+	for (int i = 0; i < 2000 && !fork_got; i++) usleep(1000);
+	step("signals within the tree: a forked child signals its sibling and its parent", sa1 > 0 && sa2 > 0 && WIFEXITED(sgs1) && WEXITSTATUS(sgs1) == 3 && WIFEXITED(sgs2) && WEXITSTATUS(sgs2) == 0 && fork_got == SIGUSR2, "sibling status %#x, sender status %#x, parent got %d", sgs1, sgs2, (int)fork_got);
+
+	/* Process groups and sessions: names within the tree. */
+		int lead = getpgrp() == me && getsid(0) == me && setsid() == -1 && errno == EPERM;
+	pid_t ss = fork();
+	if (ss == 0) {
+		pid_t mine = getpid();
+		int ok = getpgrp() == me && setsid() == mine && getsid(0) == mine && getpgrp() == mine && setsid() == -1 && errno == EPERM;
+		_exit(ok ? 0 : 1);
+	}
+	int sidst = 0;
+	waitpid(ss, &sidst, 0);
+	pid_t g1 = fork();
+	if (g1 == 0) { for (;;) pause(); }
+	pid_t g2 = fork();
+	if (g2 == 0) { for (;;) pause(); }
+	int grouped = setpgid(g1, g1) == 0 && setpgid(g2, g1) == 0 && getpgid(g2) == g1 && getpgid(g1) == g1;
+	int nogroup = setpgid(g2, 999999) == -1 && errno == EPERM;
+	int sent = kill(-g1, SIGTERM) == 0;
+	int gs1 = 0, gs2 = 0;
+	waitpid(g1, &gs1, 0);
+	waitpid(g2, &gs2, 0);
+	int none = kill(-g1, 0) == -1 && errno == ESRCH;
+	step("process groups and sessions: setsid in a child, two children in one group ended by one kill(-group), which then is nobody", lead && WIFEXITED(sidst) && WEXITSTATUS(sidst) == 0 && grouped && nogroup && sent && WIFSIGNALED(gs1) && WTERMSIG(gs1) == SIGTERM && WIFSIGNALED(gs2) && WTERMSIG(gs2) == SIGTERM && none, "leader %d, setsid child %#x, grouped %d, refused %d, sent %d, statuses %#x %#x, gone %d", lead, sidst, grouped, nogroup, sent, gs1, gs2, none);
+
+	/* Left behind on purpose: a child in a session of its own that ignores SIGTERM. The
+	 * tree still ends with its first process (procd's log shows it ended). */
+	if (fork() == 0) {
+		setsid();
+		signal(SIGTERM, SIG_IGN);
+		for (;;) pause();
+	}
+	free(heap);
+	munmap(map, 4 << 20);
 }
 
 static long ms_now(void)
@@ -219,6 +480,16 @@ static int socket_child(const char *what, const char *arg)
 		setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 		if (recvfrom(u, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) != 4 || memcmp(buf, "ping", 4)) return 69;
 		return sendto(u, "pong", 4, 0, (struct sockaddr *)&from, fl) == 4 ? 0 : 70;
+	}
+	if (!strcmp(what, "udppeer")) {
+		/* Takes a connected datagram socket: it still has its peer (getpeername, and
+		 * send without an address reaches it). */
+		int u = -1;
+		struct sockaddr_in peer = {0};
+		socklen_t pl = sizeof peer;
+		if (recv_fds(0, buf, sizeof buf, &u, 1) != 1) return 67;
+		if (getpeername(u, (struct sockaddr *)&peer, &pl) || peer.sin_port != htons(PORT + 13) || peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return 75;
+		return send(u, "peer", 4, 0) == 4 ? 0 : 76;
 	}
 	if (!strcmp(what, "inhacc") && listen(0, 16)) return 74;
 	if (!strcmp(what, "passacc") || !strcmp(what, "epacc") || !strcmp(what, "inhacc")) {
@@ -1010,6 +1281,22 @@ static void sockets(void)
 	close(sv[0]);
 	close(up[0]);
 
+	/* A connected datagram socket keeps its peer when it is passed. */
+	struct sockaddr_in pa = { .sin_family = AF_INET, .sin_port = htons(PORT + 13), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int pr = socket(AF_INET, SOCK_DGRAM, 0), pc = socket(AF_INET, SOCK_DGRAM, 0), psv[2];
+	ok = socketpair(AF_UNIX, SOCK_STREAM, 0, psv) == 0 && bind(pr, (struct sockaddr *)&pa, sizeof pa) == 0 && connect(pc, (struct sockaddr *)&pa, sizeof pa) == 0;
+	pid_t pt = start("udppeer", "", psv[1], -1);
+	close(psv[1]);
+	ok = ok && send_fds(psv[0], "u", &pc, 1) == 1;
+	close(pc);
+	setsockopt(pr, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
+	char word[8] = "";
+	ssize_t pn = recv(pr, word, sizeof word, 0);
+	rs = finish(pt);
+	step("a connected datagram socket keeps its peer when it is passed: getpeername there, and send without an address arrives", ok && pn == 4 && !memcmp(word, "peer", 4) && rs == 0, "received %zd, child %d", pn, rs);
+	close(pr);
+	close(psv[0]);
+
 	/* A bound socket that does not listen yet goes to two processes, and each
 	 * listens on it: one listener, as on Linux, and both accept. */
 	struct sockaddr_in ba = { .sin_family = AF_INET, .sin_port = htons(PORT + 10) };
@@ -1390,6 +1677,17 @@ int main(int argc, char **argv)
 		void *s = mmap(NULL, 8 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
 		step("MAP_POPULATE beyond the budget is ENOMEM; within it, given; address space without memory (MAP_NORESERVE) is not counted", m == MAP_FAILED && e == ENOMEM && l != MAP_FAILED && s != MAP_FAILED, "%p errno %d, %p, %p", m, e, l, s);
 		puts(failed ? "c-posix-check: oom FAILED" : "c-posix-check: oom OK");
+		return failed != 0;
+	}
+	if (argc > 3 && !strcmp(argv[1], "execd")) {
+		/* What a forked child of c-fork-check became (execl): says what it finds. */
+		const char *env = getenv("FORK_EXEC");
+		char say[3] = { 'E', env && !strcmp(env, "yes") ? 'y' : 'n', fcntl(atoi(argv[3]), F_GETFD) == -1 && errno == EBADF ? 'c' : 'o' };
+		return write(atoi(argv[2]), say, 3) == 3 ? 7 : 8;
+	}
+	if (argc > 1 && !strcmp(argv[1], "fork")) {
+		forks();
+		puts(failed ? "c-posix-check: fork FAILED" : "c-posix-check: fork OK");
 		return failed != 0;
 	}
 	if (argc > 1 && !strcmp(argv[1], "peer")) {

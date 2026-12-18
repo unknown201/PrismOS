@@ -10,7 +10,7 @@ SDK's compiler as upstream's Makefile would (config.mak.def), its `main` renamed
 every other symbol of its made local, and linked with libc/libc-test/runner.c, which
 starts each test in a child process (docs/native-sdk.md has the runner's commands).
 
-Left out, by name, with the reason (SKIP below): tests that need fork, exec, a shell or
+Left out, by name, with the reason (SKIP below): tests that need a shell, message queues or
 shared libraries, and tests that exhaust memory or descriptors on purpose. A test that
 does not compile or link is left out and listed in out/libc-test-build/report.txt.
 """
@@ -35,15 +35,16 @@ LD = SDK / f'bin/x86_64-prismos-ld{EXE}'
 CFLAGS = ['-std=c99', '-D_POSIX_C_SOURCE=200809L', '-D_FILE_OFFSET_BITS=64', '-Wall', '-Wno-unused-function', '-Wno-missing-braces', '-Wno-unused',
           '-Wno-overflow', '-Wno-unknown-pragmas', '-fno-builtin', '-frounding-math', '-Werror=implicit-function-declaration', '-Werror=implicit-int',
           '-Werror=pointer-sign', '-Werror=pointer-arith', '-O1', f'-I{SRC / "common"}']
-FORK = 'needs fork, exec or a shell'
+SHELL = 'needs a shell (/bin/sh) or a program to start that is not there'
+MSG = 'needs System V message queues'
 DSO = 'needs shared libraries (dlopen)'
 FILL = 'exhausts memory, address space or descriptors on purpose, or sets resource limits'
 SKIP = {
     'functional/dlopen': DSO, 'functional/tls_align_dlopen': DSO, 'functional/tls_init_dlopen': DSO, 'regression/tls_get_new-dtv': DSO,
-    'functional/fcntl': FORK, 'functional/ipc_msg': FORK, 'functional/ipc_sem': FORK, 'functional/ipc_shm': FORK, 'functional/popen': FORK,
-    'functional/vfork': FORK, 'regression/daemon-failure': FORK, 'regression/execle-env': FORK, 'regression/fflush-exit': FORK,
-    'regression/pthread_atfork-errno-clobber': FORK, 'regression/pthread_exit-dtor': DSO, 'regression/raise-race': FORK,
-    'functional/wordexp': FORK, 'functional/spawn': FORK, 'regression/syscall-sign-extend': 'makes Linux system calls by number',
+    'functional/ipc_msg': MSG, 'functional/popen': SHELL,
+    'functional/vfork': SHELL, 'regression/execle-env': SHELL,
+    'regression/pthread_exit-dtor': DSO, 'regression/pthread_atfork-errno-clobber': FILL,
+    'functional/wordexp': SHELL, 'functional/spawn': SHELL, 'regression/syscall-sign-extend': 'makes Linux system calls by number',
     'functional/sscanf_long': FILL, 'regression/malloc-brk-fail': FILL, 'regression/malloc-oom': FILL, 'regression/pthread_create-oom': FILL,
     'regression/setenv-oom': FILL, 'regression/rlimit-open-files': FILL,
 }

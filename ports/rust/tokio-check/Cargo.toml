@@ -1,0 +1,16 @@
+# tokio on PrismOS's C library (`python tools/build_rust.py tokio`, `run rust-tokio-check`).
+# tokio and what it needs come from this machine's cargo cache; the build downloads nothing.
+[package]
+name = "rust-tokio-check"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+
+[profile.release]
+panic = "unwind"
+opt-level = 2
+debug = 1

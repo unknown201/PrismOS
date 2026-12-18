@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use prism_abi::link;
 use prism_rt::{cap, ipc, mem};
 use prism_store::ListEntry;
-use spin::Once;
+
 
 /// Where a program sees its archive.
 const ROOT: &str = "/app";
@@ -127,9 +127,8 @@ impl Index {
 /// The program's archive, asked of procd and mapped the first time a path under `/app` is
 /// named. None: its manifest carries none.
 fn index() -> Option<&'static Index> {
-    static INDEX: Once<Option<Index>> = Once::new();
-    INDEX
-        .call_once(|| {
+    *INDEX.lock().get_or_insert_with(|| {
+        (|| {
             if !crate::proc::linked() {
                 return None;
             }
@@ -143,9 +142,19 @@ fn index() -> Option<&'static Index> {
             };
             // SAFETY: `pages` pages mapped readable from here on, for the life of the process.
             let data = unsafe { core::slice::from_raw_parts((at + offset) as *const u8, len as usize) };
-            Some(Index::parse(at + offset, data))
-        })
-        .as_ref()
+            Some(&*alloc::boxed::Box::leak(alloc::boxed::Box::new(Index::parse(at + offset, data))))
+        })()
+    })
+}
+
+/// (Asked once; a forked child asks again: the archive is mapped in its parent, not in it.)
+static INDEX: spin::Mutex<Option<Option<&'static Index>>> = spin::Mutex::new(None);
+
+/// In a forked child (`fork.rs`).
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe { INDEX.force_unlock() };
+    *INDEX.lock() = None;
 }
 
 /// The part of `path` inside the archive, if the path is `/app` or under it.

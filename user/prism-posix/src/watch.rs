@@ -93,6 +93,16 @@ static NTF: AtomicU64 = AtomicU64::new(0);
 static WATCHES: AtomicU32 = AtomicU32::new(0);
 static COOKIE: AtomicU32 = AtomicU32::new(0);
 
+/// In a forked child (`fork.rs`): the watches, their notification and the thread that
+/// reads the store's notices are its parent's.
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe { ALL.force_unlock() };
+    core::mem::forget(core::mem::take(&mut *ALL.lock()));
+    NTF.store(0, Ordering::Release);
+    WATCHES.store(0, Ordering::Release);
+}
+
 /// The bit a watch is signalled with: the thread reads only the watches of the bits set.
 fn bit(wd: i32) -> u64 {
     1 << (wd as u64 % 64)

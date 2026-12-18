@@ -72,10 +72,11 @@ pub(crate) fn ask(m: ipc::Message) -> Result<ipc::Reply, i64> {
     if r.label() == 1 { Err(r.word(0) as i64) } else { Ok(r) }
 }
 
-static IDS: Once<(u64, u64)> = Once::new();
+/// (Asked once; a forked child asks again: it is another process.)
+static IDS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 
 fn ids() -> (u64, u64) {
-    *IDS.call_once(|| match ask(ipc::Message::new(link::WHOAMI)) {
+    *IDS.lock().get_or_insert_with(|| match ask(ipc::Message::new(link::WHOAMI)) {
         Ok(r) => (r.word(0), r.word(1)),
         // A program procd did not link: the one process it knows of is itself.
         Err(_) => (1, 0),
@@ -135,12 +136,29 @@ extern "C" fn link_thread(_arg: u64) -> ! {
 /// The thread that listens to procd runs (from the start in a child, which its parent
 /// may send signals; else from the first shared pipe or child on).
 pub(crate) fn watch() {
-    static STARTED: Once<()> = Once::new();
-    STARTED.call_once(|| {
-        if prism_rt::thread::spawn(link_thread, 0).is_err() {
-            dprintln!("prism-posix: no thread for procd's wake-ups: waits on children and shared pipes will hang");
-        }
-    });
+    if !WATCHING.swap(true, core::sync::atomic::Ordering::AcqRel) && prism_rt::thread::spawn(link_thread, 0).is_err() {
+        dprintln!("prism-posix: no thread for procd's wake-ups: waits on children and shared pipes will hang");
+    }
+}
+
+static WATCHING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// In a forked child (`fork.rs`): what this file keeps about the process is the
+/// parent's. The child asks procd who it is, reads its own start block, and has no
+/// thread listening to procd yet. (What is dropped here holds no capability.)
+pub(crate) fn after_fork() {
+    // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
+    unsafe {
+        IDS.force_unlock();
+        SHARED.force_unlock();
+        BLOCK.force_unlock();
+        PARSED.force_unlock();
+    }
+    *IDS.lock() = None;
+    WATCHING.store(false, core::sync::atomic::Ordering::Release);
+    core::mem::forget(core::mem::take(&mut *SHARED.lock()));
+    *BLOCK.lock() = None;
+    core::mem::forget(PARSED.lock().take());
 }
 
 pub(crate) fn pipe_wake(id: u64) {
@@ -357,40 +375,30 @@ unsafe fn strings(at: i64) -> Result<Vec<&'static [u8]>, i64> {
     Ok(out)
 }
 
-/// `posix_spawn` (the C side, libc/musl/src/process/posix_spawn.c, flattens the file
-/// actions): `pid_out` gets the child's id. `actions` is `count` records of
-/// `{ int cmd, fd, srcfd, oflag; unsigned mode; const char *path; }`.
-///
-/// # Safety
-/// The pointers are the C library's own arguments.
-pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64, envp: i64) -> R {
-    if !linked() {
-        dprintln!("prism-posix: posix_spawn needs `spawn` among the program's services (its manifest)");
-        return Err(ENOSYS);
+/// A descriptor of a kind no child can be handed: a forked child does not have it, which
+/// the program cannot tell from here, so it is said.
+fn lost(fd: i64, fork: bool) {
+    if fork {
+        dprintln!("prism-posix: fork: descriptor {fd} is of a kind a child cannot be handed; the child does not have it");
     }
-    // (posix_spawn.c: above the count of actions, whether the child is a detached one.)
-    let (count, detached) = (count & 0xffff_ffff, count >> 32 & 1 != 0);
-    // SAFETY: the caller's contract.
-    let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
-    let program = path.rsplit('/').next().unwrap_or(path);
+}
+
+/// What a child gets of this process's descriptors, as the start block writes it: the
+/// pipes handed over (id at procd, ends), the descriptor records and their count, the TCP
+/// sockets on offer, and the working directory. `named`: the descriptors a spawn's file
+/// actions copy from (a close-on-exec one that none of them names is not sent); None for
+/// a fork, whose child has them all.
+#[allow(clippy::type_complexity)]
+pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u8>, u32, Vec<u64>, String), i64> {
     // The descriptors a child can have, and the pipes among them (shared from here on).
     let mut handed: Vec<(u64, u64)> = Vec::new();
     let mut seen: Vec<Arc<Mutex<Desc>>> = Vec::new();
     let mut fds = Writer(Vec::new());
     let mut nfd = 0u32;
     let mut sockets: Vec<u64> = Vec::new();
-    // The descriptors the file actions copy from: a close-on-exec one that none of them
-    // names can never be the child's, and is not sent (a program with several children
-    // holds pipes to each; all of them together are more than one spawn carries).
-    // SAFETY: `count` records of 32 bytes, the C side's.
-    let named: Vec<i64> = unsafe { bytes(actions, count.checked_mul(32).ok_or(EINVAL)?)? }
-        .chunks_exact(32)
-        .filter(|r| u32::from_le_bytes(r[0..4].try_into().unwrap()) == FDOP_DUP2)
-        .map(|r| i32::from_le_bytes(r[8..12].try_into().unwrap()) as i64)
-        .collect();
     let cwd = with(|st| -> Result<String, i64> {
         for (fd, desc, cloexec) in st.files.all() {
-            if cloexec && !named.contains(&(fd as i64)) {
+            if cloexec && named.is_some_and(|n| !n.contains(&(fd as i64))) {
                 continue;
             }
             let mut d = desc.lock();
@@ -436,9 +444,15 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
                     (Obj::PipeRead(_), [(p, e)]) => (FD_PIPE, hand(p, *e)?, 0, 0, 0),
                     (Obj::PipeWrite(_), [(p, e)]) => (FD_PIPE + 1, hand(p, *e)?, 0, 0, 0),
                     (Obj::Pair { .. }, [(rx, r), (tx, w)]) => (FD_PIPE + 2, hand(rx, *r)?, hand(tx, *w)?, 0, 0),
-                    _ => continue,
+                    _ => {
+                        lost(fd, named.is_none());
+                        continue;
+                    }
                 },
-                _ => continue,
+                _ => {
+                    lost(fd, named.is_none());
+                    continue;
+                }
             };
             let same = seen.iter().position(|s| Arc::ptr_eq(s, &desc)).map_or(u32::MAX, |i| i as u32);
             for w in [fd as u32, kind, d.flags as u32, cloexec as u32, same, a, b, c, e, 0] {
@@ -450,29 +464,22 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
         }
         Ok(String::from(st.files.cwd()))
     })?;
+    Ok((handed, fds.0, nfd, sockets, cwd))
+}
+
+/// A frame holding a start block: its header (`count` file actions, `argc` and `envc`
+/// strings, `flags`), the pipes, the descriptor records, then `rest`.
+pub(crate) fn block_frame(handed: &[(u64, u64)], fds: &[u8], nfd: u32, counts: [u32; 3], flags: u32, rest: &[u8]) -> Result<prism_abi::CapSlot, i64> {
     let mut block = Writer(Vec::new());
-    for w in [MAGIC, 0, handed.len() as u32, nfd, count as u32, argv.len() as u32, envp.len() as u32, 0] {
+    for w in [MAGIC, 0, handed.len() as u32, nfd, counts[0], counts[1], counts[2], flags] {
         block.word(w);
     }
-    for (id, ends) in &handed {
+    for (id, ends) in handed {
         block.word(*id as u32);
         block.word(*ends as u32);
     }
-    block.0.extend_from_slice(&fds.0);
-    // SAFETY: `count` records of 32 bytes, the C side's.
-    let records = unsafe { bytes(actions, count.checked_mul(32).ok_or(EINVAL)?)? };
-    for r in records.chunks_exact(32) {
-        for i in 0..5 {
-            block.word(u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap()));
-        }
-        let path = i64::from_le_bytes(r[24..32].try_into().unwrap());
-        // SAFETY: NULL or the action's own path.
-        block.text(if path == 0 { b"" } else { unsafe { cstr(path)? }.as_bytes() });
-    }
-    block.text(cwd.as_bytes());
-    for s in argv.iter().chain(&envp) {
-        block.text(s);
-    }
+    block.0.extend_from_slice(fds);
+    block.0.extend_from_slice(rest);
     if block.0.len() > (BLOCK_PAGES * prism_abi::PAGE_SIZE) as usize {
         return Err(E2BIG);
     }
@@ -482,16 +489,77 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
     // SAFETY: BLOCK_PAGES pages just mapped writable; the block fits.
     unsafe { core::ptr::copy_nonoverlapping(block.0.as_ptr(), at as *mut u8, block.0.len()) };
     let _ = mem::unmap_from(0, at, BLOCK_PAGES);
-    watch();
-    // The TCP sockets on offer: procd makes the child a holder of them at netd if it
-    // puts the child on this process's network, and tells the child so.
+    Ok(frame)
+}
+
+/// The TCP sockets on offer to the child about to be made: procd makes the child a
+/// holder of them at netd if it puts the child on this process's network, and tells the
+/// child so.
+pub(crate) fn offer(sockets: &[u64]) {
     if !sockets.is_empty() {
         let mut offer = ipc::Message::new(link::NET_OFFER).word(sockets.len() as u64);
-        for handle in &sockets {
+        for handle in sockets {
             offer = offer.word(*handle);
         }
         let _ = ask(offer);
     }
+}
+
+/// A text of a start block (`Writer::text`), for `fork.rs`.
+pub(crate) fn block_text(s: &[u8]) -> Vec<u8> {
+    let mut w = Writer(Vec::new());
+    w.text(s);
+    w.0
+}
+
+/// The flag of a start block's header: a forked child's (its descriptors are all its
+/// parent's, close-on-exec ones too, and it has no arguments of its own).
+pub(crate) const BLOCK_FORK: u32 = 1;
+
+/// `posix_spawn` (the C side, libc/musl/src/process/posix_spawn.c, flattens the file
+/// actions): `pid_out` gets the child's id. `actions` is `count` records of
+/// `{ int cmd, fd, srcfd, oflag; unsigned mode; const char *path; }`.
+///
+/// # Safety
+/// The pointers are the C library's own arguments.
+pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64, envp: i64) -> R {
+    if !linked() {
+        dprintln!("prism-posix: posix_spawn needs `spawn` among the program's services (its manifest)");
+        return Err(ENOSYS);
+    }
+    // (posix_spawn.c: above the count of actions, whether the child is a detached one.)
+    let (count, detached) = (count & 0xffff_ffff, count >> 32 & 1 != 0);
+    // SAFETY: the caller's contract.
+    let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
+    let program = path.rsplit('/').next().unwrap_or(path);
+    // The descriptors the file actions copy from: a close-on-exec one that none of them
+    // names can never be the child's, and is not sent (a program with several children
+    // holds pipes to each; all of them together are more than one spawn carries).
+    // SAFETY: `count` records of 32 bytes, the C side's.
+    let named: Vec<i64> = unsafe { bytes(actions, count.checked_mul(32).ok_or(EINVAL)?)? }
+        .chunks_exact(32)
+        .filter(|r| u32::from_le_bytes(r[0..4].try_into().unwrap()) == FDOP_DUP2)
+        .map(|r| i32::from_le_bytes(r[8..12].try_into().unwrap()) as i64)
+        .collect();
+    let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&named))?;
+    let mut rest = Writer(Vec::new());
+    // SAFETY: `count` records of 32 bytes, the C side's.
+    let records = unsafe { bytes(actions, count.checked_mul(32).ok_or(EINVAL)?)? };
+    for r in records.chunks_exact(32) {
+        for i in 0..5 {
+            rest.word(u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap()));
+        }
+        let path = i64::from_le_bytes(r[24..32].try_into().unwrap());
+        // SAFETY: NULL or the action's own path.
+        rest.text(if path == 0 { b"" } else { unsafe { cstr(path)? }.as_bytes() });
+    }
+    rest.text(cwd.as_bytes());
+    for s in argv.iter().chain(&envp) {
+        rest.text(s);
+    }
+    let frame = block_frame(&handed, &fds, nfd, [count as u32, argv.len() as u32, envp.len() as u32], 0, &rest.0)?;
+    watch();
+    offer(&sockets);
     let mut m = ipc::Message::new(link::SPAWN).word(handed.len() as u64 | if detached { link::SPAWN_DETACHED } else { 0 });
     for (id, ends) in &handed {
         m = m.word(id | ends << 32);
@@ -507,10 +575,11 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
     Ok(0)
 }
 
+static BLOCK: Mutex<Option<Option<&'static [u8]>>> = Mutex::new(None);
+
 /// The start block of a child, if this process is one.
 fn block() -> Option<&'static [u8]> {
-    static BLOCK: Once<Option<&'static [u8]>> = Once::new();
-    *BLOCK.call_once(|| {
+    *BLOCK.lock().get_or_insert_with(|| {
         if !matches!(cap::identify(slots::SPAWN_BLOCK), Ok((ObjectKind::Frame, _))) {
             return None;
         }
@@ -540,7 +609,7 @@ fn fail(what: &str, errno: i64) -> ! {
 /// actions done.
 fn parse(block: &'static [u8]) -> Parsed {
     let mut r = Reader(block);
-    let [_, _, npipes, nfd, nact, argc, envc, _] = [(); 8].map(|_| r.word());
+    let [_, _, npipes, nfd, nact, argc, envc, flags] = [(); 8].map(|_| r.word());
     let mut pipes: Vec<Arc<Pipe>> = Vec::new();
     for i in 0..npipes.min(link::SPAWN_PIPES as u32) {
         let (id, ends) = (r.word() as u64, r.word() as u64);
@@ -624,7 +693,10 @@ fn parse(block: &'static [u8]) -> Parsed {
             fail("a file action failed", e);
         }
     }
-    files.close_cloexec();
+    // (A forked child keeps them: they close when it becomes another program.)
+    if flags & BLOCK_FORK == 0 {
+        files.close_cloexec();
+    }
     // Its parent may send it signals from now on.
     watch();
     let mut text = |n: u32| -> Vec<&'static [u8]> { (0..n).map(|_| r.text()).collect() };
@@ -709,4 +781,82 @@ pub fn kill_child(pid: i64, sig: i64) -> R {
     }
     let m = if sig == 0 || sig == crate::signal::SIGKILL as i64 { ipc::Message::new(link::KILL) } else { ipc::Message::new(link::SIGNAL) };
     ask(m.word(pid as u64).word(sig as u64)).map(|_| 0)
+}
+
+const ESRCH: i64 = 3;
+
+/// `kill(0, sig)`, `kill(-group, sig)`, `kill(-1, sig)`: the processes of this one's tree
+/// in a group (0: its own), or all of them. procd signals the others; this process, if it
+/// is among them, signals itself.
+pub fn kill_group(group: u64, all: bool, sig: i64) -> R {
+    let own = if linked() {
+        let m = if sig == 0 || sig == crate::signal::SIGKILL as i64 { ipc::Message::new(link::KILL) } else { ipc::Message::new(link::SIGNAL) };
+        ask(m.word(group).word(sig as u64).word(if all { link::TO_ALL } else { link::TO_GROUP }))?.word(0) != 0
+    } else {
+        // Alone: its group is itself.
+        if group != 0 && group != pid() {
+            return Err(ESRCH);
+        }
+        true
+    };
+    // (`kill(-1)` leaves the caller out.)
+    if own && !all && sig != 0 {
+        crate::signal::send_process(sig as u32);
+    }
+    Ok(0)
+}
+
+/// `getpgid`, `setpgid`, `getsid`, `setsid` (`link::GROUP_*`): names within the tree.
+pub fn group(what: u64, pid: i64, group: i64) -> R {
+    if pid < 0 || group < 0 {
+        return Err(EINVAL);
+    }
+    if !linked() {
+        // Alone: it leads its own group and session.
+        return match what {
+            link::GROUP_NEW_SESSION => Err(crate::EPERM),
+            _ if pid != 0 && pid as u64 != self::pid() => Err(ESRCH),
+            link::GROUP_SET if group != 0 && group as u64 != self::pid() => Err(crate::EPERM),
+            _ => Ok(self::pid() as i64),
+        };
+    }
+    ask(ipc::Message::new(link::GROUP).word(what).word(pid as u64).word(group as u64)).map(|r| if what == link::GROUP_SET { 0 } else { r.word(0) as i64 })
+}
+
+/// `execve`: the program named by the last part of `path` takes this process's place
+/// (`link::EXEC`): with `argv` and `envp`, the descriptors that are not close-on-exec, the
+/// working directory, and this process's place among the others (its parent waits for
+/// it under the id it knows). Not carried: the signal mask and ignored signals, and the
+/// id the new program sees as its own (`getpid` there is a new one). Returns only if
+/// refused.
+///
+/// # Safety
+/// The pointers are the C library's own arguments.
+pub unsafe fn exec(path: i64, argv: i64, envp: i64) -> R {
+    if !linked() {
+        dprintln!("prism-posix: execve needs `spawn` among the program's services (its manifest)");
+        return Err(ENOSYS);
+    }
+    // SAFETY: the caller's contract.
+    let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
+    let program = path.rsplit('/').next().unwrap_or(path);
+    let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&[]))?;
+    let mut rest = Writer(Vec::new());
+    rest.text(cwd.as_bytes());
+    for s in argv.iter().chain(&envp) {
+        rest.text(s);
+    }
+    let frame = block_frame(&handed, &fds, nfd, [0, argv.len() as u32, envp.len() as u32], 0, &rest.0)?;
+    offer(&sockets);
+    let mut m = ipc::Message::new(link::EXEC).word(handed.len() as u64);
+    for (id, ends) in &handed {
+        m = m.word(id | ends << 32);
+    }
+    let r = ask(m.bytes(program.as_bytes()).cap(frame).cap(slots::ARG0));
+    let _ = cap::delete(frame);
+    r?;
+    // procd ends this process; nothing of it runs on.
+    loop {
+        prism_rt::sys::yield_now();
+    }
 }
