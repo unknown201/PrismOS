@@ -1,4 +1,89 @@
-# App compatibility status, 2026-11-29
+# App compatibility status
+
+This page says, for each family of programs, what runs natively on PrismOS today, what
+runs on the Linux layer (linuxd), and what is missing with the download or decision it
+waits on. The first section is the current state (2026-12-18, branch `native-node-2`,
+eighth round). Everything below "History" is the record of how it got there, with its
+dates; where the two differ, the first section is right.
+
+"Runs" means it was run in local QEMU under WHPX on the build PC. Nothing here was
+deployed to a VM. The details and every result are in
+`docs/proposals/2026-11-29-native-node.md`.
+
+## Where each program family stands (2026-12-18)
+
+| Family | Natively | On the Linux layer | Missing, and what it waits on |
+|---|---|---|---|
+| C and C++ | Yes: the SDK (`cargo xtask sdk`, docs/native-sdk.md) builds them on musl with libc++, static or dynamically linked | Yes: glibc and musl binaries unchanged | Nothing for programs that build with CMake, plain make or a hand-written recipe. Programs whose build needs a shell on the target (configure tests that run) need a shell (below) |
+| Rust | Yes: `std` programs, unwinding, threads, files, TCP, UDP, Unix sockets, child processes, tokio | Yes: static and glibc Linux binaries | Crates beyond what is in this PC's cargo cache are downloads from crates.io: Josh's yes per program |
+| Node.js | Yes: Node 26 with Intl, the inspector and `node:sqlite`, installed as a package; 1,790 of Node's own 1,959 tests pass (44 skipped) | Yes: the official Linux build, 20 of 20 probe steps | Add-ons with compiled `.node` files must be built with the SDK. `npm install` on the node is a download a program starts: a policy decision, not built |
+| Go | No | Yes: static Go binaries run unchanged (cloudreve) | Go makes Linux system calls itself, with no libc underneath: native Go is a port of Go's runtime (a new GOOS). Needs the Go source (a download) and a decision that it is worth it; until then Go stays on the Linux layer |
+| Python | No | Yes: CPython in a root archive (the `site` service, the loader's Python suite, Frigate) | Native CPython needs its source (a download) and a cross build without running configure tests on the target. What it would use is there since this round (fork, exec, process groups, System V and POSIX shared memory). Wheels with compiled Linux modules stay on the Linux layer in any case |
+| bun | No | Partly: the baseline build runs scripts and `Bun.serve`; it needs a CPU with SSE4.2 (QEMU `-cpu max`) | A plan is written (proposal, "A native bun: the plan"); nothing downloaded. Waits on Josh's yes to the downloads listed there by name, the bun source first |
+| Shells | No POSIX shell. PrismOS's own console is not one | Yes: busybox `sh` in a root archive | A native `sh` (dash or busybox ash) needs its source: a download. What it calls is there (fork, exec, wait, pipes, process groups, sessions, signals); a controlling terminal for job control is not, and has not been tried. Without a shell, `system()`, `popen()` and `wordexp()` fail (five libc-test cases are left out for it) |
+| Databases | SQLite inside Node (`node:sqlite`). A pre-fork server in PostgreSQL's shape passes (`run c-prefork-check`) | Yes: redis 7.2 with background save, SQLite under Python | PostgreSQL natively: its source (a download), and a shell, because `initdb` and `pg_ctl` start programs through `sh`. Open before durability can be claimed: what the store promises at `fsync` has to be stated (the folder mode and time question is with Josh). redis natively: its source (a download); its background save is fork, which is there |
+| .NET | No | Not tried | Dropped on 2026-11-29 (last section) |
+
+### What a native program has
+
+Built and tested in QEMU, with the check that covers each:
+
+| Area | What is there | Check |
+|---|---|---|
+| C library | musl 1.2.5 on PrismOS's own back end (`user/prism-posix`): no Linux system-call numbers in the kernel, nothing through linuxd | libc-test: 115 of 125 |
+| Threads, signals | pthreads, futexes shared between processes, handlers that interrupt blocked calls, timers | `c-signal-check`, `c-libc-check threads` |
+| Files | the store as a file system: times, locks, `statfs`, watches (inotify), shared file mappings, `fsync`, `posix_fallocate` (sets the size; the store keeps no space aside) | `c-posix-check`, `c-prefork-check` |
+| Network | TCP, UDP, Unix sockets (pairs and named), epoll, eventfd, timerfd, descriptors passed over a socket pair | `c-sock-check`, `c-posix-check` |
+| Processes | `posix_spawn`; `fork` (statically and dynamically linked programs, from any thread); `execve` (the process keeps its id; a workload's first process may become a program its manifest names with `exec = "name"`); wait, exit status, signals to any process, group or all of the workload's tree; process groups and sessions | `c-spawn-check`, `c-fork-check`, `c-exec-check`, `dyn-fork-check` |
+| What a forked child has | the parent's memory copied on write; files, pipes, socket pairs, TCP and UDP sockets, the listening sockets (TCP and named) shared with the parent; its own copies of eventfds, timerfds and epoll sets | `c-fork-check` |
+| Shared memory | shared anonymous mappings across fork; System V segments and semaphores by key within a workload, `SEM_UNDO` honoured however a process ends; POSIX named semaphores and `/dev/shm` | `c-fork-check`, `c-prefork-check` |
+| C++ | libc++, libc++abi, libunwind, exceptions across shared libraries | `sdk-cxx-check`, `dyn-cxx-check` |
+| Dynamic linking | shared libraries installed as packages, `dlopen`; code only from installed files, never from a file the program wrote | `dyn-check` |
+| Third-party builds proven | zlib, Lua, libuv (359 of 450 of its tests pass, 31 skipped), Node | proposal, per section |
+
+Limits a port will meet, known and not hidden:
+
+- A forked child's open file is opened again at the parent's offset: the two do not
+  share one offset afterwards, as they would on Linux.
+- A forked child's eventfd, timerfd and epoll set are copies, not the parent's objects:
+  a count written by one side is not seen by the other.
+- Shared file mappings are not carried into a forked child; file locks are not either
+  (as POSIX says).
+- System V message queues are not there (`msgget` is ENOSYS). Segments and semaphores
+  are a workload's own: no key reaches another workload, and none outlives its workload.
+- There is no controlling terminal, so no job control.
+- `posix_fallocate` sets a file's size and reserves nothing: a later write can still
+  find the store full.
+- `fork` in a dynamically linked program maps the shared C library again for the child:
+  about 1.5 MiB a child, where a statically linked program shares its image.
+- An unimplemented call answers ENOSYS and the program's log names its number; none
+  pretends to succeed.
+
+### What the Linux layer is for
+
+Programs that exist only as Linux binaries: anything on glibc from a Debian or Ubuntu
+image, Go programs, Python with compiled wheels, closed binaries. Frigate (Python,
+ffmpeg, go2rtc, the detector libraries) is the example. They run under linuxd per
+program, each with its own principal and budget. Importing a Docker image into either
+form is scoped under "Importing a Docker image" below; not built.
+
+### Downloads and decisions waiting on Josh
+
+| For | What | State |
+|---|---|---|
+| A native shell | dash or busybox source | not asked for by name yet |
+| PostgreSQL natively | PostgreSQL source; then a shell (above) | not asked for by name yet |
+| bun natively | the list in the proposal, the bun source first | listed, not approved |
+| Python natively | CPython source | not asked for by name yet |
+| redis natively | redis source | not asked for by name yet |
+| Go natively | Go source, and whether the port is worth it | a decision first |
+| Durability claims | what the store promises at `fsync`; folder mode and time | with Josh |
+
+# History
+
+The sections below are the record, oldest first, with the dates they were written.
+
+## App compatibility status, 2026-11-29
 
 Branch `app-compat` (from master `d984391`). Everything here was run in local QEMU under WHPX
 on the build PC, 2 CPUs, 4 GiB unless a line says otherwise. Nothing was deployed. Nothing
@@ -423,6 +508,12 @@ downloaded. PostgreSQL's needs are from knowledge of its source, not from a copy
 check the list against the release that is ported.
 
 ### What PostgreSQL needs, and what a native program has
+
+(The "Native today" column is as it was when this was written, before the seventh and
+eighth rounds. Since then: `fork`, shared anonymous mappings across fork, System V
+segments and semaphores with `SEM_UNDO`, signals within a workload's tree, `setsid` and
+process groups are built; see the first section of this page. The fsync row is still
+open.)
 
 | Need | What PostgreSQL does | Native today |
 |---|---|---|
