@@ -427,6 +427,12 @@ fn install_streamed(e: &IndexEntry) -> Result<String, String> {
     most = most.max(pages_used());
     let held = install.held;
     let (files, bytes) = install.finish(&e.digest)?;
+    // An update: what only the version before had is no longer installed.
+    match store::retire_others(name, &e.version) {
+        Ok(0) => {}
+        Ok(n) => dprintln!("pkgd: {name}: {n} file(s) of other versions are no longer installed"),
+        Err(err) => dprintln!("pkgd: {name}: files of other versions could not be retired: {err}"),
+    }
     let mut s = STATE.lock();
     s.installed.retain(|i| i.name != name);
     s.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: e.digest.clone(), files });

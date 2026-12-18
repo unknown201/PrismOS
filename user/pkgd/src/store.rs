@@ -224,6 +224,45 @@ pub fn remove_package(name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// After `version` of a package became the installed one (an update, a rollback): the
+/// files of its other versions that this one does not have stop being installed. casd
+/// moves `installed` among the nodes of one identity, so a file both versions have needs
+/// nothing; a file only the other version had kept the tag, and procd went on finding it.
+/// As in `remove_package`, the boot image's copy takes over if there is one; if not, the
+/// path goes too. Returns how many. (Two versions with one version text cannot be told
+/// apart here, and nothing is done.)
+pub fn retire_others(name: &str, version: &str) -> Result<usize, String> {
+    let s = store();
+    let Some(v) = version_tag(version) else { return Ok(0) };
+    let mut n = 0;
+    for id in s.find(&alloc::format!("origin:{name} installed")).map_err(e)? {
+        let st = s.stat(id).map_err(e)?;
+        if st.has(&v) {
+            continue;
+        }
+        s.untag(id, "installed").map_err(e)?;
+        n += 1;
+        let alias = st.aliases.first();
+        let ramdisk = match st.tags.iter().find(|t| prism_abi::store::IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p))) {
+            Some(ident) => s.find(&alloc::format!("{ident} ramdisk")).map_err(e)?.last().copied(),
+            None => None,
+        };
+        match (ramdisk, alias) {
+            (Some(rd), alias) => {
+                s.tag(rd, "installed").map_err(e)?;
+                if let Some(a) = alias {
+                    let _ = s.alias_set(rd, a, true);
+                }
+            }
+            (None, Some(a)) => {
+                let _ = s.alias_del(a);
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(n)
+}
+
 /// Reinstalls the previous version of a package: its archive and the files that came with
 /// it get `installed` (and their aliases) back. Returns (version, kind, archive) of what is
 /// installed now, or None when no previous version is kept (then the package is removed and
@@ -252,6 +291,7 @@ pub fn rollback_package(name: &str) -> Result<Option<(String, String, String, us
             let _ = s.alias_set(id, &a, true);
         }
     }
+    retire_others(name, &version)?;
     let files = s.find(&alloc::format!("origin:{name} installed")).map_err(e)?.len();
     let binary = if kind == "service" { s.installed_bytes(&alloc::format!("program:{name}")).map_err(e)? } else { None };
     Ok(Some((version, kind, hex(&st.digest.unwrap_or([0; 32])), files, binary)))
