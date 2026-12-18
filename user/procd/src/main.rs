@@ -339,6 +339,8 @@ fn shared_images_in_use() -> Vec<alloc::sync::Arc<loader::Image>> {
 struct Proc {
     pid: u64,
     cap: CapSlot,
+    /// The program file it runs (a forked child runs the same one).
+    binary: String,
     /// A Linux program's own linuxd instance (ADR-018): `cap` is the instance's process,
     /// this its endpoint (EXEC, LIST). 0: native, or under the node-wide linuxd.
     linuxd: CapSlot,
@@ -896,6 +898,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     t.procs.push(Proc {
         pid,
         cap,
+        binary: String::from(binary),
         linuxd,
         badge,
         user: user.clone(),
@@ -2607,6 +2610,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         t.procs.push(Proc {
             pid,
             cap: process,
+            binary: tr.label.split('/').next().unwrap_or("").to_string(),
             linuxd: instance.map(|(_, ep)| ep).unwrap_or(0),
             badge,
             user,

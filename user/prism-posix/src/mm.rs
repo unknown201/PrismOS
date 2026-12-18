@@ -141,7 +141,7 @@ pub struct Map {
     segs: BTreeMap<u64, Seg>,
     /// The address ranges procd mapped from an installed library, readable and
     /// executable ("Dynamic linking"): never this program's to change.
-    libs: Vec<(u64, u64)>,
+    libs: Vec<(u64, u64, u64, u64)>,
     /// The shared file mappings, by where they start; each is a region too.
     shared: BTreeMap<u64, SharedMap>,
     /// Open files whose mappings went: for the file layer to let go of.
@@ -192,11 +192,6 @@ impl Map {
         self.anon
     }
 
-    /// Whether procd mapped libraries into this program (a dynamically linked one).
-    pub(crate) fn has_libs(&self) -> bool {
-        !self.libs.is_empty()
-    }
-
     /// In a forked child: the regions are the parent's, and nothing of them is mapped
     /// here yet. `arena`: procd gave this process its own copy of the parent's object
     /// (at `slots::FORK_ARENA`); every region is mapped from it again with the rights it
@@ -232,9 +227,15 @@ impl Map {
             }
             CROSS_COUNT.store(cross.len(), Ordering::Release);
         }
+        // Libraries' code: procd maps the same pages of the same files here (it made
+        // this process a holder of each library its parent has open).
+        for &(s, e, id, first) in &self.libs {
+            ok &= crate::proc::lib_exec(id, first, (e - s) / PAGE, s).is_ok();
+        }
+        let code = |start: u64, end: u64| self.libs.iter().any(|(s, e, ..)| *s < end && start < *e);
         let Some(obj) = self.anon else { return ok && self.regions.len() == self.segs.len() };
         for (&start, &(end, prot)) in &self.regions {
-            if prot != 0 && !self.segs.contains_key(&start) && mem::map_into(0, obj, start, rights(prot), (start - BASE) / PAGE, (end - start) / PAGE).is_err() {
+            if prot != 0 && !self.segs.contains_key(&start) && !code(start, end) && mem::map_into(0, obj, start, rights(prot), (start - BASE) / PAGE, (end - start) / PAGE).is_err() {
                 ok = false;
             }
         }
@@ -508,7 +509,7 @@ impl Map {
             return match crate::proc::lib_exec(id, offset / PAGE, len / PAGE, at) {
                 Ok(()) => {
                     self.regions.insert(at, (at + len, prot));
-                    self.libs.push((at, at + len));
+                    self.libs.push((at, at + len, id, offset / PAGE));
                     Ok(at as i64)
                 }
                 Err(_) => {
@@ -530,16 +531,16 @@ impl Map {
     /// [start, end) is no longer a library's code (it was unmapped).
     fn forget_library(&mut self, start: u64, end: u64) {
         let mut rest = Vec::new();
-        for (s, e) in core::mem::take(&mut self.libs) {
+        for (s, e, id, first) in core::mem::take(&mut self.libs) {
             if e <= start || s >= end {
-                rest.push((s, e));
+                rest.push((s, e, id, first));
                 continue;
             }
             if s < start {
-                rest.push((s, start));
+                rest.push((s, start, id, first));
             }
             if e > end {
-                rest.push((end, e));
+                rest.push((end, e, id, first + (end - s) / PAGE));
             }
         }
         self.libs = rest;
@@ -743,7 +744,7 @@ impl Map {
             return Err(ENOMEM);
         }
         // A library's code is procd's mapping: as it is, or not at all.
-        if self.libs.iter().any(|(s, e)| *s < addr + len && addr < *e) {
+        if self.libs.iter().any(|(s, e, ..)| *s < addr + len && addr < *e) {
             return if prot == PROT_READ | PROT_EXEC { Ok(0) } else { Err(EACCES) };
         }
         // Shared memory: whole, never executable.

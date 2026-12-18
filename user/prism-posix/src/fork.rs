@@ -31,8 +31,13 @@
 //! taken across a fork by musl's `fork`).
 //!
 //! Not carried over: shared mappings of files (the child has nothing at those addresses),
-//! file locks (as POSIX says), timers, pending signals. A dynamically linked program
-//! cannot fork yet (ENOSYS).
+//! file locks (as POSIX says), timers, pending signals.
+//!
+//! A dynamically linked program: this library is then the shared C library, loaded by
+//! procd beside the program, and both images' writable pages go into the snapshot.
+//! Further libraries are mapped memory (their data: copied on write like the rest) and
+//! procd's own mappings of their files (their code: the child asks for the same pages
+//! at the same addresses, `mm.rs`).
 
 use alloc::boxed::Box;
 
@@ -127,12 +132,20 @@ unsafe extern "C" {
 }
 
 /// The pages of the program's image it may write: (address, pages) of each writable
-/// segment, from its own program headers.
+/// segment, from its own program headers. In a dynamically linked program this library
+/// is an image of its own (at `LIBC_BASE`) and the program is at `PROGRAM_BASE`: both.
 fn writable_segments(mut f: impl FnMut(u64, u64)) {
-    // SAFETY: the linker's symbol: the image's ELF header, and after it (at `e_phoff`,
+    let own = core::ptr::addr_of!(__ehdr_start) as *const u8;
+    image_segments(own, &mut f);
+    if own as u64 == prism_abi::LIBC_BASE {
+        image_segments(prism_abi::PROGRAM_BASE as *const u8, &mut f);
+    }
+}
+
+fn image_segments(base: *const u8, f: &mut impl FnMut(u64, u64)) {
+    // SAFETY: an image procd loaded: its ELF header, and after it (at `e_phoff`,
     // inside the first segment) its program headers, readable for the program's life.
     unsafe {
-        let base = core::ptr::addr_of!(__ehdr_start) as *const u8;
         let word = |at: usize| (base.add(at) as *const u64).read_unaligned();
         let half = |at: usize| (base.add(at) as *const u16).read_unaligned() as usize;
         let (phoff, phentsize, phnum) = (word(0x20) as usize, half(0x36), half(0x38));
@@ -294,11 +307,6 @@ extern "C" fn child(fork: u64) -> ! {
 pub fn fork() -> R {
     if !crate::proc::linked() {
         dprintln!("prism-posix: fork needs `spawn` among the program's services (its manifest)");
-        return Err(ENOSYS);
-    }
-    // (In the shared C library the linker's symbol is the library's own header.)
-    if crate::with(|st| st.mm.has_libs()) || core::ptr::addr_of!(__ehdr_start) as u64 == prism_abi::LIBC_BASE {
-        dprintln!("prism-posix: fork: not for a dynamically linked program yet");
         return Err(ENOSYS);
     }
     let fs: u64;
