@@ -181,8 +181,12 @@ pub fn seed_ramdisk(archive: &prism_tar::Archive, build: &str) -> Result<(usize,
         let holder = s.installed(&ident).map_err(e)?;
         let known = s.find(&alloc::format!("{ident} ramdisk")).map_err(e)?.into_iter().find(|&id| s.stat(id).is_ok_and(|st| st.digest.is_some_and(|d| &d == digest.as_bytes())));
         if let Some(k) = known {
-            // Seen before: an installed package (or this very node) stays installed.
-            if holder.is_none() {
+            // Seen before: an installed package (or this very node) stays installed. Another
+            // boot image's copy does not: the image running now wins over one booted
+            // before it (a rollback image and back left the older services installed,
+            // and init ran them with this image's kernel).
+            let other_image = holder.is_some_and(|h| h != k && s.stat(h).is_ok_and(|st| st.tags.iter().any(|t| t == "ramdisk")));
+            if holder.is_none() || other_image {
                 s.tag(k, "installed").map_err(e)?;
                 if !alias.is_empty() {
                     let _ = s.alias_set(k, &alias, true);

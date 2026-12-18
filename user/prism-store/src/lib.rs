@@ -817,6 +817,12 @@ impl Store {
             if st.digest == Some(d) {
                 return from_ramdisk();
             }
+            // What is installed is another boot image's copy (one booted since, say a
+            // rollback image): this image's own copy runs, not that one. Only a package's
+            // version (`pkg update`) outranks the image that is running.
+            if st.tags.iter().any(|t| t == "ramdisk") {
+                return from_ramdisk();
+            }
             let seen = self.find(&alloc::format!("{ident} ramdisk")).unwrap_or_default().into_iter().any(|id| self.stat(id).is_ok_and(|s| s.digest == Some(d)));
             if !seen {
                 return from_ramdisk();
