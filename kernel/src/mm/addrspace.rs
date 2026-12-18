@@ -444,8 +444,18 @@ impl AddressSpace {
                 }
                 Err(MapToError::PageAlreadyMapped(_)) | Err(MapToError::ParentEntryHugePage) => {
                     use x86_64::structures::paging::mapper::TranslateResult;
-                    if let TranslateResult::Mapped { frame: old, flags: oflags, .. } = table.translate(page.start_address()) {
-                        crate::kprintln!("map: {:#x} is mapped already ({:#x} {:?}) while mapping {count} pages at {vaddr:#x}; nothing mapped",
+                    // At most a line a second (a program that retries in a loop printed one
+                    // per try), with how many were left out since the last.
+                    static LAST_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                    static QUIET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                    let now = crate::arch::x86_64::tsc::uptime_us();
+                    let last = LAST_US.load(core::sync::atomic::Ordering::Relaxed);
+                    if last != 0 && now.saturating_sub(last) < 1_000_000 {
+                        QUIET.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    } else if let TranslateResult::Mapped { frame: old, flags: oflags, .. } = table.translate(page.start_address()) {
+                        LAST_US.store(now.max(1), core::sync::atomic::Ordering::Relaxed);
+                        let quiet = QUIET.swap(0, core::sync::atomic::Ordering::Relaxed);
+                        crate::kprintln!("map: {:#x} is mapped already ({:#x} {:?}) while mapping {count} pages at {vaddr:#x}; nothing mapped ({quiet} more since the last line)",
                             page.start_address().as_u64(), old.start_address().as_u64(), oflags);
                     }
                     MapError::AlreadyMapped

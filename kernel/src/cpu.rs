@@ -176,9 +176,11 @@ pub enum Msg {
 }
 
 static INBOX: [Once<Inbox<Msg>>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
-/// Coalesce kicks per target CPU (an A/B switch while piper's Frigate start-up is
-/// slower than before it existed).
-const COALESCE_KICKS: bool = false;
+/// Coalesce kicks per target CPU. Off since a11bf3b for an A/B on piper (Frigate's
+/// start-up there was slower; host memory being reclaimed under first writes, which
+/// a11bf3b's frame warming addressed). On VM 136 every post was an interrupt: 21,600
+/// kicks a second, 9 % of the kernel's time in the handler alone (2026-12-18 profile).
+const COALESCE_KICKS: bool = true;
 /// Set while a CPU owes a look at its inbox for a kick already sent.
 static KICKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Messages that had to follow a thread to another CPU (diagnostics: a storm of these
