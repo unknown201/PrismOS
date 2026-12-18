@@ -676,13 +676,14 @@ impl Files {
                     Err(e) if e.not_found() && flags & O_CREAT != 0 => {
                         shm_folder(path);
                         in_a_folder(path)?;
-                        let id = st.create(&[], Some(path), false).map_err(errno)?;
                         // (0644 is what a file without the attribute shows.)
                         // The file creation mask is 022, fixed (there is no `umask` call).
+                        // The mode is part of the creation: set afterwards it was a
+                        // second event for whoever watches the folder (IN_ATTRIB after
+                        // IN_CREATE; libuv's fs_event_watch_dir counts events).
                         let mode = mode & 0o755;
-                        if mode != 0o644 {
-                            let _ = set_mode(id, mode);
-                        }
+                        let born = alloc::format!("{mode:o}");
+                        let id = st.create_with(&[], Some(path), false, (mode != 0o644).then_some(("posix.mode", born.as_str()))).map_err(errno)?;
                         Kind::File { handle: 0, id, pos: 0 }
                     }
                     // `/lib/<name>`: an installed shared object, which procd knows.

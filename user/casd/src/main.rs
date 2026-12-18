@@ -1102,6 +1102,13 @@ impl Server<'_> {
             }
             s::CREATE => {
                 let (tags, alias) = pair(&q.text);
+                // After the name, optionally one attribute the node is born with
+                // (`key`, NUL, `value`): a watcher then sees a creation and no change of
+                // attributes after it (a file made with a mode, as `open(O_CREAT)` does).
+                let (alias, born) = match alias.split_once('\0') {
+                    Some((alias, attr)) => (alias, attr.split_once('\0')),
+                    None => (alias, None),
+                };
                 let tags: Vec<&str> = tags.split('\n').filter(|t| !t.is_empty()).collect();
                 let Some(owner) = self.acc.owner_for(self.c, OWNER) else { return fail(EACCES, "only the machine, people and services this store knows may create") };
                 if let Some(t) = tags.iter().find(|t| !self.acc.may_tag(self.c, t)) {
@@ -1116,6 +1123,12 @@ impl Server<'_> {
                 let id = self.pool.create(owner, &tags, None).map_err(errno)?;
                 if !alias.is_empty()
                     && let Err(e) = self.pool.alias_set(id, &alias, w[0] & s::CREATE_REPLACE != 0)
+                {
+                    let _ = self.pool.delete(id);
+                    return Err(errno(e));
+                }
+                if let Some((key, value)) = born
+                    && let Err(e) = self.pool.set_attr(id, key, value.as_bytes())
                 {
                     let _ = self.pool.delete(id);
                     return Err(errno(e));
