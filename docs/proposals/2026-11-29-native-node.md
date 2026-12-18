@@ -3173,9 +3173,20 @@ crates.io (a download each), `std::os::unix::net`, UDP, `std::env::current_exe` 
 untested). One thing seen and not explained: the program's first argument is its cargo
 build name (`rust_std_check-<hash>`), not the name it was installed under.
 
-For bun: bun is Zig and C++ on JavaScriptCore, not Rust, so this step does not carry it;
-what it gives is the pattern (a target on the musl configuration, the SDK's driver as
-linker) that a Zig target would follow, and every Rust program whose crates are at hand.
+For bun: bun 1.4.5's own code is Rust, so this step is the first half of a native bun
+(the plan above). That rests on two things. Read on 2026-12-18 from bun's public pages:
+its CONTRIBUTING.md and the build scripts' file list. Read on this PC the same day, in
+the Linux bun binary that the linuxd tests use (`out/linux/bun-probe`, 107,394,952
+bytes, "Bun v1.4.5"): the string `rustc version 1.100.0-nightly (574ff7d98
+2026-09-14)`, Rust source paths (`src/bundler/bundle_v2.rs`, `src/bundler/
+LinkerGraph.rs`, `src/jsc/sizes.rs`) and no `.zig` path at all. (An earlier wording of
+this paragraph called bun "Zig and C++": that was from memory of older releases, checked
+against nothing, and wrong for 1.4.5.) Still unverified until the source is fetched: the
+exact pinned nightly (`rust-toolchain.toml` was not read; the binary names the compiler
+that built that release), whether any Zig is left in the build, and the crate list.
+What differs from this step for bun: its pinned nightly instead of stable with
+RUSTC_BOOTSTRAP, crates from its `Cargo.lock` (downloads), and JavaScriptCore as a
+prebuilt musl archive linked against this C library.
 
 ### Scoping written into docs/app-compat-status.md (402a415)
 
