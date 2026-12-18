@@ -682,6 +682,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
         // Everything of the request is read before any other call reuses the buffer.
         let (caller, label) = (msg.badge(), msg.label());
         let words: [u64; 5] = [msg.word(0), msg.word(1), msg.word(2), msg.word(3), msg.word(4)];
+        let given = msg.len();
         // The caller's principal, for what is kept by principal (taken before the lock).
         let badge = if (link::LOCK..=link::UNIX_CLOSE).contains(&label) { badge_of(caller) } else { None };
         let caps: Vec<CapSlot> = msg.caps().to_vec();
@@ -799,7 +800,8 @@ pub extern "C" fn serve(_arg: u64) -> ! {
             link::KILL | link::SIGNAL => {
                 // KILL ends (signal 0 only asks whether anyone is there); SIGNAL leaves a
                 // signal for the process's C library.
-                let (sig, to, hard) = (words[1], words[2], label == link::KILL);
+                // (Two words: a process, as before there were groups.)
+                let (sig, to, hard) = (words[1], if given > 2 { words[2] } else { link::TO_PROCESS }, label == link::KILL);
                 let (ended, own, found) = {
                     let mut l = LINKS.lock();
                     let tree = l.tree_of(caller);

@@ -37,7 +37,7 @@ def build(project: Path) -> Path:
         sys.exit('build_rust: the SDK is missing (python tools/build_musl.py, cargo xtask sdk)')
     env = dict(os.environ, RUSTC_BOOTSTRAP='1', CARGO_TARGET_DIR=str(WORK), PATH=str(sdk) + os.pathsep + os.environ['PATH'])
     env.pop('CARGO_ENCODED_RUSTFLAGS', None)
-    cmd = ['cargo', 'build', '--release', '--offline', '-Zjson-target-spec', '-Zbuild-std=std,panic_abort', '--target', str(SPEC),
+    cmd = ['cargo', 'build', '--release', '--offline', '-Zjson-target-spec', '-Zbuild-std=std,panic_abort,panic_unwind', '--target', str(SPEC),
            '--config', 'source.crates-io.replace-with="rust-src-vendor"',
            '--config', f'source.rust-src-vendor.directory="{vendor.as_posix()}"']
     # The C library is not something cargo knows of: the programs are linked again.

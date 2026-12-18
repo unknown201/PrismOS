@@ -194,6 +194,125 @@ fn environment() -> Result<String, String> {
     Ok(format!("args {args:?}, {count} variables, HOME {home:?}, temp {}, cwd {}", tmp.display(), cwd.display()))
 }
 
+fn udp() -> Result<String, String> {
+    use std::net::UdpSocket;
+    let a = UdpSocket::bind("127.0.0.1:0").map_err(e("bind"))?;
+    let b = UdpSocket::bind("127.0.0.1:0").map_err(e("bind"))?;
+    let (at_a, at_b) = (a.local_addr().map_err(e("local_addr"))?, b.local_addr().map_err(e("local_addr"))?);
+    a.send_to(b"ping", at_b).map_err(e("send_to"))?;
+    let mut buf = [0u8; 64];
+    b.set_read_timeout(Some(Duration::from_secs(10))).map_err(e("set_read_timeout"))?;
+    let (n, from) = b.recv_from(&mut buf).map_err(e("recv_from"))?;
+    if &buf[..n] != b"ping" || from != at_a {
+        return Err(format!("got {:?} from {from}", &buf[..n]));
+    }
+    // Connected: send and recv, and the peer's address.
+    b.connect(at_a).map_err(e("connect"))?;
+    b.send(b"pong").map_err(e("send"))?;
+    a.set_read_timeout(Some(Duration::from_secs(10))).map_err(e("set_read_timeout"))?;
+    let n = a.recv(&mut buf).map_err(e("recv"))?;
+    if &buf[..n] != b"pong" || b.peer_addr().map_err(e("peer_addr"))? != at_a {
+        return Err("connected exchange".into());
+    }
+    // Nothing to read: the timeout ends the wait.
+    a.set_read_timeout(Some(Duration::from_millis(100))).map_err(e("set_read_timeout"))?;
+    let began = Instant::now();
+    let kind = a.recv(&mut buf).err().map(|e| e.kind());
+    if !matches!(kind, Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)) || began.elapsed() < Duration::from_millis(80) {
+        return Err(format!("read timeout: {kind:?} after {:?}", began.elapsed()));
+    }
+    Ok(format!("{at_a} and {at_b} exchanged datagrams, unconnected and connected; a read timeout ends a wait"))
+}
+
+fn unix() -> Result<String, String> {
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+    let (mut x, mut y) = UnixStream::pair().map_err(e("pair"))?;
+    x.write_all(b"over the pair\n").map_err(e("write"))?;
+    drop(x);
+    let mut got = String::new();
+    y.read_to_string(&mut got).map_err(e("read"))?;
+    if got != "over the pair\n" {
+        return Err(format!("pair carried {got:?}"));
+    }
+    let path = env::temp_dir().join("rust-std-check.sock");
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(e("bind"))?;
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let (mut s, _) = listener.accept()?;
+        let mut line = String::new();
+        BufReader::new(s.try_clone()?).read_line(&mut line)?;
+        s.write_all(line.to_uppercase().as_bytes())
+    });
+    let mut c = UnixStream::connect(&path).map_err(e("connect"))?;
+    c.write_all(b"by path\n").map_err(e("send"))?;
+    let mut answer = String::new();
+    c.read_to_string(&mut answer).map_err(e("receive"))?;
+    server.join().unwrap().map_err(e("server"))?;
+    let _ = fs::remove_file(&path);
+    if answer != "BY PATH\n" {
+        return Err(format!("answer {answer:?}"));
+    }
+    // Datagrams between a pair.
+    let datagrams = match UnixDatagram::pair() {
+        Ok((p, q)) => {
+            p.send(b"dgram").map_err(e("datagram send"))?;
+            let mut buf = [0u8; 16];
+            let n = q.recv(&mut buf).map_err(e("datagram recv"))?;
+            if &buf[..n] != b"dgram" {
+                return Err("datagram pair".into());
+            }
+            "a datagram pair carries a datagram".to_string()
+        }
+        Err(err) => format!("no datagram pair ({err})"),
+    };
+    Ok(format!("a stream pair, a listener at {} answering a client; {datagrams}", path.display()))
+}
+
+struct Noted(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for Noted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn panics() -> Result<String, String> {
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::panic::set_hook(Box::new(|_| ()));
+    // Caught where it is asked for, with its payload; what was on the stack is dropped.
+    let d = dropped.clone();
+    let caught = std::panic::catch_unwind(move || {
+        let _n = Noted(d);
+        let v: Vec<u32> = Vec::new();
+        if v.is_empty() {
+            panic!("number {}", 42);
+        }
+    });
+    // (A message with nothing to format is a `&str`; the compiler may make this one such.)
+    let said = caught.err().and_then(|p| p.downcast::<String>().map(|s| *s).or_else(|p| p.downcast::<&'static str>().map(|s| s.to_string())).ok());
+    // In a thread: its join's error; the process goes on.
+    let d = dropped.clone();
+    let joined = thread::spawn(move || {
+        let _n = Noted(d);
+        let none: Option<u32> = None;
+        none.expect("nothing there")
+    })
+    .join();
+    // Through several frames, and resumed.
+    fn deep(n: u32) -> u32 {
+        if n == 0 { panic!("bottom") } else { deep(n - 1) + 1 }
+    }
+    let resumed = std::panic::catch_unwind(|| {
+        if let Err(p) = std::panic::catch_unwind(|| deep(50)) {
+            std::panic::resume_unwind(p);
+        }
+    });
+    let _ = std::panic::take_hook();
+    if said.as_deref() != Some("number 42") || joined.is_ok() || resumed.is_ok() || dropped.load(Ordering::Relaxed) != 2 {
+        return Err(format!("payload {said:?}, thread join ok {}, resumed ok {}, dropped {}", joined.is_ok(), resumed.is_ok(), dropped.load(Ordering::Relaxed)));
+    }
+    Ok("catch_unwind has the payload, a panicking thread is its join's error, resume_unwind passes it on, destructors ran".into())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -216,9 +335,9 @@ fn main() {
     step("std::process", processes(&env::var("RUST_STD_CHECK_SELF").unwrap_or_else(|_| "rust-std-child".into())));
     step("time", time());
     step("env", environment());
-    // A panic is caught as a failed thread's join where unwinding is built in; this
-    // program aborts on panic, so only the hook is shown to run.
-    std::panic::set_hook(Box::new(|_| ()));
+    step("UDP", udp());
+    step("Unix sockets", unix());
+    step("panics", panics());
     match FAILED.load(Ordering::Relaxed) {
         0 => println!("rust-std-check: OK"),
         n => println!("rust-std-check: {n} step(s) FAILED"),
