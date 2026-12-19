@@ -1226,11 +1226,24 @@ repository.
 | bun's 21 pinned libraries | git fetch (depth 1) from github.com of the commit each file of bun's `scripts/build/deps/` names: oven-sh/boringssl fe703e9faa3b; google/brotli db24a98aed38; c-ares/c-ares bc91829cce98; HdrHistogram/HdrHistogram_c 18c7a324383d; google/highway 2607d3b5b011; libarchive/libarchive 27cbc7827172; ebiggers/libdeflate 92e6a0db9fa8; libjpeg-turbo/libjpeg-turbo c85e6b905bf2; randy408/libspng fb768002d428; oven-sh/libuv 8023581113b2; webmproject/libwebp 4fa219123383; oven-sh/lol-html 725ce499aa9b; litespeedtech/ls-hpack cf0f70dd10b3; litespeedtech/ls-qpack 91567706c41c; litespeedtech/lsquic f52c00172e04; oven-sh/mimalloc 92ef6587c57b; h2o/picohttpparser f4d94b48b31e; sru-systems/rust-argon2 ed81866f163f; oven-sh/tinycc 05f0fafaa3be; zlib-ng/zlib-ng 12731092979c; facebook/zstd f8745da6ff1a | 0.5 GB together with git's data (boringssl 296 MB, brotli 90 MB, the rest 25 MB or less each) | none | the commit ids in bun's tree, by git's object check (`git fsck --strict` clean for each). For c-ares and libwebp the tree names a tag object (0b88066f, b7e29b9d); the checkout is the commit the tag points at |
 | Node.js 26.3.0 headers (bun's pin) | https://nodejs.org/dist/v26.3.0/node-v26.3.0-headers.tar.gz | 9,957,179 bytes | fca113c5d5add8bfb1aa31129a24acb8d49aa69ab3c22a2cc569aec88960526d | the release's `SHASUMS256.txt.asc`, signature good: Antoine du Hamel, key 5BE8 A3F6 C8A5 C01D 106C 0AD8 20B1 A390 B168 D356 (one of Node's listed release keys, held from the Node download) |
 | CPython 3.15.3 (the latest stable on 2026-12-19) | https://www.python.org/ftp/python/3.15.3/Python-3.15.3.tar.xz | 26,246,652 bytes | 56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8 | the SHA-256 python.org publishes for the file (its downloads API, `sha256_sum`). The Sigstore bundle beside it was not checked: no Sigstore tool on the PC |
+| The 133 crates of bun's `Cargo.lock` (fetched 2026-12-19) | crates.io (https://index.crates.io and its download host), by `cargo fetch --locked --target x86_64-unknown-linux-musl` with the pinned nightly's cargo, into `out\dl\bun-crates\cargo-home` | 12,689,270 bytes of `.crate` files (97 MiB with the index and the unpacked sources) | per crate, in bun's `Cargo.lock` | cargo checks each `.crate` against the SHA-256 its lock file entry gives before unpacking; `--locked` refuses any change to the lock file |
 
 Where bun's source stands: its release commit carries an SSH signature whose key is not
 among the keys its author publishes on GitHub, and the release's signed checksums cover
 the built programs only. So the source rests on the commit id (SHA-1) that the release
 names, fetched over HTTPS from the project's own repository.
+
+**Fetched without being asked for (2026-12-19): Oven's ninja.** bun's configure step
+(`bun scripts/build.ts --configure-only`, run with the approved Windows bun) fetches its
+pinned ninja itself, before it looks at anything else:
+https://github.com/oven-sh/ninja/releases/download/bun-ninja-5ecd8831/bun-ninja-windows-x64.zip,
+checked by bun's script against the SHA-256 pinned in bun's source
+(`scripts/build/ninja-release.ts`), unpacked to
+`C:\Users\Josh\.bun\build-cache\ninja\bun-ninja-5ecd8831` (`ninja.exe` 626,176 bytes,
+`COPYING`, `README.md`). That is outside the worktree and ninja was not on the approved
+list. It was not run and not deleted (nothing outside the worktree is deleted without
+Josh's word); configure runs stopped there. Whether it stays and may be used, or goes, is
+Josh's to say. A later run should set bun's cache folder inside the worktree first.
 
 Not used: **dash**. Its release folder (gondor.apana.org.au/~herbert/dash/files) answers
 over plain HTTP only (port 443 refuses), and the tag `v0.5.13.6` in its git at
@@ -4327,6 +4340,14 @@ shows them back (8 ms in the run recorded).
   typed at the same console then opens 924 and gets `EMFILE`. Both are in
   `tools/regress_native.sh`. An ordinary person has no console to type at today, so that
   case cannot be run.
+
+Run on 754ed8a (2026-12-19, ports 5900), after rebuilding everything that links the C
+library: the xtask unit tests (`cargo test -p xtask --no-fail-fast`: 16 groups ok, none
+failed), `tools/regress_native.sh` (all 8 parts, with the removed-while-open step and
+the two console commands in its open-files part), `python-check`, `python-check-sqlite`
+and `tools/test_app_install.py` (PASS). The pool's own tests (`cargo test -p
+prism-casfs`) passed before the commit. Not run on this head: `regress_linux.sh`,
+`test_pkg_faults.py`, the other Python checks, node-areas.
 
 ### Results (each run once in QEMU, ports 5900)
 
