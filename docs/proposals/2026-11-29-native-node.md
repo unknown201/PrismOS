@@ -4008,6 +4008,155 @@ checked. `run c-sh-check` covers wordexp's ordinary cases.
 Not run again after the commit that follows ed895b9: `tools/regress_linux.sh` (programs
 under linuxd do not link the C library that changed).
 
+## CPython 3.15.3, natively (2026-12-19, branch `native-apps`)
+
+No kernel change. Nothing goes through linuxd. Source row in the table of fetched sources.
+
+### How it is built
+
+CPython's own build is `configure` and `make`. Neither runs on the build PC: the PC's
+permission check refused the configure script, and it refused a CPython for Windows
+built from the same source as a build helper. `tools/build_python.py` does their work
+with the SDK's compiler alone:
+
+- **`pyconfig.h` by probes.** The 693 settings of `pyconfig.h.in` are answered by
+  compile and link probes with the SDK (453 of them), by sizes the compiler writes into
+  an assembly file, and by a table of fixed answers with the reason for each
+  (`FIXED` in the script). Which headers, functions and members to ask about is read out
+  of `configure.ac` as lists; nothing of it is executed. 439 settings end up defined.
+- **Object lists** come out of `Makefile.pre.in`, the modules out of
+  `Modules/Setup.bootstrap.in` and `Setup.stdlib.in`. All 79 modules are built in: a
+  PrismOS program is static, so there are no shared extension modules (and no `_ctypes`).
+- **zlib, SQLite and OpenSSL** are the ones in Node's source tree as Node's build for
+  PrismOS compiled them (headers from the source, libraries from Node's build folder;
+  OpenSSL there needs zstd and brotli beside it). Nothing more was downloaded.
+- **Frozen modules.** Python's start-up code must be compiled to bytecode by the same
+  interpreter version, and the source ships without it. CPython's helper for that
+  (`Programs/_freeze_module.c`, the interpreter core) is built as a PrismOS program
+  with the 25 sources compiled in (`ports/python/freeze_all.c`), run once in QEMU, and
+  its one output file fetched through the admin interface (`tools/python_freeze.py`,
+  on `tools/node_snapshot.py`'s boot-run-fetch, now a function).
+- **The program** is `python` (35 MiB, static). Its library is its app folder:
+  `/app/lib/python3.15` (641 files, 14 MiB, read-only). `ports/python/main.c` sets
+  `sys.executable` to `/bin/python`. What a Python program starts by that name is the manifest
+  `bin-python`: the same binary with no library of its own, so it gets its caller's app
+  folder, and every inheritable right listed, so it holds what its caller holds.
+
+Not built: `_ctypes`, `_bz2`, `_lzma`, `_zstd`, `_dbm`, `_gdbm`, `readline`, `_curses`,
+`_uuid`, `_tkinter` (no library for them here), the test extension modules, and
+`_remote_debugging`. Settings left off on purpose: `pthread_getattr_np` (musl finds the
+first thread's stack with `mremap`, which the C library does not have; the answer would
+be a few pages and Python would refuse to recurse), perf maps, Linux calls by number.
+
+### What the C library lacked
+
+- `clock_nanosleep` with `TIMER_ABSTIME` (how `time.sleep` sleeps): added.
+- `mremap` (call 25) and `prctl` (call 157) are asked at start and answer ENOSYS; Python
+  goes on without them.
+- **`execve` left the old program's store files open for good.** procd ends a process
+  the moment it accepts its exec, and the store closes a file only when asked. So each
+  fork and exec cost the person one of the store's 256 open files for every store file
+  the child had open at the exec (its output sent to a file, say), until no program of
+  that person could open one: CPython's test runner could start no worker after some
+  120. `execve` now closes the process's store files before it asks procd, and opens
+  them again where they were if procd refuses (`Files::park` and `unpark`). The new
+  program opens its files itself, by node, as before. `posix_spawn` never had the
+  fault: there the parent lives on and closes its own. Shells had it for every
+  `cmd > file`. Measured with a counter read through a temporary change (not kept):
+  10 rounds of a child writing to a file left 10 open before, 0 after.
+  `run python-check-handles` repeats the patterns a few hundred times. Before the fix the
+  suite stopped after 120 of 561 files; after it, it runs to its end.
+- **A forked child whose parent holds a file another process has removed** ended at
+  start ("an inherited file could not be opened"); it now starts without that
+  descriptor, which is dead in the parent too.
+
+- **A signal sent to a program while it became another with `execve` was lost.** procd
+  keeps the signals a process was sent and had not taken for the program that takes its
+  place, but woke nobody, and the new program asked only when woken. A SIGTERM sent to
+  `sh -c 'sleep 100'` right after its start was lost 5 times in 84 (the shell becomes
+  `sleep`). Two causes, both in the C library. The thread that listens to procd now asks
+  once when it starts. And a signal the old program took just as procd accepted its exec
+  went with it (2 in 84 after the first fix): taking signals and asking for an exec now
+  exclude each other (`TAKING`), so a signal is acted on before the exec or stays at
+  procd for the new program. 0 in 84 in three runs since (`run python-check-signals`).
+  Found by Node's `test-child-process-exec-abortcontroller-promisified`, which had
+  passed by luck. Not carried still: a signal the old program took and kept for a
+  handler of its own (POSIX keeps it pending across exec).
+
+### Open: a killed program's files stay open at the store
+
+`kill -9` (procd ends the process) closes nothing: what the program had open stays
+counted at the store until the machine restarts, 2 to 3 files a kill in the check.
+The same holds for a program the kernel ends. Sockets have the same fault at netd in
+principle (noted in `end()` of `user/prism-posix/src/lib.rs`). A fix belongs in the
+store and procd, not in the C library: the store must know which process a handle
+belongs to, and procd must tell it when one is gone (or the store must hold a
+capability whose end it can see). Not started; it changes two system services and
+is to be agreed first. It matters for PostgreSQL's `kill -9` test: a backend holds
+dozens of files.
+
+
+### Results (each run once in QEMU, ports 5900)
+
+| check | result |
+|---|---|
+| `run python-check` (arithmetic, json, math, hashes, struct, decimal, re, files, threads, sleep, recursion 500 deep) | OK; `3.15.3 linux cpython` |
+| `run python-check-sqlite` | OK; SQLite 3.54.1; 20,000 rows inserted in 17 to 22 ms, an indexed count in 0.5 ms; FTS5 works |
+| `run python-check-tls` | OK; OpenSSL 3.5.9; a TLS 1.3 echo over loopback with a test certificate; an untrusted certificate is refused; `hashlib` on OpenSSL |
+| `run python-check-web` (`http.server` in a thread, 2,000 requests on one connection) | OK; 6,650 to 6,750 requests a second with a reply sent as one write. With `http.server`'s default (header and body as two small writes, the second waiting on the first's acknowledgement) it was 93 a second |
+| `run python-check-install` (pip from the wheel CPython ships, a pure-Python wheel from a local folder) | OK; pip 26.3 exits 0, and a fresh interpreter started with `sys.executable` imports the installed package |
+| `run python-check-handles` (open files at the store over a few hundred children) | OK |
+| `run python-check-signals` (SIGTERM to 84 children right after their start) | OK, none lost, four runs |
+| CPython's own test suite (`run python-tests`: `python -m test -j4 --timeout 120`) | ran to its end in 17 min on 4 CPUs: 552 of 561 test files run, 40,239 tests; **315 files pass, 106 fail, 130 skipped** (45 by the tests' own conditions, the free-threading and gdb sets among them, 9 for resources not allowed); 343 failed tests. Details below |
+
+What ran on the last state of the C library (the commit of this section): the full
+rebuild with Node relinked, `run c-sh-check`, `run python-check`, `-handles`,
+`-signals`, and `tools/regress_native.sh` (all seven parts pass). One state earlier
+(before the second signal fix): the other four Python checks and Node's
+child-process group, 110 ok, 5 FAIL, 2 TIMEOUT, 5 skip (`bad-stdio` fails in two runs
+of four, unexplained); `posix-serve` failed once in that chain ("answered, but only
+after dying and being started again"; the log was overwritten) and passed three times
+alone and once more in the last chain. Two states earlier (before both signal fixes):
+the xtask unit tests and the whole test suite. Not run: `tools/regress_linux.sh`
+(nothing under linuxd links this C library), Node's snapshot build through the
+reworked `tools/node_snapshot.py` (its `fetch` ran for CPython only).
+
+### The test suite's failures
+
+Run once, on the build before the signal fix above, with nothing left out
+(`run python-tests`, results in the serial log). 28 worker processes ended on a signal
+in tests that provoke it (13 SIGSEGV, as `test_faulthandler` and `test_capi` do on
+purpose); one worker was killed for its time (`test_lazy_import`). The 106 failing
+files were not read one by one. Their groups, by name and by what the log shows:
+
+- **asyncio, concurrent.futures, multiprocessing preload** (20 files): pools of
+  processes and their pipes, semaphores and passed descriptors; subprocess transports.
+- **Network servers and clients** (`test_socket`, `test_ssl`, `test_httplib`,
+  `test_httpservers`, `test_ftplib`, `test_imaplib`, `test_poplib`, `test_smtplib`,
+  `test_xmlrpc`, `test_docxmlrpc`, `test_wsgiref`, `test_urllib2_localnet`,
+  `test_robotparser`, `test_logging`): not read; the ssl and HTTP checks above pass.
+- **Terminals** (`test_pty`, `test_openpty`, `test_termios`, `test_tty`, `test_ioctl`,
+  `test_pyrepl`, `test_repl`, `test_pdb`): there are no pseudo-terminals.
+- **Files and the process's surroundings** (`test_os`, `test_posix`, `test_shutil`,
+  `test_pathlib`, `test_tempfile`, `test_stat`, `test_glob`, `test_tarfile`,
+  `test_zipfile`, `test_mailbox`, `test_fcntl`, `test_mmap`, `test_resource`,
+  `test_pwd`, `test_signal`, `test_subprocess`, `test_time`, `test_locale`,
+  `test_strptime`): users and groups, links, device files, limits, locales, time zones.
+- **How this build is laid out** (`test_getpath`, `test_site`, `test_sysconfig`,
+  `test_venv`, `test_build_details`, `test_cmd_line`, `test_cmd_line_script`,
+  `test_zipapp`, `test_capi`): no build tree, no shared
+  library, a read-only library folder, test extension modules not built.
+
+Calls the suite asked for that the C library does not have (each answered ENOSYS, by
+musl's name): `mremap` (1,515 times, musl's `realloc` of large blocks and thread
+stacks; it falls back to allocate and copy), `prctl` (172), `copy_file_range`,
+`linkat`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setuid`, `setgid`,
+`getresgid`, `mknod`, `fchmodat2`, `faccessat2`, `times`, `execveat`, `waitid`,
+`fchdir`, `truncate`, `memfd_create`, `splice`, `clock_settime`,
+`sched_setaffinity`, `sethostname`, `chroot`, `getpriority`. `waitid`, `truncate`,
+`fchdir`, `times`, `linkat` and `faccessat2` are ordinary calls a program may expect;
+they are the next to add.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

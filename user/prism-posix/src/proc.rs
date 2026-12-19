@@ -28,7 +28,7 @@ use spin::{Mutex, Once};
 use crate::fs::{Desc, Files, Kind};
 use crate::local::{Obj, Pipe, Shared, Wake};
 use crate::net::Sock;
-use crate::{EINVAL, EIO, ENOMEM, ENOSYS, R, bytes, bytes_mut, cstr, with};
+use crate::{EINVAL, EIO, ENOENT, ENOMEM, ENOSYS, R, bytes, bytes_mut, cstr, with};
 
 const E2BIG: i64 = 7;
 const ECHILD: i64 = 10;
@@ -170,14 +170,28 @@ static CHILDREN: Wake = Wake::new();
 /// The shared pipes this process holds.
 static SHARED: Mutex<Vec<Weak<Pipe>>> = Mutex::new(Vec::new());
 
+/// Held while this process takes the signals procd has for it and acts on them, and by
+/// `execve` while it asks procd. A signal taken here just before procd accepted the exec
+/// went with this process, neither acted on nor left for the program that takes its place
+/// (2 of 84 with no pause between a shell's start and its SIGTERM, after the fix below).
+/// With the lock a signal is either acted on before the exec is asked for, or stays at
+/// procd for the new program.
+static TAKING: Mutex<()> = Mutex::new(());
+
 extern "C" fn link_thread(_arg: u64) -> ! {
+    // A program that took another's place (`execve`) has the signals that one was sent
+    // and had not taken: procd keeps them for it and wakes nobody, so they are asked for
+    // once at the start (a SIGTERM sent to a shell while it became its command was lost:
+    // one in six with no pause between start and signal, 2026-12-19).
+    let mut bits = link::NTF_SIGNAL;
     loop {
-        let bits = ipc::wait(slots::LINK_NTF).unwrap_or(0);
         if bits & link::NTF_CHILD != 0 {
             CHILDREN.notify();
             crate::signal::send_process(crate::signal::SIGCHLD);
         }
         if bits & link::NTF_SIGNAL != 0 {
+            // (Not while `execve` asks procd: see `TAKING`.)
+            let _taking = TAKING.lock();
             let mut signals = ask(ipc::Message::new(link::SIGNALS)).map_or(0, |r| r.word(0));
             while signals != 0 {
                 crate::signal::from_outside(signals.trailing_zeros() + 1);
@@ -190,17 +204,17 @@ extern "C" fn link_thread(_arg: u64) -> ! {
         if bits & link::NTF_UNIX != 0 {
             crate::unix::poke();
         }
-        if bits & link::NTF_PIPE == 0 {
-            continue;
+        if bits & link::NTF_PIPE != 0 {
+            let pipes: Vec<Arc<Pipe>> = {
+                let mut shared = SHARED.lock();
+                shared.retain(|p| p.strong_count() != 0);
+                shared.iter().filter_map(Weak::upgrade).collect()
+            };
+            for p in pipes {
+                p.poke();
+            }
         }
-        let pipes: Vec<Arc<Pipe>> = {
-            let mut shared = SHARED.lock();
-            shared.retain(|p| p.strong_count() != 0);
-            shared.iter().filter_map(Weak::upgrade).collect()
-        };
-        for p in pipes {
-            p.poke();
-        }
+        bits = ipc::wait(slots::LINK_NTF).unwrap_or(0);
     }
 }
 
@@ -740,6 +754,11 @@ fn parse(block: &'static [u8]) -> Parsed {
             // The parent's open file, opened again here by its node.
             None if kind == FD_FILE => match Files::open_node(a as u64 | (b as u64) << 32, flags as i64, c as u64 | (e as u64) << 32) {
                 Ok(d) => Some(d),
+                // A forked child has every descriptor of its parent's, also one whose file
+                // another process has removed since (the name and the node are gone at
+                // once then; only the remover keeps a removed file while it is open). The
+                // parent's descriptor is dead too: the child is without it, not ended.
+                Err(errno) if old.is_some() && errno == ENOENT => None,
                 Err(errno) => fail("an inherited file could not be opened", errno),
             },
             // The parent's socket, if procd says this process holds what was offered.
@@ -1004,13 +1023,21 @@ pub unsafe fn exec(path: i64, argv: i64, envp: i64) -> R {
     }
     let frame = block_frame(&handed, &fds, nfd, [0, argv.len() as u32, envp.len() as u32], 0, &rest.0)?;
     offer(&sockets);
+    // Nothing of this process runs once procd accepts: its store files are closed now
+    // (before the request is written: a call to the store uses the same message buffer).
+    let taking = TAKING.lock();
+    let parked = with(|st| st.files.park());
     let mut m = ipc::Message::new(link::EXEC).word(handed.len() as u64);
     for (id, ends) in &handed {
         m = m.word(id | ends << 32);
     }
     let r = ask(m.bytes(program.as_bytes()).cap(frame).cap(slots::ARG0));
     let _ = cap::delete(frame);
-    r?;
+    if let Err(errno) = r {
+        drop(taking);
+        with(|st| st.files.unpark(parked));
+        return Err(errno);
+    }
     // procd ends this process; nothing of it runs on.
     loop {
         prism_rt::sys::yield_now();

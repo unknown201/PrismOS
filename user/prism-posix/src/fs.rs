@@ -797,6 +797,46 @@ impl Files {
         self.release(desc)
     }
 
+    /// Before `execve`: every store file open here is closed at the store. procd ends this
+    /// process the moment it accepts the exec, with no word to the store, and what was
+    /// still open then stayed open for good, counted against the person's 256 open files
+    /// (a test runner that starts its workers with fork and exec could start none after
+    /// some 120 of them: CPython's own, 2026-12-19). The program that takes this one's
+    /// place opens its files itself, by node. A file unlinked here while open keeps its
+    /// node: the new program may hold it.
+    pub(crate) fn park(&mut self) -> Vec<Arc<Mutex<Desc>>> {
+        let mut parked: Vec<Arc<Mutex<Desc>>> = Vec::new();
+        for (desc, _) in self.fds.iter().flatten() {
+            if parked.iter().any(|p| Arc::ptr_eq(p, desc)) {
+                continue;
+            }
+            if let Some(d) = desc.try_lock()
+                && let Kind::File { handle, .. } = &d.kind
+            {
+                let _ = store().close(*handle);
+                drop(d);
+                parked.push(desc.clone());
+            }
+        }
+        parked
+    }
+
+    /// The exec was refused: the files `park` closed are open again where they were.
+    /// (One that cannot be opened again, its node removed meanwhile, keeps its dead
+    /// handle: reads and writes of it fail.)
+    pub(crate) fn unpark(&mut self, parked: Vec<Arc<Mutex<Desc>>>) {
+        for desc in parked {
+            if let Some(mut d) = desc.try_lock() {
+                let how = if d.flags & O_ACCMODE != 0 { s::OPEN_WRITE } else { 0 };
+                if let Kind::File { handle, id, .. } = &mut d.kind
+                    && let Ok((again, _)) = store().open(*id, how)
+                {
+                    *handle = again;
+                }
+            }
+        }
+    }
+
     /// One holder less of an open file: its last (a descriptor, or a shared mapping of
     /// it) closes it in the store (a socket: at netd).
     pub(crate) fn release(&mut self, desc: Arc<Mutex<Desc>>) -> R {

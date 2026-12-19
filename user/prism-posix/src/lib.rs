@@ -581,6 +581,30 @@ fn put_timespec(at: i64, (sec, nsec): (i64, i64)) -> R {
 }
 
 /// Sleep for a `struct timespec`'s time.
+/// `clock_nanosleep(clock, TIMER_ABSTIME, until, _)`: sleep until `clock` shows `until`; at
+/// once if it does already. A signal ends it with EINTR and nothing is written back (the
+/// caller asks again with the same time).
+fn sleep_until(id: i64, ts: i64) -> R {
+    if !matches!(id, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        return Err(EINVAL);
+    }
+    // SAFETY: the C library's `struct timespec`.
+    let t = unsafe { bytes(ts, 16)? };
+    let (sec, nsec) = (i64::from_le_bytes(t[..8].try_into().unwrap()), i64::from_le_bytes(t[8..].try_into().unwrap()));
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(EINVAL);
+    }
+    let (now_sec, now_nsec) = clock(id)?;
+    let left = (sec as i128 - now_sec as i128) * 1_000_000_000 + (nsec as i128 - now_nsec as i128);
+    if left <= 0 {
+        return Ok(0);
+    }
+    match thread::sleep_us_or_signal((left as u128).div_ceil(1000).min(u64::MAX as u128) as u64) {
+        Ok(()) => Ok(0),
+        Err(_) => Err(signal::EINTR),
+    }
+}
+
 fn sleep(ts: i64, rem: i64) -> R {
     // SAFETY: the C library's `struct timespec`.
     let t = unsafe { bytes(ts, 16)? };
@@ -775,6 +799,8 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::NANOSLEEP => sleep(a, b),
         // Relative sleeps on the clocks we have; an absolute deadline is not done yet.
         nr::CLOCK_NANOSLEEP if b == 0 && clock(a).is_ok() => sleep(c, d),
+        // TIMER_ABSTIME: until the clock shows that time (CPython's `time.sleep` asks this way).
+        nr::CLOCK_NANOSLEEP if b == 1 => sleep_until(a, c),
         nr::CLOCK_NANOSLEEP => Err(EINVAL),
         nr::CLOCK_GETTIME => clock(a).and_then(|t| put_timespec(b, t)),
         nr::CLOCK_GETRES => clock(a).and_then(|_| if b == 0 { Ok(0) } else { put_timespec(b, (0, 1000)) }),

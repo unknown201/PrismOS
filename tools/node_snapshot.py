@@ -38,8 +38,10 @@ FLAGS = ('--turbo_instruction_scheduling --turbo-always-optimize-spills --target
          '--embedded_variant Default --embedded_src /var/embedded.S --concurrent-builtin-generation --concurrent-turbofan-max-threads=0 --no-native-code-counters')
 
 
-def main():
-    varsfile = OUT / f'ovmf-vars-node-snapshot-{gate.PORTS}.fd'
+def fetch(line, done, names, what, seconds=1500, least=100_000, tag='node-snapshot'):
+    """Boot the test VM, run `line` at its console until `done` shows, and return the
+    files `names` (paths in the store) as an admin reads them behind the gate."""
+    varsfile = OUT / ('ovmf-vars-' + tag + f'-{gate.PORTS}.fd')
     shutil.copyfile(gate.QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
     args = [str(gate.QEMU), '-machine', 'q35', '-m', '4096', '-smp', '2', *(['-accel', 'whpx'] if gate.ACCEL == 'whpx' else ['-cpu', 'Nehalem']),
             '-drive', f'if=pflash,format=raw,readonly=on,file={gate.QEMU.parent / "share/edk2-x86_64-code.fd"}',
@@ -51,8 +53,8 @@ def main():
             '-qmp', f'tcp:127.0.0.1:{gate.QMP},server=on,wait=off', '-display', 'none', '-no-reboot',
             '-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "service-probe/boot.fat"}',
             '-device', 'ide-hd,drive=probe-boot,bootindex=0']
-    log = open(OUT / 'node-snapshot-serial.log', 'wb')
-    errors = open(OUT / 'node-snapshot-qemu.log', 'wb')
+    log = open(OUT / f'{tag}-serial.log', 'wb')
+    errors = open(OUT / f'{tag}-qemu.log', 'wb')
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     serial = None
     try:
@@ -83,12 +85,10 @@ def main():
         boot += pump(5)
         assert 'prism>' in boot, boot[-3000:]
         started = time.monotonic()
-        node = '--node' in sys.argv[1:]
-        line = 'run node_mksnapshot /var/node_snapshot.cc' if node else 'run mksnapshot ' + ('--jitless ' if '--jitless' in sys.argv[1:] else '') + FLAGS
-        ran = command(line, 1500, b'mksnapshot exited')
-        if 'mksnapshot exited' not in ran or 'ends by' in ran or 'Fatal error' in ran or 'page fault' in ran:
-            sys.exit('node_snapshot: mksnapshot did not run to its end:\n' + ran[-3000:])
-        print(f'node_snapshot: mksnapshot ran to its end in {time.monotonic() - started:.0f} s', flush=True)
+        ran = command(line, seconds, done.encode())
+        if done not in ran or 'ends by' in ran or 'Fatal error' in ran or 'page fault' in ran:
+            sys.exit(f'{what}: did not run to its end:\n' + ran[-3000:])
+        print(f'{what}: ran to its end in {time.monotonic() - started:.0f} s', flush=True)
 
         command('cluster name gateway.test')
         command('cluster local', 4)
@@ -125,14 +125,13 @@ def main():
         assert status == 200, (status, ca)
         context = ssl.create_default_context(cadata=ca.decode())
         cookie = gate.sign_in(request, invite)
-        gen = OUT / 'node-work/out/Release/gen' if node else GEN
-        gen.mkdir(parents=True, exist_ok=True)
-        for name in (('node_snapshot.cc',) if node else ('snapshot.cc', 'embedded.S')):
-            status, _, data = request(gate.ADMIN, '/file?path=' + quote(f'/var/{name}'), 'GET', b'', cookie)
-            if status != 200 or len(data) < 100_000:
-                sys.exit(f'node_snapshot: GET /var/{name}: status {status}, {len(data)} bytes: {data[:200]!r}')
-            (gen / name).write_bytes(data)
-            print(f'node_snapshot: {name}: {len(data)} bytes in {gen}', flush=True)
+        got = {}
+        for name in names:
+            status, _, data = request(gate.ADMIN, '/file?path=' + quote(name), 'GET', b'', cookie)
+            if status != 200 or len(data) < least:
+                sys.exit(f'{what}: GET {name}: status {status}, {len(data)} bytes: {data[:200]!r}')
+            got[name] = data
+        return got
     finally:
         if serial:
             serial.close()
@@ -144,6 +143,18 @@ def main():
             process.wait()
         log.close()
         errors.close()
+
+
+def main():
+    node = '--node' in sys.argv[1:]
+    line = 'run node_mksnapshot /var/node_snapshot.cc' if node else 'run mksnapshot ' + ('--jitless ' if '--jitless' in sys.argv[1:] else '') + FLAGS
+    names = ('node_snapshot.cc',) if node else ('snapshot.cc', 'embedded.S')
+    got = fetch(line, 'mksnapshot exited', [f'/var/{n}' for n in names], 'node_snapshot: mksnapshot')
+    gen = OUT / 'node-work/out/Release/gen' if node else GEN
+    gen.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (gen / name).write_bytes(got[f'/var/{name}'])
+        print(f'node_snapshot: {name}: {len(got[f"/var/{name}"])} bytes in {gen}', flush=True)
 
 
 if __name__ == '__main__':
