@@ -4246,6 +4246,24 @@ files and its own fork). A file unlinked while open is removed when the process 
 unlinked it closes its last descriptor of it, also if a child still holds the handle
 (as before this change).
 
+Found with it, from 6c3c6c8: the lock the library's own thread holds while it asks
+procd for signals was not among those a forked child releases. A fork at that moment
+left it held in the child, whose `execve` then waited for ever. CPython's handles
+check hung on it at its first child; a C program that forks in its first moment hit
+it every time. The child releases it now; `c-held-check` starts with twenty such
+forks and execs.
+
+Run (2026-12-19, ports 5900). On b9b10b8 after everything that links the C library
+was rebuilt: xtask unit tests (15 ok), `tools/test_pkg_faults.py` PASS,
+`tools/regress_linux.sh`: 11 of 13 parts pass, `stress` fails at `framepipe` (a
+wake-up waited 383 ms, limit 200) and `node-bun` in its two bun cases, both as before
+this work. On 0dc17b2, the head, after the same rebuild: `tools/regress_native.sh` all
+eight parts, `run c-sh-check`, the seven Python checks (handles with its 300 kill
+rounds, signals 0 of 84 lost), `run node-areas`, `tools/test_app_install.py` PASS.
+Not run on the head: the unit tests, `test_pkg_faults.py` and `regress_linux.sh` (no
+Linux program links the C library that changed between the two); Node's snapshot
+build and test groups, libc-test and CPython's test suite on neither.
+
 Two things in the test tools, same day:
 
 - `tools/test_app_install.py` read a console line as soon as its start had arrived and
