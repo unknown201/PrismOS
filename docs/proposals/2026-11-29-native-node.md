@@ -4083,18 +4083,61 @@ be a few pages and Python would refuse to recurse), perf maps, Linux calls by nu
   passed by luck. Not carried still: a signal the old program took and kept for a
   handler of its own (POSIX keeps it pending across exec).
 
-### Open: a killed program's files stay open at the store
+### What an ended program held at the store is released (2026-12-19)
 
-`kill -9` (procd ends the process) closes nothing: what the program had open stays
-counted at the store until the machine restarts, 2 to 3 files a kill in the check.
-The same holds for a program the kernel ends. Sockets have the same fault at netd in
-principle (noted in `end()` of `user/prism-posix/src/lib.rs`). A fix belongs in the
-store and procd, not in the C library: the store must know which process a handle
-belongs to, and procd must tell it when one is gone (or the store must hold a
-capability whose end it can see). Not started; it changes two system services and
-is to be agreed first. It matters for PostgreSQL's `kill -9` test: a backend holds
-dozens of files.
+Before: `kill -9` (procd ends the process), a fault the kernel ends a process for, and
+a workload's stop closed nothing. What the program had open stayed counted at the store
+until the machine restarted, 2 to 3 files a kill in the first check.
 
+Now, in the shape netd has had since round six (`net::HOLDER_GONE`):
+
+- **The opener names itself.** `store::OPEN` and `store::WATCH` carry the opening
+  process's kernel pid (`prism_store`'s `holder()`, so every client of the store does
+  it: the C library, native services, linuxd and its instances). A process asks the
+  kernel for its own pid with a call that was there (`ProcGetInfo`); it is asked each
+  time and kept nowhere, since a forked child has its parent's memory. A program without
+  a link to procd is covered too, which the id procd gives would not have done.
+- **procd reports every end.** `store_gone` beside each `links::gone`: a process that
+  exited, was killed, went with its workload, or became another program
+  (`store::HOLDER_GONE`, accepted from the system principal only).
+- **casd closes.** Each handle of that process closes as `CLOSE` does (a written file's
+  close is a durability point all the same; a file removed while open goes with its
+  last handle); its watches end.
+- **Locks** were procd's already and went with the process (`procd/src/locks.rs`).
+- **fork**: the child opens its parent's files itself, by node, under its own pid.
+  **exec**: the new program opens them under its pid; the old one's are closed by the
+  library before the exec (above) and, should that not have happened, by this.
+  **A descriptor passed over a socket** (`SCM_RIGHTS`) is a node id on its way and a
+  new open by the receiver, under the receiver's pid; nothing is held in flight.
+- A process naming another's pid only gets its own handles closed when that one ends.
+
+No kernel change. Not covered: a Linux program under the node-wide linuxd (linuxd holds
+its files and closes them itself, as before).
+
+`run c-held-check` (in `tools/regress_native.sh`): a child with 50 files, an `fcntl`
+lock and an `flock` lock is killed with SIGKILL; the parent counts what it may still
+open (256 less what is held): all 52 are back 63 to 79 ms after the kill, and the
+parent takes both locks. Then 300 children are forked and killed, at once, a little
+later, while waiting, and 75 of them as they become `sleep`: nothing stays open, 5 ms
+after the last. With procd's report switched off the same check fails (52 held after
+the first kill, none free after the rounds).
+
+Run on 55ccc4f after a full rebuild (2026-12-19, ports 5900), each once unless said:
+V8's snapshot and Node's own made through `tools/node_snapshot.py` (both fetched, Node
+relinked with them); xtask unit tests pass; `tools/regress_native.sh` all eight parts
+pass (`c-held-check` among them); `run c-sh-check`; the seven Python checks;
+`run node-areas` (11 areas ok); `tools/test_pkg_faults.py` PASS;
+`tools/test_app_install.py` failed once where it read a console line before the line
+was whole, and passed when run again. `tools/regress_linux.sh` in full: 10 of 12 parts
+pass. `node-bun` fails in its two bun cases as before. `stress` stopped at `mixed`
+(wake-ups waited too long, the known S2 case); run again in groups every case passes
+except `exitbusy`, which failed before this work too. Not run again: Node's test
+groups, libc-test, CPython's test suite.
+
+The limit stays 256 open files a person. It should become a limit per workload, with
+a larger one per person above it: one person's workloads now starve each other at 256
+(the test suite's four workers and their children came close without any leak), and a
+PostgreSQL with a few dozen backends will need more than 256 by itself.
 
 ### Results (each run once in QEMU, ports 5900)
 
@@ -4153,9 +4196,11 @@ stacks; it falls back to allocate and copy), `prctl` (172), `copy_file_range`,
 `linkat`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setuid`, `setgid`,
 `getresgid`, `mknod`, `fchmodat2`, `faccessat2`, `times`, `execveat`, `waitid`,
 `fchdir`, `truncate`, `memfd_create`, `splice`, `clock_settime`,
-`sched_setaffinity`, `sethostname`, `chroot`, `getpriority`. `waitid`, `truncate`,
-`fchdir`, `times`, `linkat` and `faccessat2` are ordinary calls a program may expect;
-they are the next to add.
+`sched_setaffinity`, `sethostname`, `chroot`, `getpriority`. The six ordinary ones
+were added afterwards and are checked by `run c-held-check`: `waitid` (a child that
+ended; no WNOWAIT, no pidfd), `truncate`, `fchdir`, `times` (the process's own time;
+its children's read 0), `linkat`, `faccessat2` (AT_EACCESS; not the link itself).
+The suite was not run again after them.
 
 ## Where the work stands (2026-11-30, third session)
 
