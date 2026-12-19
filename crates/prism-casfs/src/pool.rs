@@ -738,8 +738,16 @@ impl Pool {
                 let t: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
                 self.create_with(id, owner, &t, chunk_avg).map(|_| ())
             }
-            Op::Write { node, off, data } => self.write_node(node, off, &data),
-            Op::Truncate { node, size } => self.truncate_node(node, size),
+            // (A write to a node that was removed while open, and is gone by now: nothing
+            // to do again.)
+            Op::Write { node, off, data } => match self.write_node(node, off, &data) {
+                Err(Error::NotFound) => Ok(()),
+                r => r,
+            },
+            Op::Truncate { node, size } => match self.truncate_node(node, size) {
+                Err(Error::NotFound) => Ok(()),
+                r => r,
+            },
             Op::Tag { node, tag } => self.tag(node, &tag),
             Op::Untag { node, tag } => self.untag(node, &tag),
             Op::SetAttr { node, key, value } => self.set_attr(node, &key, &value),
@@ -1504,7 +1512,9 @@ impl Pool {
 
     fn dirty_for(&mut self, node: u64) -> Result<&mut Dirty> {
         if !self.dirty.contains_key(&node) {
-            let n = self.live_node(node)?;
+            // (Also a node removed while open: its handles write it until the last
+            // closes. By its id alone it is not there: `write_at`, `truncate_at`.)
+            let n = self.get_node(node)?;
             let size = if n.object == 0 { 0 } else { self.get_obj(n.object)?.size };
             self.dirty.insert(node, Dirty {
                 base: n.object,
@@ -2082,6 +2092,11 @@ impl Pool {
 
     fn handle(&self, h: Handle) -> Result<&Open> {
         self.handles.get(&h.0).ok_or(Error::BadHandle)
+    }
+
+    /// Is a handle open on node `id`?
+    pub fn is_open(&self, id: u64) -> bool {
+        self.open_count.get(&id).copied().unwrap_or(0) > 0
     }
 
     pub fn node_of(&self, h: Handle) -> Result<u64> {

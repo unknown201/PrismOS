@@ -153,6 +153,9 @@ pub struct Access {
     /// (`store::SHARE` is sent as the child starts): (handle, process). The word, when it
     /// comes, is then not taken. Gone with the handle or the process.
     early: Vec<(u64, u64)>,
+    /// Nodes removed while open: they are their owner's, counted, until the last handle
+    /// closes (then the pool removes them).
+    pub removed_open: alloc::collections::BTreeSet<u64>,
     /// The position of a handle that several descriptors share (`store::POS`).
     positions: BTreeMap<u64, u64>,
     /// Open handles per principal (what `handles` holds, counted).
@@ -468,10 +471,19 @@ impl Access {
     }
 
     /// May the caller open one more file? `EMFILE`: its workload has its limit open;
-    /// `ENFILE`: its person has, over every workload. The machine and admins have none.
+    /// `ENFILE`: its person has, over every workload. The machine and admins have none,
+    /// but for the commands of a console session (a workload procd names by the session,
+    /// bit 63 set): the serial console and an admin's web terminal are the only consoles
+    /// there are, and what is typed there counts together like any other workload.
     pub fn may_open(&mut self, c: Caller, holder: u64) -> Result<(), u64> {
         if c.full() {
-            return Ok(());
+            return match self.procs.get(&holder) {
+                Some(&(id, owner)) if id >> 63 == 1 && owner == c.principal => match self.workloads.get(&id) {
+                    Some(w) if w.open >= w.limit => Err(s::EMFILE),
+                    _ => Ok(()),
+                },
+                _ => Ok(()),
+            };
         }
         if self.handles_of(c.principal) >= HANDLES_PER_PERSON {
             return Err(s::ENFILE);

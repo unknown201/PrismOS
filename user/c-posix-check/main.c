@@ -2143,6 +2143,71 @@ static void shared_files(void)
 	unlink("shared-pos");
 	unlink("passed-pos");
 	step("a descriptor passed over a socket is the sender's open file: its position, and open after the sender closed its own", sent >= 0 && st == 0 && !strcmp(text, "abx"), "sent %d, receiver %#x, the file \"%s\"", sent, st, text);
+	/* A file removed while open: its name goes at once; the file stays, to read and to
+	 * write, for whoever still has it open, whichever process removed it; its space is
+	 * given back when the last of them is gone, also when that one is killed. */
+	struct statvfs before, held, later;
+	statvfs(".", &before);
+	int down[2];
+	pipe(up);
+	pipe(down);
+	p = fork();
+	if (p == 0) {
+		static unsigned char block[65536];
+		unsigned x = 12345;
+		fd = open("gone-open", O_RDWR | O_CREAT | O_TRUNC, 0644);
+		write(fd, "HEAD", 4);
+		for (int i = 0; i < 128; i++) {
+			for (unsigned j = 0; j < sizeof block; j++) block[j] = (x = x * 1103515245 + 12345) >> 16;
+			write(fd, block, sizeof block);
+		}
+		c = fork();
+		if (c == 0) {
+			char go, head[4] = { 0 };
+			struct stat s;
+			close(down[1]);
+			read(down[0], &go, 1);   /* (its parent has removed the file and is gone) */
+			int ok = 1, part;
+#define PART(what, test) do { errno = 0; part = (test); if (!part) dprintf(2, "c-posix-check: removed while open: %s: %s\n", what, strerror(errno)); ok &= part; } while (0)
+			PART("fstat", fstat(fd, &s) == 0 && s.st_size == 4 + (8 << 20));
+			PART("read", pread(fd, head, 4, 0) == 4 && !memcmp(head, "HEAD", 4));
+			PART("write", pwrite(fd, "tail", 4, 4 + (8 << 20)) == 4);
+			PART("seek to the end", lseek(fd, 0, SEEK_END) == 8 + (8 << 20));
+			PART("read back", pread(fd, head, 4, 4 + (8 << 20)) == 4 && !memcmp(head, "tail", 4));
+			PART("truncate", ftruncate(fd, 4) == 0 && lseek(fd, 0, SEEK_END) == 4);
+#undef PART
+			write(up[1], ok ? "y" : "n", 1);
+			for (;;) pause();
+		}
+		int gone = unlink("gone-open");
+		write(up[1], &c, sizeof c);
+		_exit(gone != 0);
+	}
+	close(up[1]);
+	close(down[0]);
+	c = -1;
+	st = -1;
+	read(up[0], &c, sizeof c);
+	waitpid(p, &st, 0);
+	int named = access("gone-open", F_OK), named_errno = errno;
+	statvfs(".", &held);
+	said = 0;
+	write(down[1], "g", 1);
+	read(up[0], &said, 1);
+	long long room0 = (long long)before.f_bavail * before.f_bsize, room1 = (long long)held.f_bavail * held.f_bsize, room2 = 0;
+	step("a file removed by a process that then ended: the name is gone, a child that has it open reads and writes it", st == 0 && named == -1 && named_errno == ENOENT && said == 'y', "remover %#x, the name: %s, the child said %c", st, named ? strerror(named_errno) : "still there", said ? said : '-');
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	kill(c, SIGKILL);
+	took = -1;
+	for (int i = 0; i < 100 && took < 0; i++) {
+		statvfs(".", &later);
+		room2 = (long long)later.f_bavail * later.f_bsize;
+		if (room2 >= room0 - (256 << 10)) took = ms_since(&a);
+		else usleep(20000);
+	}
+	close(up[0]);
+	close(down[1]);
+	step("its 8 MiB count while the child has it open, and are given back when the child is killed", room0 - room1 >= (7 << 20) && took >= 0, "free: %lld KiB before, %lld KiB while open, %lld KiB %ld ms after the kill", room0 >> 10, room1 >> 10, room2 >> 10, took);
 	int end = free_files();
 	step("and nothing of that stays open", end == 1024 - BALLAST - HELD, "%d free of %d", end, 1024 - BALLAST - HELD);
 }
@@ -2302,6 +2367,25 @@ static void held(void)
 
 int main(int argc, char **argv)
 {
+	/* `c-held-console held-console-a`, then `c-held-console held-console-b`, typed at one
+	 * console: the commands of one console session are one workload at the store. The
+	 * first holds 100 files for a while; the second can open 1024 less those. */
+	if (argc > 1 && !strcmp(argv[1], "held-console-a")) {
+		int ok = 1;
+		for (int i = 0; i < BALLAST; i++) ok &= open("/tmp/held-console-probe", O_RDONLY | O_CREAT, 0644) >= 0;
+		printf("c-posix-check: held-console-a %s (holds %d files for 40 s%s%s)\n", ok ? "OK" : "FAILED", BALLAST, ok ? "" : ": ", ok ? "" : strerror(errno));
+		fflush(stdout);
+		sleep(40);
+		return !ok;
+	}
+	if (argc > 1 && !strcmp(argv[1], "held-console-b")) {
+		static int fds[990];
+		int n = 0;
+		while (n < 990 && (fds[n] = open("/tmp/held-console-probe", O_RDONLY | O_CREAT, 0644)) >= 0) n++;
+		int e = errno, expected = 1024 - BALLAST;
+		printf("c-posix-check: held-console-b %s (%d opened, then %s; %d expected while the first command holds %d)\n", n == expected && e == EMFILE ? "OK" : "FAILED", n, n < 990 ? strerror(e) : "no refusal", expected, BALLAST);
+		return !(n == expected && e == EMFILE);
+	}
 	if (argc > 1 && !strcmp(argv[1], "held-person")) {
 		person();
 		puts(failed ? "c-posix-check: held-person FAILED" : "c-posix-check: held-person OK");

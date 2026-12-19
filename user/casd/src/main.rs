@@ -841,6 +841,9 @@ impl Server<'_> {
     fn close(&mut self, handle: u64) -> R<Out> {
         self.acc.closed(handle);
         let node = self.pool.node_of(Handle(handle)).map_err(errno)?;
+        // A node removed while it was open goes with its last handle: its owner has the
+        // space back then.
+        let removed = self.acc.removed_open.contains(&node).then(|| (self.pool.owner(node).unwrap_or(0), self.pool.size(node).unwrap_or(0)));
         let (size, digest) = match self.pool.close(Handle(handle)).map_err(errno)? {
             Some(r) => {
                 stamp(self.pool, node);
@@ -852,6 +855,12 @@ impl Server<'_> {
                 Err(_) => (0, None),
             },
         };
+        if let Some((owner, bytes)) = removed
+            && !self.pool.is_open(node)
+        {
+            self.acc.removed_open.remove(&node);
+            self.acc.charge(owner, -(bytes as i64), -1);
+        }
         Ok(with_bytes(&[size, digest.is_some() as u64], digest.unwrap_or([0; 32]).to_vec()))
     }
 
@@ -1499,8 +1508,15 @@ impl Server<'_> {
                         hits.extend(self.watched(&alias));
                     }
                 }
+                // Open somewhere: the names go now, the content with the last handle, in
+                // whichever process that is (`close`); it counts as its owner's until then.
+                let open = self.pool.is_open(w[0]);
                 self.pool.delete(w[0]).map_err(errno)?;
-                self.acc.charge(owner, -(size as i64), -1);
+                if open {
+                    self.acc.removed_open.insert(w[0]);
+                } else {
+                    self.acc.charge(owner, -(size as i64), -1);
+                }
                 self.changed(hits, s::CHANGE_REMOVED, who.as_ref());
                 Ok(Out::default())
             }

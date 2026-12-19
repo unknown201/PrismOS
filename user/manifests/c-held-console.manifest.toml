@@ -1,0 +1,11 @@
+# c-posix-check's part on the commands of one console session being one workload at the
+# store: `c-held-console held-console-a &`-like (it stays 40 s), then
+# `c-held-console held-console-b` at the same console.
+[program]
+name = "c-held-console"
+kind = "command"
+services = ["store", "spawn"]
+
+[[component]]
+name = "c-held-console"
+binary = "c-posix-check"

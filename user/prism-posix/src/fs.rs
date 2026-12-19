@@ -290,9 +290,6 @@ impl TcpOptions {
 pub struct Files {
     fds: Vec<Option<(Arc<Mutex<Desc>>, bool)>>,
     cwd: String,
-    /// Nodes that were unlinked while open here: their names are gone, the nodes go when
-    /// their last descriptor closes (a temporary file is made, unlinked and then used).
-    doomed: Vec<u64>,
 }
 
 // --- Symbolic links ---------------------------------------------------------------------------
@@ -571,12 +568,12 @@ impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
         let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })), false));
-        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from(service_home().unwrap_or("/")), doomed: Vec::new() }
+        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from(service_home().unwrap_or("/")) }
     }
 
     /// No descriptors at all (a spawned program's table before its start block fills it).
     pub(crate) fn empty() -> Files {
-        Files { fds: Vec::new(), cwd: String::from("/"), doomed: Vec::new() }
+        Files { fds: Vec::new(), cwd: String::from("/") }
     }
 
     /// Every open descriptor: (number, what it is open on, close-on-exec).
@@ -770,12 +767,8 @@ impl Files {
             Entry::Node(id) => id,
         };
         st.alias_del(path).map_err(errno)?;
-        if self.is_open(id) {
-            if !self.doomed.contains(&id) {
-                self.doomed.push(id);
-            }
-            return Ok(0);
-        }
+        // (Open here or in any other process, it stays at the store until its last
+        // handle closes: the store keeps a removed node that is open.)
         delete_unnamed(id).map(|_| 0)
     }
 
@@ -827,12 +820,8 @@ impl Files {
         if let Ok(desc) = Arc::try_unwrap(desc) {
             match desc.into_inner().kind {
                 Kind::File { handle, id, .. } => {
+                    let _ = id;
                     store().close(handle).map_err(errno)?;
-                    // Unlinked while it was open, and this was its last descriptor.
-                    if self.doomed.contains(&id) && !self.is_open(id) {
-                        self.doomed.retain(|d| *d != id);
-                        let _ = delete_unnamed(id);
-                    }
                 }
                 Kind::Net(sock) => crate::net::close(sock),
                 Kind::Lib { at, len, frame, .. } => {
@@ -981,7 +970,7 @@ impl Files {
                 let st = store();
                 let off = match at {
                     Some(off) => off,
-                    None if append => st.stat(*id).map_err(errno)?.size,
+                    None if append => st.stat(s::HANDLE | *handle).map_err(errno)?.size,
                     None if *shared => st.pos(*handle, 2, data.len() as u64).map_err(errno)?,
                     None => *pos,
                 };
@@ -1008,7 +997,7 @@ impl Files {
                     0 => 0,
                     1 if *shared => store().pos(*handle, 0, 0).map_err(errno)? as i64,
                     1 => *pos as i64,
-                    2 => store().stat(*id).map_err(errno)?.size as i64,
+                    2 => store().stat(s::HANDLE | *handle).map_err(errno)?.size as i64,
                     _ => return Err(EINVAL),
                 };
                 let to = base.checked_add(offset).filter(|&v| v >= 0).ok_or(EINVAL)?;
@@ -1062,10 +1051,11 @@ impl Files {
             Kind::Lib { id, len, .. } => put_stat(at, 0x4c49_4200_0000_0000 | *id, S_IFREG | 0o555, *len, 0),
             Kind::App { len, ino, modified_ms, mode, .. } => put_stat(at, *ino, S_IFREG | *mode, *len, *modified_ms),
             // By its node (`#id`): the answer carries a time the program set, as a path's does.
-            Kind::File { id, .. } => match store().resolve(&alloc::format!("#{id}")) {
+            Kind::File { handle, id, .. } => match store().resolve(&alloc::format!("#{id}")) {
                 Ok(r) => put_stat(at, *id, file_mode(&r), r.size, r.modified),
+                // (No name any more, removed while open: what its handle says.)
                 Err(_) => {
-                    let st = store().stat(*id).map_err(errno)?;
+                    let st = store().stat(s::HANDLE | *handle).map_err(errno)?;
                     put_stat(at, *id, S_IFREG | 0o644, st.size, st.modified)
                 }
             },

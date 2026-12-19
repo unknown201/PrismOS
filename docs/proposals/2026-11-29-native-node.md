@@ -4284,6 +4284,50 @@ failed there on the full disk and passed when run again after it was cleared;
 `tools/test_pkg_faults.py`, the Python checks, Node's snapshot build and test groups,
 libc-test.
 
+### A file removed while it is open (2026-12-19)
+
+A file unlinked while open stays readable and writable until the last holder of a handle
+on it closes or ends, whichever process unlinked it; the name goes at once, the data and
+its space when the last holder is gone, also after a kill.
+
+Before, the C library kept a list per process of files it had unlinked while it had them
+open, and deleted each at its own last close. That list was one process's: a file the
+parent removed and a child still had open was deleted at the store when the parent
+closed or ended, and a process killed before its last close left the file there for good.
+
+Now the store does it, and the library's list is gone. The pool already kept a node
+deleted while open (`NODE_ZOMBIE`: no names, removed with its last handle, or at the next
+mount) but let its handles only read; they now also write and truncate it (`dirty_for`
+takes a removed node; by its id alone, without a handle, it stays not there). `unlink`
+removes the name and deletes the node at once when no other name has it. casd counts a
+node removed while open as its owner's until the last handle closes (`removed_open`),
+so the quota and `statvfs` give the space back then and not before; the last close may be
+the one casd does itself when procd says a process is gone. The library asks for an open
+file's size and times through its handle (`STAT` with `store::HANDLE`), since the node
+has no name and no id to ask by. A write to a removed node that the journal replays after
+the node is gone is skipped. No change to the store's format, the kernel or procd.
+
+`c-held-check` step: a process writes 8 MiB to a file, forks a child that keeps it open,
+removes the file and exits; the name is gone; the child then stats, reads, writes, seeks
+and truncates it; the 8 MiB count while it holds it; the child is killed and `statvfs`
+shows them back (8 ms in the run recorded).
+
+### The two cases of the open-file limit that had no test (2026-12-19)
+
+- A manifest with `open-files` out of range is refused: unit test
+  `tools/xtask/tests/manifest_open_files.rs` (0, 4097, 100000, -1, text and a fraction
+  refused with the message; 2048 and 4096 accepted and passed to every component; none
+  given, none passed).
+- The console session as one workload: the first test showed it did not hold. The serial
+  console is the machine and the web terminal is for admins only, and casd exempted both
+  classes from every limit, so no console there is had one. `may_open` now applies the
+  workload's limit (not the person's) to a workload procd names by a console session
+  also for the machine and admins. Test: `c-held-console` (kind `command`, the same
+  binary as `c-held-check`): `held-console-a` holds 100 files for 40 s, `held-console-b`
+  typed at the same console then opens 924 and gets `EMFILE`. Both are in
+  `tools/regress_native.sh`. An ordinary person has no console to type at today, so that
+  case cannot be run.
+
 ### Results (each run once in QEMU, ports 5900)
 
 | check | result |
