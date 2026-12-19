@@ -62,7 +62,6 @@ def folder(i):   # the child makes a folder, works in it, removes it
     subprocess.run([sys.executable, '-c', code], check=True)
 
 
-# (Few rounds: what a killed program had open stays open at the store, an open point of 2026-12-19.)
 def killed(i):   # a child killed while it holds files open
     with tempfile.TemporaryFile('w+', dir=home) as out:
         code = f'import time; f = open({os.path.join(home, "kept.txt")!r}); print("up", flush=True); time.sleep(60)'
@@ -89,7 +88,7 @@ good = [rounds('a file made and removed', 300, named), rounds('a temporary file'
         rounds('a child writing to a temporary file', 100, child_out), rounds('a file removed by a child', 100, removed_by_child),
         rounds('a child started as a test worker is', 300, session), rounds('a child working in a folder of its own', 150, folder),
         rounds('a program that is not there', 300, missing), rounds('a child ended by SIGTERM', 150, signalled),
-        rounds('a child killed', 20, killed)]
+        rounds('a child killed', 300, killed)]
 keep.close()
 os.remove(os.path.join(home, 'kept.txt'))
 print('python-check: handles', 'OK' if all(good) else 'FAILED', flush=True)

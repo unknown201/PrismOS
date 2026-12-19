@@ -57,6 +57,8 @@ const NOTICE_BYTES: usize = 32;
 struct Watch {
     id: u64,
     badge: u64,
+    /// The process that made it, if it said: the watch ends when it is gone.
+    holder: u64,
     path: String,
     ntf: CapSlot,
     bits: u64,
@@ -124,7 +126,7 @@ fn same(a: u64, b: u64) -> bool {
 
 /// The new watch's id, or None when there is no room for it ([`TOTAL`], or memory): the
 /// caller still holds `ntf` then.
-pub fn add(badge: u64, path: String, ntf: CapSlot, bits: u64) -> Option<u64> {
+pub fn add(badge: u64, holder: u64, path: String, ntf: CapSlot, bits: u64) -> Option<u64> {
     let mut all = WATCHES.lock();
     let own = all.iter().filter(|w| same(w.badge, badge)).count();
     if (own >= PER_PRINCIPAL || (all.len() >= TOTAL && own > 0))
@@ -136,9 +138,20 @@ pub fn add(badge: u64, path: String, ntf: CapSlot, bits: u64) -> Option<u64> {
         return None;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    all.push(Watch { id, badge, path, ntf, bits, queue: VecDeque::new(), bytes: 0, lost: false, read: TICK.fetch_add(1, Ordering::Relaxed) });
+    all.push(Watch { id, badge, holder, path, ntf, bits, queue: VecDeque::new(), bytes: 0, lost: false, read: TICK.fetch_add(1, Ordering::Relaxed) });
     LIVE.store(all.len(), Ordering::Relaxed);
     Some(id)
+}
+
+/// The watches of a process that is gone end; how many there were.
+pub fn holder_gone(holder: u64) -> usize {
+    let mut all = WATCHES.lock();
+    let mut n = 0;
+    while let Some(at) = all.iter().position(|w| w.holder == holder && holder != 0) {
+        drop_watch(&mut all, at, false);
+        n += 1;
+    }
+    n
 }
 
 /// False when the caller holds no such watch.

@@ -1331,6 +1331,10 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             }
             nr::ACCESS => access(&absolute(&f.cwd, cstr(a[0])?), a[1]),
             nr::FACCESSAT => access(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
+            // `faccessat2`: with the effective ids (AT_EACCESS; they are the real ones here).
+            // The link itself in place of what it points at (AT_SYMLINK_NOFOLLOW) is not done.
+            nr::FACCESSAT2 if a[3] & !0x200 != 0 => Err(EINVAL),
+            nr::FACCESSAT2 => access(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
             nr::CHMOD => chmod_path(&absolute(&f.cwd, cstr(a[0])?), a[1]),
             nr::FCHMODAT => chmod_path(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
             nr::FCHMOD => match &f.get(a[0])?.lock().kind {
@@ -1435,9 +1439,19 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 put_statfs(a[1])
             }
             // A second name for a file (the store's aliases): never for a folder.
-            nr::LINK => {
-                // (A link named as `from` is not followed: the new name is the link's.)
-                let (from, to) = (real(&absolute(&f.cwd, cstr(a[0])?), false)?, real(&absolute(&f.cwd, cstr(a[1])?), false)?);
+            nr::LINK | nr::LINKAT => {
+                // (A link named as `from` is not followed: the new name is the link's.
+                // `linkat` may ask for it to be followed; a descriptor in place of a name
+                // (AT_EMPTY_PATH) is not done.)
+                const AT_SYMLINK_FOLLOW: i64 = 0x400;
+                let (from, to, follow) = if n == nr::LINK {
+                    (absolute(&f.cwd, cstr(a[0])?), absolute(&f.cwd, cstr(a[1])?), false)
+                } else if a[4] & !AT_SYMLINK_FOLLOW != 0 {
+                    return Err(EINVAL);
+                } else {
+                    (f.path_at(a[0], cstr(a[1])?)?, f.path_at(a[2], cstr(a[3])?)?, a[4] != 0)
+                };
+                let (from, to) = (real(&from, follow)?, real(&to, false)?);
                 match store().resolve(&from).map_err(errno)?.entry {
                     Entry::Node(id) => {
                         if store().resolve(&to).is_ok() {
@@ -1448,6 +1462,29 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                     }
                     Entry::Folder(_) => Err(crate::EPERM),
                 }
+            }
+            // `truncate(path, length)`: the file opened for writing, cut or grown, closed.
+            nr::TRUNCATE => {
+                let length = u64::try_from(a[1]).map_err(|_| EINVAL)?;
+                match resolve(&real(&absolute(&f.cwd, cstr(a[0])?), true)?).map_err(errno)?.entry {
+                    Entry::Folder(_) => Err(EISDIR),
+                    Entry::Node(id) => {
+                        let st = store();
+                        let (handle, _) = st.open(id, s::OPEN_WRITE).map_err(errno)?;
+                        written(id);
+                        let r = st.truncate(handle, length).map(|_| 0).map_err(errno);
+                        let _ = st.close(handle);
+                        r
+                    }
+                }
+            }
+            // `fchdir(fd)`: the folder the descriptor is open on.
+            nr::FCHDIR => {
+                let path = match &f.get(a[0])?.lock().kind {
+                    Kind::Dir { path, .. } => path.clone(),
+                    _ => return Err(ENOTDIR),
+                };
+                f.chdir(&path).map(|_| 0)
             }
             nr::UNLINK => f.unlink(&absolute(&f.cwd, cstr(a[0])?), false),
             nr::RMDIR => f.unlink(&absolute(&f.cwd, cstr(a[0])?), true),

@@ -123,6 +123,8 @@ pub struct Access {
     staging: Vec<u8>,
     /// Open handles and the principal that opened each.
     handles: BTreeMap<u64, u32>,
+    /// The process that opened a handle, where it said: its handles close when it is gone.
+    holders: BTreeMap<u64, u64>,
     /// Per owner: (bytes of current content, live nodes).
     usage: BTreeMap<u32, (u64, u64)>,
     /// A person's byte quota when the table says "default".
@@ -290,12 +292,22 @@ impl Access {
         }
     }
 
-    pub fn opened(&mut self, handle: u64, c: Caller) {
+    /// `holder`: the process that opened it, if it said (`store::OPEN`).
+    pub fn opened(&mut self, handle: u64, c: Caller, holder: u64) {
         self.handles.insert(handle, c.principal);
+        if holder != 0 {
+            self.holders.insert(handle, holder);
+        }
     }
 
     pub fn closed(&mut self, handle: u64) {
         self.handles.remove(&handle);
+        self.holders.remove(&handle);
+    }
+
+    /// The handles a process opened and has not closed.
+    pub fn held_by(&self, holder: u64) -> Vec<u64> {
+        self.holders.iter().filter(|&(_, &p)| p == holder).map(|(&h, _)| h).collect()
     }
 
     /// A handle is used by whoever opened it (and by the machine).

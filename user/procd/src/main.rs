@@ -339,6 +339,9 @@ fn shared_images_in_use() -> Vec<alloc::sync::Arc<loader::Image>> {
 struct Proc {
     pid: u64,
     cap: CapSlot,
+    /// The kernel's pid of `cap`, which the process names itself by at the store
+    /// (`store::OPEN`): the store is told when it is gone (`store_gone`).
+    kpid: u64,
     /// The program file it runs (a forked child runs the same one).
     binary: String,
     /// A Linux program's own linuxd instance (ADR-018): `cap` is the instance's process,
@@ -898,6 +901,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     t.procs.push(Proc {
         pid,
         cap,
+        kpid: thread::process_kernel_pid(cap).unwrap_or(0),
         binary: String::from(binary),
         linuxd,
         badge,
@@ -1754,6 +1758,19 @@ fn manifest_programs() -> Vec<String> {
 /// Whether a process is a native program on a network (its own interface, or the node's
 /// through `net`): netd is told when such a one ends. A Linux program's sockets are its
 /// linuxd's, which ends with it.
+/// A process has ended, however it ended (it exited, was killed, faulted, went with its
+/// workload, or became another program): the store closes the files it had open and
+/// ends its watches. A kill closes nothing in the process itself, and what stayed open
+/// counted against its owner's open files until the machine restarted (CPython's test
+/// suite, 2026-12-19). Told once per process; the store knows the process by the kernel's
+/// pid, which the process gave with each file it opened.
+fn store_gone(p: &mut Proc) {
+    let kpid = core::mem::take(&mut p.kpid);
+    if kpid != 0 {
+        let _ = prism_store::Store(STORE).holder_gone(kpid);
+    }
+}
+
 fn has_net(p: &Proc) -> bool {
     p.linuxd == 0 && (p.vif.is_some() || p.services.iter().any(|s| s == "net" || s.starts_with("vif")))
 }
@@ -1788,6 +1805,7 @@ pub(crate) fn replaced_local(old: u64, new: u64) {
             dprintln!("procd: {node}:{old} {} became pid {new} (exec)", p.label);
         }
         links::gone(old, has_net(p));
+        store_gone(p);
         release_vif(p);
     }
 }
@@ -1804,6 +1822,7 @@ fn kill_local(pid: u64) -> bool {
                 dprintln!("procd: {node}:{pid} {} killed", p.label);
             }
             links::gone(pid, has_net(p));
+            store_gone(p);
             notify_watchers(p);
             release_vif(p);
             core::mem::take(&mut p.group)
@@ -1827,6 +1846,7 @@ fn end_group(procs: &mut [Proc], group: &str, node: &str) {
         p.group.clear();
         dprintln!("procd: {node}:{} {} ended with its workload", p.pid, p.label);
         links::gone(p.pid, has_net(p));
+        store_gone(p);
         notify_watchers(p);
         release_vif(p);
     }
@@ -1941,6 +1961,7 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                     dprintln!("procd: {node}:{} {} exited", p.pid, p.label);
                 }
                 links::gone(p.pid, has_net(p));
+                store_gone(p);
                 notify_watchers(p);
                 release_vif(p);
                 if !p.group.is_empty() {
@@ -2610,6 +2631,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         t.procs.push(Proc {
             pid,
             cap: process,
+            kpid: thread::process_kernel_pid(process).unwrap_or(0),
             binary: tr.label.split('/').next().unwrap_or("").to_string(),
             linuxd: instance.map(|(_, ep)| ep).unwrap_or(0),
             badge,

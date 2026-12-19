@@ -193,6 +193,12 @@ pub mod nr {
     pub const FSYNC: i64 = 74;
     pub const FDATASYNC: i64 = 75;
     pub const FTRUNCATE: i64 = 77;
+    pub const TRUNCATE: i64 = 76;
+    pub const FCHDIR: i64 = 81;
+    pub const LINKAT: i64 = 265;
+    pub const FACCESSAT2: i64 = 439;
+    pub const TIMES: i64 = 100;
+    pub const WAITID: i64 = 247;
     pub const FALLOCATE: i64 = 285;
     pub const GETCWD: i64 = 79;
     pub const UNAME: i64 = 63;
@@ -553,6 +559,21 @@ fn getrusage(who: i64, at: i64) -> R {
     Ok(0)
 }
 
+/// `times`: the process's own processor time in clock ticks (100 a second, what
+/// `sysconf(_SC_CLK_TCK)` says), all of it counted as user time; its children's times are
+/// not kept and read 0. Returns the ticks since the machine started.
+fn times(at: i64) -> R {
+    let (sec, nsec) = clock(CLOCK_PROCESS_CPUTIME_ID)?;
+    if at != 0 {
+        // SAFETY: the C library's `struct tms` (four longs).
+        let out = unsafe { bytes_mut(at, 32)? };
+        out.fill(0);
+        out[..8].copy_from_slice(&(sec * 100 + nsec / 10_000_000).to_le_bytes());
+    }
+    let (sec, nsec) = clock(CLOCK_MONOTONIC)?;
+    Ok(sec * 100 + nsec / 10_000_000)
+}
+
 /// `sched_getaffinity` of the caller: one bit for each of the node's CPUs (a thread may
 /// run on any). Returns the bytes written, as the Linux call the C library expects does.
 fn cpu_set(pid: i64, size: i64, at: i64) -> R {
@@ -738,7 +759,7 @@ pub unsafe extern "C" fn __prism_call_cp(cancel: *const i32, n: i64, a: i64, b: 
 
 /// The calls that start again after a handler with SA_RESTART (the sleeps, `poll`,
 /// `epoll_wait` and the signal waits never do).
-const RESTARTS: [i64; 13] = [nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::RECVFROM, nr::SENDTO, nr::SENDMSG, nr::RECVMSG, nr::ACCEPT, nr::ACCEPT4, nr::CONNECT, nr::WAIT4, nr::FUTEX];
+const RESTARTS: [i64; 14] = [nr::WAITID, nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::RECVFROM, nr::SENDTO, nr::SENDMSG, nr::RECVMSG, nr::ACCEPT, nr::ACCEPT4, nr::CONNECT, nr::WAIT4, nr::FUTEX];
 
 /// One call, without the signal handling at its edge.
 unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
@@ -758,7 +779,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::UMASK => Ok(fs::umask(a)),
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::FALLOCATE | nr::GETCWD
-        | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
+        | nr::CHDIR | nr::FCHDIR | nr::TRUNCATE | nr::LINKAT | nr::FACCESSAT2 | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
         | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK
         | nr::READLINK | nr::READLINKAT | nr::SYMLINK | nr::SYMLINKAT | nr::INOTIFY_ADD_WATCH | nr::INOTIFY_RM_WATCH | nr::SENDFILE | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
             with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f]))
@@ -815,6 +836,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::UNAME => uname(a),
         nr::SYSINFO => sysinfo(a),
         nr::GETRUSAGE => getrusage(a, b),
+        nr::TIMES => times(a),
         nr::GETRLIMIT => prlimit(0, a, 0, b),
         nr::SETRLIMIT => prlimit(0, a, b, 0),
         nr::PRLIMIT64 => prlimit(a, b, c, d),
@@ -839,6 +861,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::SEMTIMEDOP => sysv::semop(a, b, c, d),
         nr::SEMCTL => sysv::semctl(a, b, c, d),
         nr::WAIT4 => proc::wait4(a, b, c, d),
+        nr::WAITID => proc::waitid(a, b, c, d),
         nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
         // The program itself (its process group is itself), or a child.
         nr::KILL if a as u64 == proc::pid() => {

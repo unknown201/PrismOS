@@ -645,7 +645,7 @@ fn parse(msg: &ipc::Reply) -> Req {
             _ => 1,
         }),
         s::RESOLVE | s::LIST | s::ALIAS_DEL | s::MKDIR | s::RMDIR | s::INSTALLED | s::UNLOCK => Some(0),
-        s::WATCH => Some(1),
+        s::WATCH => Some(2),
         s::SNAPSHOT => Some(1),
         s::FIND => Some(4),
         s::SYNC_NEED => Some(0),
@@ -829,6 +829,24 @@ impl Server<'_> {
         } else {
             Ok(())
         }
+    }
+
+    /// `CLOSE` of a handle the caller may use (or of one whose process is gone).
+    fn close(&mut self, handle: u64) -> R<Out> {
+        self.acc.closed(handle);
+        let node = self.pool.node_of(Handle(handle)).map_err(errno)?;
+        let (size, digest) = match self.pool.close(Handle(handle)).map_err(errno)? {
+            Some(r) => {
+                stamp(self.pool, node);
+                self.node_changed(node, s::CHANGE_CLOSED);
+                r
+            }
+            None => match self.pool.stat(node) {
+                Ok(st) => (st.size, st.digest),
+                Err(_) => (0, None),
+            },
+        };
+        Ok(with_bytes(&[size, digest.is_some() as u64], digest.unwrap_or([0; 32]).to_vec()))
     }
 
     fn machine_only(&self) -> R<()> {
@@ -1152,7 +1170,7 @@ impl Server<'_> {
                 if let Some((owner, old)) = before {
                     self.settle(w[0], owner, old);
                 }
-                self.acc.opened(h.0, self.c);
+                self.acc.opened(h.0, self.c, w[2]);
                 let size = self.pool.size(w[0]).map_err(errno)?;
                 Ok(words(&[h.0, size]))
             }
@@ -1209,20 +1227,20 @@ impl Server<'_> {
                 if !self.acc.may_use(w[0], self.c) {
                     return fail(EBADF, "not a handle of yours");
                 }
-                self.acc.closed(w[0]);
-                let node = self.pool.node_of(Handle(w[0])).map_err(errno)?;
-                let (size, digest) = match self.pool.close(Handle(w[0])).map_err(errno)? {
-                    Some(r) => {
-                        stamp(self.pool, node);
-                        self.node_changed(node, s::CHANGE_CLOSED);
-                        r
-                    }
-                    None => match self.pool.stat(node) {
-                        Ok(st) => (st.size, st.digest),
-                        Err(_) => (0, None),
-                    },
-                };
-                Ok(with_bytes(&[size, digest.is_some() as u64], digest.unwrap_or([0; 32]).to_vec()))
+                self.close(w[0])
+            }
+            s::HOLDER_GONE => {
+                if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
+                    return fail(EACCES, "only procd says that a process is gone");
+                }
+                // What the process had open closes as if it had closed it (a written file's
+                // close is a durability point all the same); its watches end.
+                let held = if w[0] == 0 { Vec::new() } else { self.acc.held_by(w[0]) };
+                for &h in &held {
+                    let _ = self.close(h);
+                }
+                let watches = if w[0] == 0 { 0 } else { watch::holder_gone(w[0]) };
+                Ok(words(&[held.len() as u64, watches as u64]))
             }
             s::TAG | s::UNTAG => {
                 let tag = q.text.trim();
@@ -1436,7 +1454,7 @@ impl Server<'_> {
                     return Err(e);
                 }
                 let path = self.path(q.text.trim());
-                match watch::add(self.badge, path, ntf, w[0]) {
+                match watch::add(self.badge, w[1], path, ntf, w[0]) {
                     Some(id) => Ok(words(&[id])),
                     None => {
                         let _ = cap::delete(ntf);

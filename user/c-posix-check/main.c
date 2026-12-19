@@ -35,6 +35,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/vfs.h>
+#include <sys/times.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1947,8 +1948,189 @@ static void shell(void)
 	step("twenty shells one after another, and twenty tools from one shell", st == 0 && st2 == 0, "%#x %#x", st, st2);
 }
 
+/* Six ordinary calls CPython's test suite found missing (2026-12-19). */
+static void six_calls(void)
+{
+	struct stat st;
+	char cwd[200] = "", was[200] = "";
+	int fd = open("six-a", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	write(fd, "0123456789", 10);
+	close(fd);
+	int r1 = truncate("six-a", 4), s1 = stat("six-a", &st) == 0 ? (int)st.st_size : -1;
+	int r2 = truncate("six-a", 8), s2 = stat("six-a", &st) == 0 ? (int)st.st_size : -1;
+	int r3 = truncate("six-none", 1), e3 = errno;
+	step("truncate cuts and grows a file by its name", r1 == 0 && s1 == 4 && r2 == 0 && s2 == 8 && r3 == -1 && e3 == ENOENT, "%d %d, %d %d, %d %s", r1, s1, r2, s2, r3, strerror(e3));
+	getcwd(was, sizeof was);
+	mkdir("six-d", 0755);
+	fd = open("six-d", O_RDONLY | O_DIRECTORY);
+	r1 = fchdir(fd);
+	getcwd(cwd, sizeof cwd);
+	r2 = fchdir(1);
+	e3 = errno;
+	chdir(was);
+	close(fd);
+	size_t n = strlen(cwd);
+	step("fchdir goes to the folder a descriptor is open on", r1 == 0 && n > 6 && !strcmp(cwd + n - 6, "/six-d") && r2 == -1 && e3 == ENOTDIR, "%d \"%s\", on the console %d %s", r1, cwd, r2, strerror(e3));
+	unlink("six-b");
+	r1 = linkat(AT_FDCWD, "six-a", AT_FDCWD, "six-b", 0);
+	ino_t first = stat("six-a", &st) == 0 ? st.st_ino : 0;
+	r2 = stat("six-b", &st);
+	r3 = linkat(AT_FDCWD, "six-a", AT_FDCWD, "six-b", 0);
+	e3 = errno;
+	step("linkat gives a file a second name", r1 == 0 && r2 == 0 && st.st_ino == first && st.st_size == 8 && r3 == -1 && e3 == EEXIST, "%d %d, again %d %s", r1, r2, r3, strerror(e3));
+	r1 = faccessat(AT_FDCWD, "six-b", R_OK | W_OK, AT_EACCESS);
+	r2 = faccessat(AT_FDCWD, "six-none", F_OK, AT_EACCESS);
+	e3 = errno;
+	step("faccessat with a flag (faccessat2)", r1 == 0 && r2 == -1 && e3 == ENOENT, "%d, missing %d %s", r1, r2, strerror(e3));
+	unlink("six-a");
+	unlink("six-b");
+	rmdir("six-d");
+	struct tms tm;
+	volatile unsigned long spin = 0;
+	for (unsigned long i = 0; i < 60000000ul; i++) spin += i;
+	clock_t now = times(&tm);
+	step("times: ticks since the start, and this process's own", now != (clock_t)-1 && now > 0 && tm.tms_utime > 0 && tm.tms_utime <= now, "%ld ticks, %ld its own", (long)now, (long)tm.tms_utime);
+	siginfo_t si;
+	pid_t child = fork();
+	if (child == 0) _exit(7);
+	memset(&si, 0, sizeof si);
+	r1 = waitid(P_PID, child, &si, WEXITED);
+	int exited = r1 == 0 && si.si_pid == child && si.si_signo == SIGCHLD && si.si_code == CLD_EXITED && si.si_status == 7;
+	child = fork();
+	if (child == 0) for (;;) pause();
+	kill(child, SIGTERM);
+	memset(&si, 0, sizeof si);
+	r2 = waitid(P_ALL, 0, &si, WEXITED);
+	int killed = r2 == 0 && si.si_pid == child && si.si_code == CLD_KILLED && si.si_status == SIGTERM;
+	r3 = waitid(P_ALL, 0, &si, WEXITED | WNOHANG);
+	e3 = errno;
+	step("waitid: a child that exited, one ended by a signal, none left", exited && killed && r3 == -1 && e3 == ECHILD, "exited %d, killed %d (code %d status %d), then %d %s", exited, killed, si.si_code, si.si_status, r3, strerror(e3));
+}
+
+/* How many more store files this program's owner may open now (the store allows a
+ * person 256 at once): one file opened until the store refuses. -1: no limit was met. */
+static int free_files(void)
+{
+	static int fds[600];
+	int n = 0;
+	while (n < 600 && (fds[n] = open("held-probe", O_RDONLY | O_CREAT, 0644)) >= 0) n++;
+	int limit = n < 600 && errno == EMFILE;
+	if (!limit) printf("c-posix-check: free_files: %d opened, then %s\n", n, n < 600 ? strerror(errno) : "no refusal");
+	for (int i = 0; i < n; i++) close(fds[i]);
+	return limit ? n : -1;
+}
+
+static long ms_since(const struct timespec *a)
+{
+	struct timespec b;
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	return (b.tv_sec - a->tv_sec) * 1000 + (b.tv_nsec - a->tv_nsec) / 1000000;
+}
+
+/* `run c-held-check`: what a program held at the store is released when it ends, however
+ * it ends. A killed program closes nothing itself: procd tells the store, which closes
+ * its files (2026-12-19: before, they stayed open until the machine restarted). */
+static void held(void)
+{
+	/* (Its files are in the folder it starts in, its own.) */
+	int free0 = free_files();
+	step("the store limits this program's open files", free0 > 100, "%d free", free0);
+	if (free0 <= 100) return;
+
+	/* A child with 50 files and two locks, killed. */
+	int ready[2];
+	char name[80];
+	struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 10 };
+	pipe(ready);
+	pid_t child = fork();
+	if (child == 0) {
+		close(ready[0]);
+		int ok = 1;
+		for (int i = 0; i < 50; i++) {
+			snprintf(name, sizeof name, "held-%d", i);
+			int fd = open(name, O_RDWR | O_CREAT, 0644);
+			ok &= fd >= 0 && write(fd, "x", 1) == 1;
+		}
+		int l = open("held-lock", O_RDWR | O_CREAT, 0644), f = open("held-flock", O_RDWR | O_CREAT, 0644);
+		ok &= fcntl(l, F_SETLK, &lock) == 0 && flock(f, LOCK_EX | LOCK_NB) == 0;
+		write(ready[1], ok ? "y" : "n", 1);
+		for (;;) pause();
+	}
+	close(ready[1]);
+	char said = 0;
+	read(ready[0], &said, 1);
+	close(ready[0]);
+	int l = open("held-lock", O_RDWR | O_CREAT, 0644), f = open("held-flock", O_RDWR | O_CREAT, 0644);
+	int refused = fcntl(l, F_SETLK, &lock) != 0 && flock(f, LOCK_EX | LOCK_NB) != 0;
+	close(l);
+	close(f);
+	int during = free_files();
+	step("a child holds 50 files and two locks", child > 0 && said == 'y' && refused && during == free0 - 52, "said %c, locks refused here %d, %d free of %d", said ? said : '-', refused, during, free0);
+	struct timespec a;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	int st = 0, after = -2;
+	long took = -1;
+	kill(child, SIGKILL);
+	waitpid(child, &st, 0);
+	for (int i = 0; i < 100 && took < 0; i++) {
+		after = free_files();
+		if (after == free0) took = ms_since(&a);
+		else usleep(20000);
+	}
+	step("killed with SIGKILL, its files are released within a second", WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && took >= 0 && took < 1000, "%#x, %d free of %d after %ld ms", st, after, free0, took);
+	l = open("held-lock", O_RDWR), f = open("held-flock", O_RDWR);
+	int got = fcntl(l, F_SETLK, &lock) == 0, got2 = flock(f, LOCK_EX | LOCK_NB) == 0;
+	step("and another process takes its locks", got && got2, "fcntl %d flock %d after %ld ms", got, got2, ms_since(&a));
+	close(l);
+	close(f);
+
+	/* 300 children, each with files of its own and one as its output, killed at once, a
+	 * little later, while waiting, or after becoming another program. */
+	int bad = 0, execs = 0;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (int i = 0; i < 300; i++) {
+		int how = i % 4;
+		pipe(ready);
+		child = fork();
+		if (child == 0) {
+			close(ready[0]);
+			snprintf(name, sizeof name, "held-%d", i % 50);
+			int one = open(name, O_RDWR | O_CREAT, 0644), two = open("held-out", O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (one < 0 || two < 0) _exit(3);
+			dup2(two, 1);
+			if (how == 0) write(ready[1], "y", 1);
+			if (how == 3) execl("/bin/sleep", "sleep", "100", (char *)NULL);
+			for (;;) pause();
+		}
+		close(ready[1]);
+		if (child < 0) { bad++; close(ready[0]); continue; }
+		if (how == 0) read(ready[0], &said, 1);            /* it has its files and waits */
+		if (how == 1) usleep(500 * (i % 7));               /* somewhere in its start */
+		if (how == 3) { usleep(3000 * (i % 5)); execs++; } /* before, in or after its exec */
+		close(ready[0]);
+		kill(child, SIGKILL);
+		st = 0;
+		if (waitpid(child, &st, 0) != child || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) bad++;
+	}
+	long rounds = ms_since(&a);
+	took = -1;
+	for (int i = 0; i < 100 && took < 0; i++) {
+		after = free_files();
+		if (after == free0) took = ms_since(&a) - rounds;
+		else usleep(20000);
+	}
+	step("300 children forked and killed (75 of them as they became another program): nothing stays open", bad == 0 && took >= 0 && took < 1000, "%d not as expected, %d free of %d, %ld ms after the last; the rounds took %ld ms", bad, after, free0, took, rounds);
+	(void)execs;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "held")) {
+		six_calls();
+		held();
+		puts(failed ? "c-posix-check: held FAILED" : "c-posix-check: held OK");
+		return failed != 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "sh")) {
 		shell();
 		puts(failed ? "c-posix-check: sh FAILED" : "c-posix-check: sh OK");

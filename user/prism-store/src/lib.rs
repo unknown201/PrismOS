@@ -20,6 +20,15 @@ use alloc::vec::Vec;
 use prism_abi::{CapSlot, store as s};
 use prism_rt::{cap, ipc, mem};
 
+/// This process, as the store is told with every handle and watch it makes, so that the
+/// store ends them when procd says the process is gone, however it went (a kill closes
+/// nothing itself). The kernel's pid: every process can ask for its own, and procd knows
+/// it of every process it started. Asked each time and kept nowhere: a forked child has
+/// its parent's memory. 0 (not said) if the kernel refuses.
+fn holder() -> u64 {
+    prism_rt::thread::process_kernel_pid(prism_abi::slots::SELF_PROCESS).unwrap_or(0)
+}
+
 pub use prism_abi::store::{FOLDER, NODE, identity};
 
 #[derive(Clone, Debug)]
@@ -237,6 +246,12 @@ pub fn take_latency_report() -> String {
 }
 
 impl Store {
+    /// procd's word that a process has ended (`HOLDER_GONE`): (handles closed, watches ended).
+    pub fn holder_gone(&self, kernel_pid: u64) -> R<(u64, u64)> {
+        let r = self.call(ipc::Message::new(s::HOLDER_GONE).word(kernel_pid))?;
+        Ok((r.word(0), r.word(1)))
+    }
+
     fn call(&self, m: ipc::Message<'static>) -> R<ipc::Reply> {
         let label = m.label() as usize;
         let started = prism_rt::sys::uptime_us();
@@ -337,7 +352,7 @@ impl Store {
 
     /// (handle, size).
     pub fn open(&self, id: u64, flags: u64) -> R<(u64, u64)> {
-        let r = self.call(ipc::Message::new(s::OPEN).word(id).word(flags))?;
+        let r = self.call(ipc::Message::new(s::OPEN).word(id).word(flags).word(holder()))?;
         Ok((r.word(0), r.word(1)))
     }
 
@@ -553,7 +568,7 @@ impl Store {
     /// Change notices for `path` (a folder: its entries too): `ntf` is signalled with `bits`
     /// when some are queued. Returns the watch.
     pub fn watch(&self, path: &str, ntf: CapSlot, bits: u64) -> R<u64> {
-        Ok(self.call(ipc::Message::new(s::WATCH).word(bits).bytes(path.as_bytes()).cap(ntf))?.word(0))
+        Ok(self.call(ipc::Message::new(s::WATCH).word(bits).word(holder()).bytes(path.as_bytes()).cap(ntf))?.word(0))
     }
 
     /// The notices queued for a watch, (CHANGE_* bits, entry name) each, and whether some

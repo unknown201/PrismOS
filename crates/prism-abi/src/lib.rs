@@ -1649,8 +1649,10 @@ pub mod store {
     /// Request: data[0] = flags (CREATE_REPLACE), bytes = tags `\0` alias (alias may be
     /// empty). Reply: data[0] = node id.
     pub const CREATE: u64 = 3;
-    /// Request: data[0] = node id, data[1] = OPEN_* flags. Reply: data[0] = handle,
-    /// data[1] = size. Handles pin a node: a node deleted while open stays readable.
+    /// Request: data[0] = node id, data[1] = OPEN_* flags, data[2] = the opening process
+    /// (its kernel pid; 0 or absent: not said). Reply: data[0] = handle, data[1] = size.
+    /// Handles pin a node: a node deleted while open stays readable. A handle whose
+    /// process is said closes when procd reports that process gone (`HOLDER_GONE`).
     pub const OPEN: u64 = 4;
     /// Request: data[0] = handle (or NODE | node id), data[1] = offset, data[2] = max bytes.
     /// Reply bytes from data[0].
@@ -1813,6 +1815,10 @@ pub mod store {
     pub const WATCH_READ: u64 = 51;
     /// Request: data[0] = the watch.
     pub const UNWATCH: u64 = 52;
+    /// From procd only (the system principal): the process with kernel pid data[0] has
+    /// ended, however it ended. Every handle it opened is closed as by `CLOSE`, and every
+    /// watch it made ends. Reply: data[0] = handles closed, data[1] = watches ended.
+    pub const HOLDER_GONE: u64 = 53;
     pub const CHANGE_CREATED: u64 = 1;
     pub const CHANGE_REMOVED: u64 = 2;
     /// Content written or cut.

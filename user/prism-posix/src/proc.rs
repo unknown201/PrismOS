@@ -944,6 +944,43 @@ pub fn wait4(pid: i64, status: i64, options: i64, _rusage: i64) -> R {
     }
 }
 
+/// `waitid(idtype, id, info, options)`: `wait4` with its answer as a `siginfo_t`. A child
+/// that ended is all there is to wait for (nothing stops or continues here), so WEXITED
+/// must be asked for; WNOWAIT (look without taking) and a pidfd are not done (EINVAL).
+pub fn waitid(idtype: i64, id: i64, info: i64, options: i64) -> R {
+    const P_ALL: i64 = 0;
+    const P_PID: i64 = 1;
+    const P_PGID: i64 = 2;
+    const WNOHANG: i64 = 1;
+    const WSTOPPED: i64 = 2;
+    const WEXITED: i64 = 4;
+    const WCONTINUED: i64 = 8;
+    if options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED) != 0 || options & WEXITED == 0 {
+        return Err(EINVAL);
+    }
+    let pid = match idtype {
+        P_ALL | P_PGID => -1,
+        P_PID if id > 0 => id,
+        _ => return Err(EINVAL),
+    };
+    let mut status = 0u32;
+    let child = wait4(pid, &mut status as *mut u32 as i64, options & WNOHANG, 0)?;
+    if info != 0 {
+        // SAFETY: the C library's `siginfo_t` (128 bytes): signo, errno, code, then for
+        // SIGCHLD the child's id, its user and its exit code or signal.
+        let out = unsafe { bytes_mut(info, 128)? };
+        out.fill(0);
+        if child != 0 {
+            let (code, value) = if status & 0x7f == 0 { (1u32, status >> 8 & 0xff) } else { (2, status & 0x7f) };
+            out[..4].copy_from_slice(&(crate::signal::SIGCHLD).to_le_bytes());
+            out[8..12].copy_from_slice(&code.to_le_bytes());
+            out[16..20].copy_from_slice(&(child as u32).to_le_bytes());
+            out[24..28].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(0)
+}
+
 /// `kill(pid, sig)` of a child. SIGKILL: procd ends it. Any other signal goes to the
 /// child's C library (its handler, or the default action there). Signal 0 only asks
 /// whether the child is there.

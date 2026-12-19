@@ -1,0 +1,16 @@
+# c-posix-check's part on what a program holds at the store when it ends: a child with 50
+# files and two locks is killed, then 300 children are forked and killed (a quarter of
+# them as they become `sleep`, of the package posix-tools); nothing may stay open.
+# Before that, six calls added the same day: truncate, fchdir, linkat, faccessat2, times, waitid.
+[program]
+name = "c-held-check"
+kind = "service"
+singleton = true
+autostart = false
+memory = "96M"
+
+[[component]]
+name = "c-held-check"
+binary = "c-posix-check"
+args = "held"
+services = ["store", "spawn"]

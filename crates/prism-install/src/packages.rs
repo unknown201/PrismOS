@@ -120,7 +120,7 @@ pub const PACKAGES: &[Package] = &[
     Package {
         programs: &["posix-check"],
         c_programs: &["c-hello", "c-libc-check", "c-spawn-check", "c-signal-check", "c-posix-check", "c-prefork-check"],
-        manifests: &["posix-jit", "posix-jit-wx", "posix-serve", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-posix-solo", "c-app-check", "c-links-check", "c-watch-check", "c-sock-check", "c-oom-check", "c-sh-check", "c-sock-peer", "c-fork-check", "c-exec-check", "c-prefork-check", "c-sock-child"],
+        manifests: &["posix-jit", "posix-jit-wx", "posix-serve", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-posix-solo", "c-app-check", "c-links-check", "c-watch-check", "c-sock-check", "c-oom-check", "c-sh-check", "c-held-check", "c-sock-peer", "c-fork-check", "c-exec-check", "c-prefork-check", "c-sock-child"],
         linux: &["fsbench-linux"],
         ..pkg(VOLUME_TESTS, &[])
     },
