@@ -620,6 +620,11 @@ extern "C" fn tick_thread(ep: u64) -> ! {
     }
 }
 
+/// This program's memory in use, KiB (pages of its budget).
+fn memory_kib() -> u64 {
+    prism_rt::mem::pool_info().map(|(left, all)| all.saturating_sub(left) * 4).unwrap_or(0)
+}
+
 /// A request, copied out of the IPC buffer before any pool work (the pool talks to blkd
 /// through the same buffer).
 struct Req {
@@ -1162,8 +1167,20 @@ impl Server<'_> {
                 } else {
                     self.see(w[0])?;
                 }
-                if !self.c.full() && self.acc.handles_of(self.c.principal) >= access::HANDLES_PER_PERSON {
-                    return fail(EMFILE, "too many open files");
+                if let Err(e) = self.acc.may_open(self.c, w[2]) {
+                    // Said on the console, at most every five seconds: who is at which
+                    // limit, and what casd's memory is with that many open.
+                    static SAID: [core::sync::atomic::AtomicU64; 2] = [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
+                    let said = &SAID[(e == EMFILE) as usize];
+                    let now = prism_rt::sys::uptime_ms();
+                    if now.saturating_sub(said.load(core::sync::atomic::Ordering::Relaxed)) >= 5000 || said.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                        said.store(now.max(1), core::sync::atomic::Ordering::Relaxed);
+                        let (procs, workloads, open) = self.acc.held();
+                        let (wopen, wlimit, wprocs, own) = self.acc.workload(w[2]);
+                        dprintln!("casd: open files: principal {} is at its {} limit: its workload has {wopen} of {wlimit} open in {wprocs} process(es), this process {own}, the person {}; {open} open in all, {workloads} workload(s), {procs} process(es) named; casd's memory {} KiB",
+                            self.c.principal, if e == EMFILE { "workload's" } else { "person's" }, self.acc.handles_of(self.c.principal), memory_kib());
+                    }
+                    return fail(e, if e == EMFILE { "too many open files in this workload" } else { "too many open files for this person" });
                 }
                 let before = if w[1] & s::OPEN_TRUNC != 0 && w[1] & s::OPEN_WRITE != 0 { Some((self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?)) } else { None };
                 let h = self.pool.open(w[0], Self::open_flags(w[1])).map_err(errno)?;
@@ -1229,6 +1246,13 @@ impl Server<'_> {
                 }
                 self.close(w[0])
             }
+            s::HOLDER => {
+                if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
+                    return fail(EACCES, "only procd names a process's workload");
+                }
+                self.acc.named(w[0], w[1], w[2], w[3] as u32);
+                Ok(Out::default())
+            }
             s::HOLDER_GONE => {
                 if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
                     return fail(EACCES, "only procd says that a process is gone");
@@ -1240,6 +1264,7 @@ impl Server<'_> {
                     let _ = self.close(h);
                 }
                 let watches = if w[0] == 0 { 0 } else { watch::holder_gone(w[0]) };
+                self.acc.gone(w[0]);
                 Ok(words(&[held.len() as u64, watches as u64]))
             }
             s::TAG | s::UNTAG => {
@@ -1830,6 +1855,8 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
             // the device's writes against what clients wrote is the store's amplification.
             let f = pool.flow.since(&flow_at);
             let kib = |blocks: u64| blocks * 4;
+            let (procs, workloads, open) = acc.held();
+            dprintln!("casd: open files: {open} open, {workloads} workload(s), {procs} process(es) named; casd's memory {} KiB", memory_kib());
             let (watches, queued) = watch::totals();
             if watches != 0 {
                 dprintln!("casd: watches: {watches} held, {} KiB of notices queued", queued / 1024);
@@ -1851,7 +1878,7 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
                 m.writes, m.write_us / 1000, m.reads, m.read_us / 1000, m.flushes, m.flush_us / 1000);
         }
         if let (Err((n, why)), Some((label, what))) = (&r, about)
-            && matches!(*n, EACCES | EDQUOT | EMFILE | EAGAIN)
+            && matches!(*n, EACCES | EDQUOT | EMFILE | s::ENFILE | EAGAIN)
         {
             note(badge, alloc::format!("store {} {what}: {why}", op_name(label)));
         }

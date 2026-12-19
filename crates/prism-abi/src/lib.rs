@@ -1652,7 +1652,8 @@ pub mod store {
     /// Request: data[0] = node id, data[1] = OPEN_* flags, data[2] = the opening process
     /// (its kernel pid; 0 or absent: not said). Reply: data[0] = handle, data[1] = size.
     /// Handles pin a node: a node deleted while open stays readable. A handle whose
-    /// process is said closes when procd reports that process gone (`HOLDER_GONE`).
+    /// process is said closes when procd reports that process gone (`HOLDER_GONE`), and
+    /// counts against that process's workload (`HOLDER`).
     pub const OPEN: u64 = 4;
     /// Request: data[0] = handle (or NODE | node id), data[1] = offset, data[2] = max bytes.
     /// Reply bytes from data[0].
@@ -1819,6 +1820,19 @@ pub mod store {
     /// ended, however it ended. Every handle it opened is closed as by `CLOSE`, and every
     /// watch it made ends. Reply: data[0] = handles closed, data[1] = watches ended.
     pub const HOLDER_GONE: u64 = 53;
+    /// From procd only: the process with kernel pid data[0] belongs to the workload
+    /// data[1] (an id procd makes up; the processes of one workload, their children
+    /// included, share it; the programs of one console session are one workload), which
+    /// may have data[2] files open at once (`OPEN_FILES_DEFAULT`, or its manifest's
+    /// `open-files`, at most `OPEN_FILES_MAX`). data[3] = the principal it runs as. Sent
+    /// when a process is started; `HOLDER_GONE` ends it.
+    pub const HOLDER: u64 = 54;
+    /// Open files a workload may have at once unless its manifest says (`open-files`).
+    pub const OPEN_FILES_DEFAULT: u64 = 1024;
+    /// The most a manifest may ask for, and what one person's workloads may have open
+    /// together. Past a workload's limit `OPEN` answers EMFILE, past the person's ENFILE.
+    pub const OPEN_FILES_MAX: u64 = 4096;
+    pub const ENFILE: u64 = 23;
     pub const CHANGE_CREATED: u64 = 1;
     pub const CHANGE_REMOVED: u64 = 2;
     /// Content written or cut.

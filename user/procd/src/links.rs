@@ -672,7 +672,8 @@ fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
             out.push(s.to_string());
         }
     }
-    out.extend(parent.iter().filter(|p| p.starts_with("principal=")).cloned());
+    // (And its workload at the store, with that workload's limit of open files: `store_named`.)
+    out.extend(parent.iter().filter(|p| p.starts_with("principal=") || p.starts_with("storegroup=") || p.starts_with("files=")).cloned());
     // Its archive (`/app`): the one its own manifest carries, or else its parent's (it is
     // the parent's principal, and the archive is read-only: nothing the parent could not
     // hand it byte by byte). Node starting itself for a script of the same folder is the case.

@@ -1,0 +1,16 @@
+# c-posix-check's part on the store's limit of open files for one person (4096 over all
+# the person's workloads): this workload is allowed as many itself, so five of its
+# processes with a thousand files each reach the person's limit, not the workload's.
+[program]
+name = "c-held-person"
+kind = "service"
+singleton = true
+autostart = false
+memory = "96M"
+open-files = 4096
+
+[[component]]
+name = "c-held-person"
+binary = "c-posix-check"
+args = "held-person"
+services = ["store", "spawn"]

@@ -2007,24 +2007,76 @@ static void six_calls(void)
 	step("waitid: a child that exited, one ended by a signal, none left", exited && killed && r3 == -1 && e3 == ECHILD, "exited %d, killed %d (code %d status %d), then %d %s", exited, killed, si.si_code, si.si_status, r3, strerror(e3));
 }
 
-/* How many more store files this program's owner may open now (the store allows a
- * person 256 at once): one file opened until the store refuses. -1: no limit was met. */
-static int free_files(void)
-{
-	static int fds[600];
-	int n = 0;
-	while (n < 600 && (fds[n] = open("held-probe", O_RDONLY | O_CREAT, 0644)) >= 0) n++;
-	int limit = n < 600 && errno == EMFILE;
-	if (!limit) printf("c-posix-check: free_files: %d opened, then %s\n", n, n < 600 ? strerror(errno) : "no refusal");
-	for (int i = 0; i < n; i++) close(fds[i]);
-	return limit ? n : -1;
-}
-
 static long ms_since(const struct timespec *a)
 {
 	struct timespec b;
 	clock_gettime(CLOCK_MONOTONIC, &b);
 	return (b.tv_sec - a->tv_sec) * 1000 + (b.tv_nsec - a->tv_nsec) / 1000000;
+}
+
+/* The store allows a workload 1024 open files at once (its manifest may say another
+ * number). A process's own table has 1024 places, three of them taken, so one process
+ * never reaches the workload's limit: a child holds BALLAST files for the whole check
+ * and this program HELD while it counts (not across a fork: a forked child opens each
+ * of its parent's store files again, so they would count twice). What it can open on top
+ * is then exactly 1024 - BALLAST - HELD less what other children hold. */
+#define HELD 500
+#define BALLAST 100
+static int held_fds[HELD];
+
+/* How many more store files this workload may open now: one file opened until the store
+ * refuses with EMFILE. -1: something else stopped it. */
+static int free_files(void)
+{
+	static int fds[600];   /* (fewer than the process's own table has left) */
+	int n = 0;
+	for (int i = 0; i < HELD; i++) held_fds[i] = open("held-probe", O_RDONLY | O_CREAT, 0644);
+	while (n < 600 && (fds[n] = open("held-probe", O_RDONLY | O_CREAT, 0644)) >= 0) n++;
+	int limit = n < 600 && errno == EMFILE;
+	if (!limit) printf("c-posix-check: free_files: %d opened, then %s\n", n, n < 600 ? strerror(errno) : "no refusal");
+	for (int i = 0; i < n; i++) close(fds[i]);
+	for (int i = 0; i < HELD; i++) close(held_fds[i]);
+	return limit ? n : -1;
+}
+
+/* `run c-held-person` (its manifest allows the workload 4096 files, which is also what
+ * one person may have open over all workloads): five children open a thousand files
+ * each. The fifth is refused at the person's limit with ENFILE; the store goes on. */
+static void person(void)
+{
+	int total = 0, last = 0, last_errno = 0, pipes[5][2];
+	pid_t kids[5];
+	for (int k = 0; k < 5; k++) {
+		pipe(pipes[k]);
+		kids[k] = fork();
+		if (kids[k] == 0) {
+			int n = 0, report[2];
+			while (n < 1000 && open("held-probe", O_RDONLY | O_CREAT, 0644) >= 0) n++;
+			report[0] = n;
+			report[1] = n < 1000 ? errno : 0;
+			write(pipes[k][1], report, sizeof report);
+			for (;;) pause();
+		}
+		int report[2] = { -1, -1 };
+		read(pipes[k][0], report, sizeof report);
+		total += report[0] > 0 ? report[0] : 0;
+		last = report[0];
+		last_errno = report[1];
+		if (k < 4 && report[0] != 1000) break;
+	}
+	step("five processes of one workload open a thousand files each: the person's limit of 4096 stops the fifth with ENFILE", total == 4096 && last == 96 && last_errno == ENFILE, "%d open in all, the last opened %d, then %s", total, last, strerror(last_errno));
+	int fd = open("held-probe", O_RDONLY), e = errno;
+	step("the parent is refused too, and the store still answers", fd == -1 && e == ENFILE && access("held-probe", R_OK) == 0, "%d %s", fd, strerror(e));
+	struct timespec a;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (int k = 0; k < 5; k++) if (kids[k] > 0) kill(kids[k], SIGKILL);
+	for (int k = 0; k < 5; k++) if (kids[k] > 0) waitpid(kids[k], NULL, 0);
+	int n = 0;
+	static int fds[1000];
+	while (n < 1000 && (fds[n] = open("held-probe", O_RDONLY)) >= 0) n++;
+	long ms = ms_since(&a);
+	for (int i = 0; i < n; i++) close(fds[i]);
+	step("the five killed, their 4096 files are released", n == 1000, "%d opened here %ld ms after the kill", n, ms);
 }
 
 /* `run c-held-check`: what a program held at the store is released when it ends, however
@@ -2033,9 +2085,22 @@ static long ms_since(const struct timespec *a)
 static void held(void)
 {
 	/* (Its files are in the folder it starts in, its own.) */
+	int ballast_ready[2];
+	char up = 0;
+	pipe(ballast_ready);
+	pid_t ballast = fork();
+	if (ballast == 0) {
+		int ok = 1;
+		for (int i = 0; i < BALLAST; i++) ok &= open("held-probe", O_RDONLY | O_CREAT, 0644) >= 0;
+		write(ballast_ready[1], ok ? "y" : "n", 1);
+		for (;;) pause();
+	}
+	close(ballast_ready[1]);
+	read(ballast_ready[0], &up, 1);
+	close(ballast_ready[0]);
 	int free0 = free_files();
-	step("the store limits this program's open files", free0 > 100, "%d free", free0);
-	if (free0 <= 100) return;
+	step("a workload may have 1024 store files open over its processes, and is refused the next with EMFILE", up == 'y' && free0 == 1024 - BALLAST - HELD, "a child holds %d, this program %d, and it can open %d more", BALLAST, HELD, free0);
+	if (free0 <= 100) { kill(ballast, SIGKILL); return; }
 
 	/* A child with 50 files and two locks, killed. */
 	int ready[2];
@@ -2084,6 +2149,7 @@ static void held(void)
 	close(l);
 	close(f);
 
+	/* (The rounds without the files held for counting: each child would open them all.) */
 	/* 300 children, each with files of its own and one as its output, killed at once, a
 	 * little later, while waiting, or after becoming another program. */
 	int bad = 0, execs = 0;
@@ -2119,15 +2185,22 @@ static void held(void)
 		if (after == free0) took = ms_since(&a) - rounds;
 		else usleep(20000);
 	}
+	kill(ballast, SIGKILL);
+	waitpid(ballast, NULL, 0);
 	step("300 children forked and killed (75 of them as they became another program): nothing stays open", bad == 0 && took >= 0 && took < 1000, "%d not as expected, %d free of %d, %ld ms after the last; the rounds took %ld ms", bad, after, free0, took, rounds);
 	(void)execs;
 }
 
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "held-person")) {
+		person();
+		puts(failed ? "c-posix-check: held-person FAILED" : "c-posix-check: held-person OK");
+		return failed != 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "held")) {
-		six_calls();
 		held();
+		six_calls();
 		puts(failed ? "c-posix-check: held FAILED" : "c-posix-check: held OK");
 		return failed != 0;
 	}

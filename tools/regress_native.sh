@@ -14,7 +14,7 @@ done
 python tools/test_app_compat.py --run "c-signal-check int" --type "\x03" --expect "int OK" --timeout 60 > $R/console-int.txt 2>&1; echo "== c-signal-check int (Ctrl-C at the console): rc=$?" >> $R/summary.txt
 python tools/test_app_compat.py --before "policy allow run program:c-sock-child to svc:c-sock-check" --before "run c-sock-peer" --run "run c-sock-check" --expect "sockets OK" --timeout 150 > $R/sockets.txt 2>&1; echo "== c-sock-check (TCP sockets across spawn): rc=$?" >> $R/summary.txt
 python tools/test_app_compat.py --before "policy allow run program:c-sock-child to svc:c-fork-check" --run "run c-fork-check => fork OK" --run "run c-exec-check => exec OK" --run "run c-prefork-check => c-prefork-check: OK" --run "run dyn-fork-check => fork OK" --timeout 150 > $R/fork.txt 2>&1; echo "== fork, exec, a pre-fork server, fork in a dynamic program: rc=$?" >> $R/summary.txt
-python tools/test_app_compat.py --run "run c-held-check => c-posix-check: held OK" --timeout 200 > $R/held.txt 2>&1; echo "== what an ended program held at the store is released (c-held-check): rc=$?" >> $R/summary.txt
+python tools/test_app_compat.py --run "run c-held-check => c-posix-check: held OK" --run "run c-held-person => c-posix-check: held-person OK" --timeout 300 > $R/held.txt 2>&1; echo "== open-file limits per workload and per person, and what an ended program held is released (c-held-check, c-held-person): rc=$?" >> $R/summary.txt
 python tools/test_app_compat.py posix-serve > $R/posix-serve.txt 2>&1; echo "== posix-serve: rc=$?" >> $R/summary.txt
 python tools/test_services.py --service redis > $R/redis.txt 2>&1; echo "== redis: rc=$?" >> $R/summary.txt
 echo "== done" >> $R/summary.txt

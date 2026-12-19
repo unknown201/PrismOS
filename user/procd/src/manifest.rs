@@ -60,6 +60,9 @@ pub struct Manifest {
     /// The memory the workload's principal draws on, MiB (`memory = "6G"`): the budget
     /// procd makes for it on a node (ADR-018 step 3). None: authd's limit.
     pub memory_mib: Option<u64>,
+    /// Store files the workload may have open at once (`open-files = 2048`), in place of
+    /// `store::OPEN_FILES_DEFAULT`; at most `store::OPEN_FILES_MAX`.
+    pub open_files: Option<u64>,
 }
 
 /// `"6G"`, `"512M"`, `"6GiB"`, `"1536MiB"`, `"1T"` (powers of 1024) in MiB; a bare number is
@@ -98,6 +101,7 @@ impl Manifest {
             writes: Vec::new(),
             accept: Vec::new(),
             memory_mib: None,
+            open_files: None,
             components: alloc::vec![Component {
                 name: String::from(program),
                 binary: String::from(program),
@@ -126,6 +130,7 @@ impl Manifest {
             writes: Vec::new(),
             accept: Vec::new(),
             memory_mib: None,
+            open_files: None,
         };
         #[derive(PartialEq)]
         enum Section {
@@ -217,6 +222,10 @@ impl Manifest {
                     "memory" => {
                         let v = parse_string(value).unwrap_or_else(|| String::from(value));
                         m.memory_mib = Some(parse_size_mib(&v).ok_or_else(|| alloc::format!("line {}: memory is a size such as \"6G\" or \"512M\"", lineno + 1))?);
+                    }
+                    "open-files" => {
+                        let max = prism_abi::store::OPEN_FILES_MAX;
+                        m.open_files = Some(value.trim().parse::<u64>().ok().filter(|n| (1..=max).contains(n)).ok_or_else(|| alloc::format!("line {}: open-files is a number from 1 to {max}", lineno + 1))?);
                     }
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
@@ -368,6 +377,11 @@ impl Manifest {
         if m.components.is_empty() {
             // A manifest without components describes a single program of that name.
             m.components = Manifest::single(program, "").components;
+        }
+        if let Some(n) = m.open_files {
+            for c in &mut m.components {
+                c.services.push(alloc::format!("files={n}"));
+            }
         }
         if let Some(mib) = m.memory_mib {
             // Every component's start sizes the principal's budget from it.

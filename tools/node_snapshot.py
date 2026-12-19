@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import test_gate_upload as gate
+import qemu_tmp  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
@@ -55,7 +56,7 @@ def fetch(line, done, names, what, seconds=1500, least=100_000, tag='node-snapsh
             '-device', 'ide-hd,drive=probe-boot,bootindex=0']
     log = open(OUT / f'{tag}-serial.log', 'wb')
     errors = open(OUT / f'{tag}-qemu.log', 'wb')
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, env=qemu_tmp.env(gate.SERIAL), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     serial = None
     try:
         serial = gate.connect(gate.SERIAL)

@@ -28,6 +28,7 @@ import re
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402
 import sys
 import tarfile
 import time
@@ -296,7 +297,7 @@ def main():
              '-device', 'ide-hd,drive=probe-boot,bootindex=0']
     results = []
     with open(OUT / 'app-compat-serial.log', 'wb') as log, open(OUT / 'app-compat-qemu.log', 'wb') as errors:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, env=qemu_tmp.env(SERIAL),
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             deadline, serial = time.monotonic() + 30, None

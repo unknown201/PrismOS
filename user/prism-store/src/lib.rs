@@ -252,6 +252,11 @@ impl Store {
         Ok((r.word(0), r.word(1)))
     }
 
+    /// procd's word that a process it started belongs to a workload (`HOLDER`).
+    pub fn holder(&self, kernel_pid: u64, workload: u64, open_files: u64, principal: u32) -> R<()> {
+        self.call(ipc::Message::new(s::HOLDER).word(kernel_pid).word(workload).word(open_files).word(principal as u64)).map(|_| ())
+    }
+
     fn call(&self, m: ipc::Message<'static>) -> R<ipc::Reply> {
         let label = m.label() as usize;
         let started = prism_rt::sys::uptime_us();

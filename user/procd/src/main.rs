@@ -898,10 +898,11 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
         t.next_pid - 1
     });
     let _ = thread::process_set_exit_notification(cap, t.exit_ntf, 1);
+    let kpid = store_named(cap, badge, services);
     t.procs.push(Proc {
         pid,
         cap,
-        kpid: thread::process_kernel_pid(cap).unwrap_or(0),
+        kpid,
         binary: String::from(binary),
         linuxd,
         badge,
@@ -1758,6 +1759,22 @@ fn manifest_programs() -> Vec<String> {
 /// Whether a process is a native program on a network (its own interface, or the node's
 /// through `net`): netd is told when such a one ends. A Linux program's sockets are its
 /// linuxd's, which ends with it.
+/// A process was started: the store is told which workload it belongs to and how many
+/// files that workload may have open (`store::HOLDER`). The workload is the one its
+/// start named (`storegroup=`, which a child has from its parent), or else its console
+/// session: every program typed there counts together. Returns the kernel's pid, by
+/// which the process names itself at the store.
+fn store_named(cap: CapSlot, badge: u64, services: &[String]) -> u64 {
+    let kpid = thread::process_kernel_pid(cap).unwrap_or(0);
+    let number = |key: &str| services.iter().find_map(|s| s.strip_prefix(key)).and_then(|v| v.parse::<u64>().ok());
+    let group = number("storegroup=").unwrap_or(1 << 63 | badge & !(1 << 63));
+    let limit = number("files=").unwrap_or(prism_abi::store::OPEN_FILES_DEFAULT);
+    if kpid != 0 {
+        let _ = prism_store::Store(STORE).holder(kpid, group, limit, auth::principal_of(badge));
+    }
+    kpid
+}
+
 /// A process has ended, however it ended (it exited, was killed, faulted, went with its
 /// workload, or became another program): the store closes the files it had open and
 /// ends its watches. A kill closes nothing in the process itself, and what stayed open
@@ -1884,6 +1901,12 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
     let mut placed: Vec<(String, u32)> = Vec::new();
     let mut first: Option<(u64, String)> = None;
     let mut local: Vec<u64> = Vec::new();
+    // One workload at the store, whatever its components and their children (`store_named`).
+    // A command typed at a console is of its console session's instead.
+    let store_group = (manifest.kind != "command").then(|| {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        (sys::uptime_us() << 12 | NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xfff) & !(1 << 63)
+    });
     // Constrained components first so they claim their nodes before the free ones spread.
     let mut order: Vec<&manifest::Component> = manifest.components.iter().collect();
     order.sort_by_key(|c| (c.requires.is_empty(), c.placement != Placement::Fixed, c.prefer.is_empty()));
@@ -1898,6 +1921,9 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         // May they run it, and which services may it have? (Every component, before any
         // starts: refused means nothing runs.)
         let mut services = shares::check(badge, &manifest.name, gate(badge, &manifest.name, &c.services)?)?;
+        if let Some(id) = store_group {
+            services.push(alloc::format!("storegroup={id}"));
+        }
         if !vifs.is_empty() && services.iter().any(|s| s == "net" || s == "linux") {
             services.extend(vifs.iter().cloned());
         }
@@ -2628,10 +2654,11 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         history.push(alloc::format!("arrived on {node} at {} s with {what}", sys::uptime_ms() / 1000));
         let badge = badge_of(&tr.services);
         let user = t.procs.iter().find(|p| p.badge == badge).map(|p| p.user.clone()).unwrap_or_else(|| alloc::format!("#{}", auth::principal_of(badge)));
+        let kpid = store_named(process, badge, &tr.services);
         t.procs.push(Proc {
             pid,
             cap: process,
-            kpid: thread::process_kernel_pid(process).unwrap_or(0),
+            kpid,
             binary: tr.label.split('/').next().unwrap_or("").to_string(),
             linuxd: instance.map(|(_, ep)| ep).unwrap_or(0),
             badge,

@@ -33,7 +33,8 @@
 //!   in full for each) and how many there are, against the person's quota from the access
 //!   table (by default a quarter of this store's data partition and 50000 nodes). A write,
 //!   truncate or create past it answers EDQUOT; the owner is charged, whoever writes.
-//! - **Open handles:** 256 per person (EMFILE).
+//! - **Open handles:** 1024 per workload unless its manifest says (EMFILE), 4096 per
+//!   person over all of that person's workloads (ENFILE). Counted, not searched for.
 //! - **Scans:** lookups that walk many entries (FIND, LIST and the folder checks behind
 //!   them, `@digest`) spend a budget of entries refilled at 50000 a second; an empty budget
 //!   answers EAGAIN, so one account cannot keep the store busy walking the tree.
@@ -64,8 +65,17 @@ fn limit(field: Option<&str>, unit: u64) -> Limit {
 
 /// Nodes a person may keep by default.
 pub const DEFAULT_NODES: u64 = 50_000;
-/// Open handles per person.
-pub const HANDLES_PER_PERSON: usize = 256;
+/// Open handles per person, over all the person's workloads.
+pub const HANDLES_PER_PERSON: usize = s::OPEN_FILES_MAX as usize;
+
+/// A workload as procd named it (`store::HOLDER`): its limit, what its processes have
+/// open, and how many of its processes are known.
+#[derive(Default)]
+struct Workload {
+    limit: usize,
+    open: usize,
+    procs: usize,
+}
 /// Entries a person's lookups may walk per second, and at once.
 const SCAN_RATE: i64 = 50_000;
 const SCAN_BURST: i64 = 100_000;
@@ -125,6 +135,11 @@ pub struct Access {
     handles: BTreeMap<u64, u32>,
     /// The process that opened a handle, where it said: its handles close when it is gone.
     holders: BTreeMap<u64, u64>,
+    /// Open handles per principal (what `handles` holds, counted).
+    open: BTreeMap<u32, usize>,
+    /// The processes procd named: kernel pid to (workload, principal).
+    procs: BTreeMap<u64, (u64, u32)>,
+    workloads: BTreeMap<u64, Workload>,
     /// Per owner: (bytes of current content, live nodes).
     usage: BTreeMap<u32, (u64, u64)>,
     /// A person's byte quota when the table says "default".
@@ -295,14 +310,95 @@ impl Access {
     /// `holder`: the process that opened it, if it said (`store::OPEN`).
     pub fn opened(&mut self, handle: u64, c: Caller, holder: u64) {
         self.handles.insert(handle, c.principal);
+        *self.open.entry(c.principal).or_insert(0) += 1;
         if holder != 0 {
             self.holders.insert(handle, holder);
+            if let Some(w) = self.workload_of(holder, c.principal) {
+                w.open += 1;
+            }
         }
     }
 
     pub fn closed(&mut self, handle: u64) {
-        self.handles.remove(&handle);
-        self.holders.remove(&handle);
+        let Some(principal) = self.handles.remove(&handle) else { return };
+        if let Some(n) = self.open.get_mut(&principal) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.open.remove(&principal);
+            }
+        }
+        if let Some(holder) = self.holders.remove(&handle)
+            && let Some(w) = self.workload_of(holder, principal)
+        {
+            w.open = w.open.saturating_sub(1);
+        }
+    }
+
+    /// The workload a handle of `principal` opened by process `holder` counts in: the one
+    /// procd named for that process, if the process is that principal's (a program that
+    /// names a process of somebody else's is counted for its person alone).
+    fn workload_of(&mut self, holder: u64, principal: u32) -> Option<&mut Workload> {
+        match self.procs.get(&holder) {
+            Some(&(id, owner)) if owner == principal => self.workloads.get_mut(&id),
+            _ => None,
+        }
+    }
+
+    /// May the caller open one more file? `EMFILE`: its workload has its limit open;
+    /// `ENFILE`: its person has, over every workload. The machine and admins have none.
+    pub fn may_open(&mut self, c: Caller, holder: u64) -> Result<(), u64> {
+        if c.full() {
+            return Ok(());
+        }
+        if self.handles_of(c.principal) >= HANDLES_PER_PERSON {
+            return Err(s::ENFILE);
+        }
+        match self.workload_of(holder, c.principal) {
+            Some(w) if w.open >= w.limit => Err(s::EMFILE),
+            _ => Ok(()),
+        }
+    }
+
+    /// procd's word (`store::HOLDER`): process `holder` of `principal` is of workload `id`.
+    /// What it opened before the word came counts from now on.
+    pub fn named(&mut self, holder: u64, id: u64, limit: u64, principal: u32) {
+        if holder == 0 || self.procs.contains_key(&holder) {
+            return;
+        }
+        let held = self.holders.iter().filter(|&(h, &p)| p == holder && self.handles.get(h) == Some(&principal)).count();
+        self.procs.insert(holder, (id, principal));
+        let w = self.workloads.entry(id).or_default();
+        w.limit = (limit.clamp(1, s::OPEN_FILES_MAX)) as usize;
+        w.procs += 1;
+        w.open += held;
+    }
+
+    /// The process is gone (its handles are closed already): its workload goes with its
+    /// last process.
+    pub fn gone(&mut self, holder: u64) {
+        if let Some((id, _)) = self.procs.remove(&holder)
+            && let Some(w) = self.workloads.get_mut(&id)
+        {
+            w.procs = w.procs.saturating_sub(1);
+            if w.procs == 0 {
+                self.workloads.remove(&id);
+            }
+        }
+    }
+
+    /// A process's workload as counted: (open, limit, its processes, handles this process
+    /// holds), for the line said at a limit.
+    pub fn workload(&self, holder: u64) -> (usize, usize, usize, usize) {
+        let own = self.holders.values().filter(|&&p| p == holder).count();
+        match self.procs.get(&holder).and_then(|(id, _)| self.workloads.get(id)) {
+            Some(w) => (w.open, w.limit, w.procs, own),
+            None => (0, 0, 0, own),
+        }
+    }
+
+    /// (processes named, workloads, handles open): for the periodic line.
+    pub fn held(&self) -> (usize, usize, usize) {
+        (self.procs.len(), self.workloads.len(), self.handles.len())
     }
 
     /// The handles a process opened and has not closed.
@@ -430,7 +526,7 @@ impl Access {
     }
 
     pub fn handles_of(&self, principal: u32) -> usize {
-        self.handles.values().filter(|&&p| p == principal).count()
+        self.open.get(&principal).copied().unwrap_or(0)
     }
 
     /// Whether the caller may start a lookup that walks entries now (its budget refills

@@ -4134,10 +4134,81 @@ pass. `node-bun` fails in its two bun cases as before. `stress` stopped at `mixe
 except `exitbusy`, which failed before this work too. Not run again: Node's test
 groups, libc-test, CPython's test suite.
 
-The limit stays 256 open files a person. It should become a limit per workload, with
-a larger one per person above it: one person's workloads now starve each other at 256
-(the test suite's four workers and their children came close without any leak), and a
-PostgreSQL with a few dozen backends will need more than 256 by itself.
+### Open files: a limit per workload, a larger one per person (2026-12-19)
+
+Before: 256 open store files a person, over everything that person ran. One person's
+workloads starved each other (CPython's test suite with four workers came close
+without any leak), and a PostgreSQL with a few dozen backends needs more by itself.
+
+Now:
+
+| Limit | Default | Set by | Refusal |
+|---|---|---|---|
+| A workload, over all its processes | 1,024 (`store::OPEN_FILES_DEFAULT`) | `open-files = N` in the manifest's `[program]`, 1 to 4,096; a manifest asking for more is refused when read | `EMFILE` |
+| A person, over all workloads | 4,096 (`store::OPEN_FILES_MAX`, the node's maximum) | fixed | `ENFILE` |
+
+- **What a workload is.** procd gives every start of a manifest an id, the same for
+  all its components and for every child they fork or spawn (it travels with the
+  rights a child gets from its parent, as `principal=` does). The commands typed at a
+  console are one workload per session: the id is the session's badge. procd tells the
+  store which process is of which workload when it starts one (`store::HOLDER`, from
+  the system principal only, beside the `HOLDER_GONE` it already sends at the end).
+- **casd counts, it does not search.** One number per person and one per workload,
+  changed at open and close; the old check walked every open handle at each open. A
+  workload's entry goes with its last process. A process the store was not told about
+  (a Linux program under the node-wide linuxd, a system service) counts for its person
+  only. The machine and admins have no limit, as before.
+- **A program naming somebody else's process** as the opener is counted for its own
+  person alone; it cannot use up another workload's limit.
+- **Nothing at a limit harms casd.** A refused open allocates nothing. casd says who
+  is at which limit on the console (at most every five seconds each) and, every
+  30 seconds, how many files are open, with its own memory.
+
+casd's memory (pages of its budget in use, QEMU, 2 CPUs, one 4 KiB file opened again
+and again): 257 MiB with nothing open, 259 MiB with 1,024 open, 266 MiB with 4,096
+open: about 2 KiB an open file, 9 MiB at one person's limit.
+
+No kernel change. The store's format is not touched.
+
+`run c-held-check` and `run c-held-person` (both in `tools/regress_native.sh`):
+
+- A child holds 100 files, the program 500, and it can open exactly 424 more: the
+  1,025th is refused with `EMFILE`. The kill and 300-round steps of the section above
+  then count against that number.
+- `c-held-person` has `open-files = 4096`: five of its processes open a thousand files
+  each; the fifth is refused at its 97th with `ENFILE`, the parent is refused too, the
+  store still answers, and all 4,096 are released 79 to 86 ms after the five are killed.
+
+Known and not changed here: **a forked child opens each of its parent's store files
+again**, so a file inherited over a fork counts twice. A program with more than half
+its limit open cannot fork (the child ends with "an inherited file could not be
+opened"); a prefork server with N workers holds N + 1 times its listening parent's
+files. The store would have to let two processes share one handle to end that. One
+process's own table has 1,024 places, so a single process cannot use an `open-files`
+above that; the larger numbers are for workloads of several processes.
+
+Not tested: the console session as one workload (the code path is the same count,
+keyed by the session's badge), and a manifest refused for `open-files` out of range.
+
+Two things in the test tools, same day:
+
+- `tools/test_app_install.py` read a console line as soon as its start had arrived and
+  then looked in it for what had not been printed yet. Its patterns now end at the end
+  of the line.
+- A test ends its QEMU by killing it, and on Windows QEMU's throwaway disk overlays
+  (`snapshot=on`) then stay in the user's temp folder, several hundred MiB a run. On
+  2026-12-19 they had filled the PC's system disk (1,395 files, 310 GiB), and the next
+  machines failed with "cannot mount the pool: i/o error". `tools/qemu_tmp.py` gives
+  QEMU a temp folder under `out/qemu-tmp/<port>` that is emptied at each start;
+  `test_app_compat.py`, `test_app_install.py` (and so `test_pkg_faults.py`) and
+  `node_snapshot.py` use it. The other test scripts that start QEMU do not yet.
+
+Run on this change (2026-12-19, ports 5900): xtask unit tests pass (15 ok);
+`tools/regress_native.sh`: six parts passed in the chain, the limit checks and redis
+failed there on the full disk and passed when run again after it was cleared;
+`tools/test_app_install.py` PASS. Not run again: `tools/regress_linux.sh`,
+`tools/test_pkg_faults.py`, the Python checks, Node's snapshot build and test groups,
+libc-test.
 
 ### Results (each run once in QEMU, ports 5900)
 

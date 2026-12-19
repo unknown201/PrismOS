@@ -41,6 +41,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_service_caps as vm  # noqa: E402  (boot, Serial, the ports)
+import qemu_tmp  # noqa: E402
 
 ROOT, OUT = vm.ROOT, vm.OUT
 VERSION = '1.0.0'
@@ -104,7 +105,7 @@ def boot(disk):
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{vm.SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
-    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=qemu_tmp.env(vm.SERIAL),
                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     end = time.monotonic() + 30
     while True:
@@ -116,6 +117,12 @@ def boot(disk):
             if time.monotonic() > end or p.poll() is not None:
                 raise
             time.sleep(.1)
+
+
+# A line of the console is read only when it is whole: a pattern that ends in "the rest of
+# the line" would otherwise match the part that has arrived so far, and what is then looked
+# for in the line (a number, its last word) is not there yet.
+EOL = rb'(?=[\r\n])'
 
 
 def wait(sl, pattern, timeout, start):
@@ -181,25 +188,25 @@ def main():
             sl.until(rb'prism> ', 180)
             sl.read_for(3)
             # Not there before the install.
-            m = sl.command('run hello-app', rb'run failed: hello-app: not installed[^\r\n]*', 30)
+            m = sl.command('run hello-app', rb'run failed: hello-app: not installed[^\r\n]*' + EOL, 30)
             print('app-install: before:', m[0].decode(), flush=True)
             sl.command(f'pkg repo 10.0.2.2:{vm.REPO}', rb'prism> ')
             # Content that does not match the index is refused, and leaves nothing.
-            m = sl.command('pkg install bad-app', rb'pkg install: [^\r\n]*', 120)
+            m = sl.command('pkg install bad-app', rb'pkg install: [^\r\n]*' + EOL, 120)
             print('app-install: bad-app:', m[0].decode(), flush=True)
             assert b'BLAKE3 mismatch' in m[0], 'a package with the wrong digest was not refused for it'
-            m = sl.command('run bad-app', rb'run failed: bad-app: not installed[^\r\n]*', 30)
+            m = sl.command('run bad-app', rb'run failed: bad-app: not installed[^\r\n]*' + EOL, 30)
             sl.command('store find incoming', rb'prism> ', 30)
             left = sl.data.decode(errors='replace').replace('\r', '').rsplit('store find incoming', 1)[1]
             print('app-install: after the refusal: bad-app is not installed; `store find incoming`:', ' '.join(left.split()) or '(nothing)', flush=True)
             assert 'bad-app' not in left, 'the refused package left nodes in the store'
             for name in ('node', 'posix-tools', 'hello-app'):
                 at = len(sl.data)
-                m = sl.command(f'pkg install {name}', rb'pkgd: installed ' + name.encode() + rb' [^\r\n]*', 600)
+                m = sl.command(f'pkg install {name}', rb'pkgd: installed ' + name.encode() + rb' [^\r\n]*' + EOL, 600)
                 line = m[0].decode()
                 print('app-install:', line, flush=True)
                 assert line.rstrip().endswith('stored)'), 'the package is not in the store'
-                m = wait(sl, rb'pkgd: ' + name.encode() + rb': streamed in [^\r\n]*', 30, at)
+                m = wait(sl, rb'pkgd: ' + name.encode() + rb': streamed in [^\r\n]*' + EOL, 30, at)
                 line = m[0].decode()
                 print('app-install:', line, flush=True)
                 if name == 'node':
@@ -207,7 +214,7 @@ def main():
                     assert most - before < 4096, f'pkgd grew by {most - before} KiB while it took {node_bytes >> 20} MiB'
                     print(f'app-install: pkgd grew by {most - before} KiB at most while it took {node_bytes >> 20} MiB', flush=True)
             sl.read_for(2)
-            m = sl.command('run hello-app', rb'hello-app: [^\r\n]*', 60)
+            m = sl.command('run hello-app', rb'hello-app: [^\r\n]*' + EOL, 60)
             line = m[0].decode().strip()
             print('app-install:', line, flush=True)
             assert line == want, f'expected {want!r}'
@@ -224,10 +231,10 @@ def main():
             sl = vm.Serial(s, log)
             sl.until(rb'prism> ', 240)
             sl.read_for(3)
-            restored = sorted(set(re.findall(rb'pkgd: restored (?:node|posix-tools|hello-app) [^\r\n]*', sl.data)))
+            restored = sorted(set(re.findall(rb'pkgd: restored (?:node|posix-tools|hello-app) [^\r\n]*' + EOL, sl.data)))
             print('app-install: after the restart:', ' | '.join(r.decode() for r in restored), flush=True)
             assert len(restored) == 3, 'the three packages were not read back from the store'
-            m = sl.command('run hello-app', rb'hello-app: [^\r\n]*', 90)
+            m = sl.command('run hello-app', rb'hello-app: [^\r\n]*' + EOL, 90)
             line = m[0].decode().strip()
             print('app-install: after the restart:', line, flush=True)
             assert line == want, f'expected {want!r}'
