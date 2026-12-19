@@ -4407,6 +4407,17 @@ known. `python-check-handles` OK. CPython's suite ran to its end in 16 min 48 s:
 before), and no start was refused. Not run on this code: `regress_linux.sh`,
 `test_pkg_faults.py`, `test_app_install.py`, Node's tests, libc-test.
 
+**The `c-sock-check` failure, followed up (2026-12-19).** Caught once more in a loop: the
+step "a connected datagram socket keeps its peer when it is passed" — the child took the
+socket, sent its four bytes and left with 0, and the parent's `recv` on the bound socket
+gave -1 (the first failure's step is not known: only the restarted instance's output was
+kept). Counts of whole runs of the check: with the fork gate 2 failures in 41 (the last 32
+in a row passed); with the C library of 97eb46d 0 in 12, and 0 in 4 hand-over runs
+before; with the gate taken out of dcfd481's code 0 in 12. That does not show the gate
+to be the cause, nor clear it: a failure about once in twenty runs would be missed by 28
+runs one time in four. The step now prints `recv`'s error and how long it waited, so the
+next failure says whether the datagram was lost (5 s) or `recv` was refused. Open.
+
 ### Results (each run once in QEMU, ports 5900)
 
 | check | result |

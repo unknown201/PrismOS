@@ -1479,9 +1479,13 @@ static void sockets(void)
 	close(pc);
 	setsockopt(pr, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof utv);
 	char word[8] = "";
+	long pt0 = ms_now();
+	errno = 0;
 	ssize_t pn = recv(pr, word, sizeof word, 0);
+	int pe = errno;
+	long ptook = ms_now() - pt0;
 	rs = finish(pt);
-	step("a connected datagram socket keeps its peer when it is passed: getpeername there, and send without an address arrives", ok && pn == 4 && !memcmp(word, "peer", 4) && rs == 0, "received %zd, child %d", pn, rs);
+	step("a connected datagram socket keeps its peer when it is passed: getpeername there, and send without an address arrives", ok && pn == 4 && !memcmp(word, "peer", 4) && rs == 0, "received %zd (%s, after %ld ms), child %d", pn, strerror(pe), ptook, rs);
 	close(pr);
 	close(psv[0]);
 
