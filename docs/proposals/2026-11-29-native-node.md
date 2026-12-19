@@ -4179,16 +4179,72 @@ No kernel change. The store's format is not touched.
   each; the fifth is refused at its 97th with `ENFILE`, the parent is refused too, the
   store still answers, and all 4,096 are released 79 to 86 ms after the five are killed.
 
-Known and not changed here: **a forked child opens each of its parent's store files
-again**, so a file inherited over a fork counts twice. A program with more than half
-its limit open cannot fork (the child ends with "an inherited file could not be
-opened"); a prefork server with N workers holds N + 1 times its listening parent's
-files. The store would have to let two processes share one handle to end that. One
-process's own table has 1,024 places, so a single process cannot use an `open-files`
-above that; the larger numbers are for workloads of several processes.
+A forked child opened each of its parent's store files again at this point, so an
+inherited file counted twice; the next section ends that. One process's own table has
+1,024 places, so a single process cannot use an `open-files` above that; the larger
+numbers are for workloads of several processes.
 
 Not tested: the console session as one workload (the code path is the same count,
 keyed by the session's badge), and a manifest refused for `open-files` out of range.
+
+### A child holds its parent's open files (2026-12-19)
+
+Before: a child (forked, spawned, or the program a process became by `exec`) got the
+node, flags and position of each of its parent's store files and opened the node
+itself. Three things followed: an inherited file counted once per process (a program
+with more than half its limit open could not fork; a server with N forked workers
+held N + 1 times its files), the position was a copy (a child's write did not move
+its parent's, which `sh -c 'a; b' > file` relies on), and `exec` had to close
+everything and have the new program open it again.
+
+Now a handle at casd has a list of holders, as a socket at netd has:
+
+- **procd's word.** The library lists the store handles in a child's start block to
+  procd (`link::FILE_OFFER`, as it does the sockets). When procd has made the child's
+  process it tells the store that the child holds them with its parent
+  (`store::SHARE`, from the system principal only, taken only for handles the parent
+  itself holds), before the parent's `fork`, `posix_spawn` or `exec` request returns:
+  the parent cannot have closed one in between. The child takes the handles from its
+  start block (`link::FILES_HELD` says that the store took procd's word).
+- **Close.** `store::CLOSE` says who closes. The handle closes with its last holder; a
+  holder that ends is taken off by `HOLDER_GONE` as before. A close from a process
+  that is not a holder closes nothing; if it came from a child before procd's word
+  for it arrived, that word is then not taken.
+- **Counted once**, in the workload of the process that opened it, until it closes.
+- **One position.** From the moment a handle is handed on, its descriptors use a
+  position kept at the store (`store::POS`: read, set, or add-and-return, so a write
+  or a read takes its range in one step). A file that was never handed on keeps its
+  position in the library and costs no extra call. `O_APPEND` writes go to the end as
+  before.
+- **exec.** The new program holds the files (procd's word); the old process's hold
+  ends with it. Close-on-exec files are not in the block and close with the old
+  process.
+- **A descriptor passed over a socket** (`SCM_RIGHTS`): the sender has the store hold
+  the handle for the receiver (`store::LEND`), the receiver takes it (`store::JOIN`).
+  Should the lend fail, the receiver opens the node as before. A descriptor that is
+  sent and never received stays held until the sender ends.
+- A process can use only handles of its own principal, as before; holding decides
+  when a handle closes and where it counts, not who may use it.
+
+No kernel change. The store's format is not touched (holders and positions are in
+casd's memory).
+
+`run c-held-check` (in `tools/regress_native.sh`), with a child holding 100 files all
+the while:
+
+- A process opens 900 files and forks ten children: 24 more can be opened, as with
+  the 900 alone.
+- Five children are killed, then the parent: still 24 (the other five hold the 900).
+  The last five are killed: all are released within 99 ms.
+- A forked child writes `bb` after its parent's `aa`; the parent's next write lands
+  behind it and its position is 6.
+- A file's descriptor is sent over a socket pair and closed by the sender; the
+  receiver writes at the sender's position.
+
+Not done: the same for a Linux program under linuxd (it keeps its own table of open
+files and its own fork). A file unlinked while open is removed when the process that
+unlinked it closes its last descriptor of it, also if a child still holds the handle
+(as before this change).
 
 Two things in the test tools, same day:
 

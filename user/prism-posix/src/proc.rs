@@ -239,6 +239,10 @@ pub(crate) fn after_fork() {
     // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
     unsafe {
         IDS.force_unlock();
+        // (The parent's link thread holds this while it asks procd for signals: a fork at
+        // that moment left it held in the child, whose `execve` then waited for ever.)
+        TAKING.force_unlock();
+        FILE_OFFERS.force_unlock();
         SHARED.force_unlock();
         BLOCK.force_unlock();
         PARSED.force_unlock();

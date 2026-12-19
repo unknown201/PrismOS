@@ -2308,6 +2308,35 @@ int main(int argc, char **argv)
 		return failed != 0;
 	}
 	if (argc > 1 && !strcmp(argv[1], "held")) {
+		/* First, with no time passed since this program's start: a forked child becomes
+		 * another program while it has a file of its parent's (kept, close-on-exec, or
+		 * closed first), as Python's subprocess does it. (A fork in the moment the
+		 * library's own thread asked procd for signals left a lock held in the child,
+		 * and its execve waited for ever: 2026-12-19.) */
+		int became = 0;
+		for (int variant = 0; variant < 4; variant++) {
+			int fd = open("exec-kept", O_WRONLY | O_CREAT | (variant & 1 ? O_CLOEXEC : 0), 0644);
+			for (int i = 0; i < 5; i++) {
+				int ep[2], st = -1;
+				char c;
+				pipe2(ep, O_CLOEXEC);
+				pid_t pid = fork();
+				if (pid == 0) {
+					close(ep[0]);
+					if (variant & 2) close(fd);
+					execl("/bin/sleep", "sleep", "0", (char *)0);
+					_exit(127);
+				}
+				close(ep[1]);
+				long n = read(ep[0], &c, 1);
+				close(ep[0]);
+				waitpid(pid, &st, 0);
+				became += n == 0 && st == 0;
+			}
+			close(fd);
+		}
+		unlink("exec-kept");
+		step("a forked child with a file of its parent's becomes another program (20 times, from this program's first moment)", became == 20, "%d of 20", became);
 		held();
 		six_calls();
 		puts(failed ? "c-posix-check: held FAILED" : "c-posix-check: held OK");
