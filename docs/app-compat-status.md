@@ -20,7 +20,7 @@ deployed to a VM. The details and every result are in
 | Go | No | Yes: static Go binaries run unchanged (cloudreve) | Go makes Linux system calls itself, with no libc underneath: native Go is a port of Go's runtime (a new GOOS). Needs the Go source (a download) and a decision that it is worth it; until then Go stays on the Linux layer |
 | Python | No | Yes: CPython in a root archive (the `site` service, the loader's Python suite, Frigate) | Native CPython needs its source (a download) and a cross build without running configure tests on the target. What it would use is there since this round (fork, exec, process groups, System V and POSIX shared memory). Wheels with compiled Linux modules stay on the Linux layer in any case |
 | bun | No | Partly: the baseline build runs scripts and `Bun.serve`; it needs a CPU with SSE4.2 (QEMU `-cpu max`) | A plan is written (proposal, "A native bun: the plan"); nothing downloaded. Waits on Josh's yes to the downloads listed there by name, the bun source first |
-| Shells | No POSIX shell. PrismOS's own console is not one | Yes: busybox `sh` in a root archive | A native `sh` (dash or busybox ash) needs its source: a download. What it calls is there (fork, exec, wait, pipes, process groups, sessions, signals); a controlling terminal for job control is not, and has not been tried. Without a shell, `system()`, `popen()` and `wordexp()` fail (five libc-test cases are left out for it) |
+| Shells | Yes: busybox 1.38's `sh` (ash) and 48 of the usual tools as one native program, the package `posix-tools` (`pkg install posix-tools`). `/bin/NAME` and `#!` scripts work; `system()`, `popen()` and `wordexp()` work. Node's child-process group: 110 of 122 | Yes: busybox `sh` in a root archive | No controlling terminal, so no job control or line editing in an interactive shell; no help texts; limits cannot be changed (`ulimit -n`). Four of the five libc-test cases left out for the missing shell are back and pass; `wordexp` stays out (musl's own design, see the proposal) |
 | Databases | SQLite inside Node (`node:sqlite`). A pre-fork server in PostgreSQL's shape passes (`run c-prefork-check`) | Yes: redis 7.2 with background save, SQLite under Python | PostgreSQL natively: its source (a download), and a shell, because `initdb` and `pg_ctl` start programs through `sh`. Open before durability can be claimed: what the store promises at `fsync` has to be stated (the folder mode and time question is with Josh). redis natively: its source (a download); its background save is fork, which is there |
 | .NET | No | Not tried | Dropped on 2026-11-29 (last section) |
 
@@ -75,10 +75,10 @@ form is scoped under "Importing a Docker image" below; not built.
 
 | For | What | State |
 |---|---|---|
-| A native shell | dash or busybox source | not asked for by name yet |
-| PostgreSQL natively | PostgreSQL source; then a shell (above) | not asked for by name yet |
-| bun natively | the list in the proposal, the bun source first | listed, not approved |
-| Python natively | CPython source | not asked for by name yet |
+| A native shell | busybox source | approved 2026-12-19, fetched, built: done |
+| PostgreSQL natively | PostgreSQL 19.0 source: approved, fetched. Its archive has no generated parser files, so the build needs bison and flex on the PC (WinFlexBison) | waits on Josh's answer about bison and flex |
+| bun natively | bun 1.4.5 source, the Windows bun, the WebKit archive, the Rust nightly, 22 libraries, Node headers: approved 2026-12-19, fetched and verified. Oven's own ninja and the pinned CMake are not approved and not fetched | in work |
+| Python natively | CPython source | approved 2026-12-19, not fetched yet |
 | redis natively | redis source | not asked for by name yet |
 | Go natively | Go source, and whether the port is worth it | a decision first |
 | Durability claims | what the store promises at `fsync`; folder mode and time | with Josh |

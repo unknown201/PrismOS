@@ -550,6 +550,21 @@ fn console_write(data: &[u8]) -> R {
     Ok(data.len() as i64)
 }
 
+/// The folder a `chdir(path)` from `cwd` would lead to, or why there is none. Nothing
+/// changes: `posix_spawn` asks this before it starts a child with such a file action,
+/// since the error is the caller's to get (a started child could only end).
+pub(crate) fn folder_from(cwd: &str, path: &str) -> Result<String, i64> {
+    let path = real(&absolute(cwd, path), true)?;
+    // The folder of the devices: there to be in, with the five names in it.
+    if path == "/dev" {
+        return Ok(path);
+    }
+    match resolve(&path).map_err(errno)?.entry {
+        Entry::Folder(_) => Ok(path),
+        Entry::Node(_) => Err(ENOTDIR),
+    }
+}
+
 impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
@@ -585,19 +600,8 @@ impl Files {
     }
 
     pub(crate) fn chdir(&mut self, path: &str) -> Result<(), i64> {
-        let path = real(&absolute(&self.cwd, path), true)?;
-        // The folder of the devices: there to be in, with the five names in it.
-        if path == "/dev" {
-            self.cwd = path;
-            return Ok(());
-        }
-        match resolve(&path).map_err(errno)?.entry {
-            Entry::Folder(_) => {
-                self.cwd = path;
-                Ok(())
-            }
-            Entry::Node(_) => Err(ENOTDIR),
-        }
+        self.cwd = folder_from(&self.cwd, path)?;
+        Ok(())
     }
 
     pub(crate) fn open_from_cwd(&mut self, path: &str, flags: i64) -> R {

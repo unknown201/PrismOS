@@ -634,10 +634,20 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
         .filter(|r| u32::from_le_bytes(r[0..4].try_into().unwrap()) == FDOP_DUP2)
         .map(|r| i32::from_le_bytes(r[8..12].try_into().unwrap()) as i64)
         .collect();
-    let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&named))?;
-    let mut rest = Writer(Vec::new());
     // SAFETY: `count` records of 32 bytes, the C side's.
     let records = unsafe { bytes(actions, count.checked_mul(32).ok_or(EINVAL)?)? };
+    // A folder to start in that is not there is this call's error, as where the child
+    // is the caller's own copy until it runs the program: asked before anything starts.
+    let mut at_folder = with(|st| String::from(st.files.cwd()));
+    for r in records.chunks_exact(32) {
+        if u32::from_le_bytes(r[0..4].try_into().unwrap()) == FDOP_CHDIR {
+            let to = i64::from_le_bytes(r[24..32].try_into().unwrap());
+            // SAFETY: the action's own path.
+            at_folder = crate::fs::folder_from(&at_folder, unsafe { cstr(to)? })?;
+        }
+    }
+    let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&named))?;
+    let mut rest = Writer(Vec::new());
     for r in records.chunks_exact(32) {
         for i in 0..5 {
             rest.word(u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap()));

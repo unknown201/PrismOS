@@ -134,8 +134,8 @@ index 539e7d9..885e1b6 100644
 +  int err;
 +  int fd;
 +
-+  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID))
-+    return UV_EPERM;
++  if (((options->flags & UV_PROCESS_SETUID) && options->uid != getuid()) || ((options->flags & UV_PROCESS_SETGID) && options->gid != getgid()))
++    return UV_EPERM;  /* one's own ids are no change; any other is refused */
 +
 +  err = posix_spawnattr_init(&attrs);
 +  if (err != 0)

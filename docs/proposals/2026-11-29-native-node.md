@@ -1219,6 +1219,18 @@ repository.
 |---|---|---|---|---|
 | busybox 1.38.0 | https://busybox.net/downloads/busybox-1.38.0.tar.bz2 | 2,695,723 bytes | 34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2 | the published `busybox-1.38.0.tar.bz2.sha256` (same digest), and the detached signature `.sig`: good, Denis Vlasenko, key C9E9 416F 76E6 10DB D09D 040F 47B7 0C55 ACC9 965B (fetched by that fingerprint from keyserver.ubuntu.com into `out/dl/keys`) |
 | PostgreSQL 19.0 | https://ftp.postgresql.org/pub/source/v19.0/postgresql-19.0.tar.bz2 | 23,982,241 bytes | a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d | the published `postgresql-19.0.tar.bz2.sha256` (same digest; PostgreSQL signs no source archives). 19.0 is the newest release the server lists (no 19.1 there on 2026-12-19) |
+| bun 1.4.5 source | git fetch (depth 1) of commit a7733435cf40429e3b35c36072769df2052b80f1 from https://github.com/oven-sh/bun.git, the commit the release `bun-v1.4.5` names | 412 MB with git's data | none: see below | the commit id alone, by git's own object check (`git fsck --strict` clean). Allowed for this case by the coordinator on 2026-12-19. `package.json` says 1.4.5, the version of the `bun-probe` binary held since 2026-11-29 |
+| bun 1.4.5 for Windows | https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-windows-x64.zip | 54,437,990 bytes | 815ab45ec7f549abf87e6869584b506eab088e24225683957b7e150b47d6de30 | the release's `SHASUMS256.txt`, whose signature `.asc` is good: Robobun (Oven), key F3DC C08A 8572 C074 9B3E 1888 8EAB 4D40 A7B2 2B59 (from keys.openpgp.org by that fingerprint). Built from the commit above, so it also vouches for the release being that commit's |
+| WebKit for bun, prebuilt for musl | https://github.com/oven-sh/WebKit/releases/download/autobuild-d6375c72affe0f70222cdcb45012b10f0bf3a9d5/bun-webkit-linux-amd64-musl.tar.gz | 423,672,394 bytes | 2d8065ae6f5db65c4da5aad5136e848d32a732f1df14760be2fda8c4de9cf4ab | the SHA-256 GitHub lists for the release file. bun's tree pins the WebKit commit (d6375c72, in the address), not a hash of the archive |
+| Rust nightly-2026-09-15 (bun's pin): rustc, cargo and rust-std for x86_64-pc-windows-msvc, rust-std for x86_64-unknown-linux-musl, rust-src | https://static.rust-lang.org/dist/2026-09-15/ (`rustc-nightly-…`, `cargo-nightly-…`, `rust-std-nightly-…`, `rust-src-nightly`, each `.tar.xz`) | 78,119,948 + 9,848,716 + 23,743,784 + 41,497,264 + 5,927,464 bytes | fbc4b061…, 13a716fe…, 43c0cbad…, 09546070…, dee5c574… (in full in `channel-rust-nightly.toml` beside them) | each file's `xz_hash` in that day's `channel-rust-nightly.toml`, whose signature is good: Rust Language (Tag and Release Signing Key), 108F 6620 5EAE B0AA A8DD 5E1C 85AB 96E6 FA1B E5FE |
+| bun's 21 pinned libraries | git fetch (depth 1) from github.com of the commit each file of bun's `scripts/build/deps/` names: oven-sh/boringssl fe703e9faa3b; google/brotli db24a98aed38; c-ares/c-ares bc91829cce98; HdrHistogram/HdrHistogram_c 18c7a324383d; google/highway 2607d3b5b011; libarchive/libarchive 27cbc7827172; ebiggers/libdeflate 92e6a0db9fa8; libjpeg-turbo/libjpeg-turbo c85e6b905bf2; randy408/libspng fb768002d428; oven-sh/libuv 8023581113b2; webmproject/libwebp 4fa219123383; oven-sh/lol-html 725ce499aa9b; litespeedtech/ls-hpack cf0f70dd10b3; litespeedtech/ls-qpack 91567706c41c; litespeedtech/lsquic f52c00172e04; oven-sh/mimalloc 92ef6587c57b; h2o/picohttpparser f4d94b48b31e; sru-systems/rust-argon2 ed81866f163f; oven-sh/tinycc 05f0fafaa3be; zlib-ng/zlib-ng 12731092979c; facebook/zstd f8745da6ff1a | 0.5 GB together with git's data (boringssl 296 MB, brotli 90 MB, the rest 25 MB or less each) | none | the commit ids in bun's tree, by git's object check (`git fsck --strict` clean for each). For c-ares and libwebp the tree names a tag object (0b88066f, b7e29b9d); the checkout is the commit the tag points at |
+| Node.js 26.3.0 headers (bun's pin) | https://nodejs.org/dist/v26.3.0/node-v26.3.0-headers.tar.gz | 9,957,179 bytes | fca113c5d5add8bfb1aa31129a24acb8d49aa69ab3c22a2cc569aec88960526d | the release's `SHASUMS256.txt.asc`, signature good: Antoine du Hamel, key 5BE8 A3F6 C8A5 C01D 106C 0AD8 20B1 A390 B168 D356 (one of Node's listed release keys, held from the Node download) |
+| CPython 3.15.3 (the latest stable on 2026-12-19) | https://www.python.org/ftp/python/3.15.3/Python-3.15.3.tar.xz | 26,246,652 bytes | 56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8 | the SHA-256 python.org publishes for the file (its downloads API, `sha256_sum`). The Sigstore bundle beside it was not checked: no Sigstore tool on the PC |
+
+Where bun's source stands: its release commit carries an SSH signature whose key is not
+among the keys its author publishes on GitHub, and the release's signed checksums cover
+the built programs only. So the source rests on the commit id (SHA-1) that the release
+names, fetched over HTTPS from the project's own repository.
 
 Not used: **dash**. Its release folder (gondor.apana.org.au/~herbert/dash/files) answers
 over plain HTTP only (port 443 refuses), and the tag `v0.5.13.6` in its git at
@@ -3908,6 +3920,93 @@ Not run on this head: Node's full tests and cluster group, libuv's suite, libc-t
 the rest of `regress_linux.sh` (Python loader, stress, services, bun), the install,
 package-fault, VLAN and process-tree tests. After the last commit (a change to the
 test program only) just the five `c-oom-check` boots were run.
+
+## Tenth round: a shell and the usual tools (2026-12-19, branch `native-apps`)
+
+No kernel change: the kernel table is as it was. Nothing goes through linuxd.
+
+### What is there
+
+- **One program, `posix-tools`**: busybox 1.38.0 (source row in the table of fetched
+  sources) built with the SDK by `tools/build_posix_tools.py`, static, 1.1 MiB, 49 tools:
+  `sh` (busybox's ash), pwd, env, sed, cat, echo, ls, sleep, true, false, test, `[`,
+  mkdir, rm, cp, mv, head, tail, grep, egrep, fgrep, sort, wc, printf, expr, basename,
+  dirname, tr, cut, uniq, touch, rmdir, ln, chmod, tee, seq, yes, xargs, find, which,
+  uname, mktemp, readlink, realpath, date, awk, stat. busybox's own build system needs a
+  Unix host; the script reads the options and source lists out of busybox's files
+  itself and makes the applet table with the SDK's preprocessor. No patch to busybox.
+- **Names.** PrismOS has no `/bin` folder; a program is a manifest. Each tool is a
+  manifest `bin-NAME` whose binary is `posix-tools`. procd looks for `bin-NAME` first
+  when a C-library program starts `NAME`, so a tool cannot be mistaken for a service of
+  the same name and the existing `posix-*` checks keep theirs. `/bin/NAME` and
+  `/usr/bin/NAME` answer `stat` and `access` when the program exists (a new question of
+  the link to procd, `link::PROGRAM`), which is what `which`, `command -v` and a shell's
+  PATH search ask. `/bin` cannot be listed.
+- **Scripts.** `posix_spawn` and `exec` of a file path that is no program read its first
+  line: `#!interp [arg]` starts `interp`; a file without one is ENOEXEC (the shell then
+  runs it itself, as POSIX says); one without the execute bit is EACCES.
+- **system, popen, wordexp** are musl's own, on `/bin/sh`. Nothing was written for them.
+- **The shell runs the tools in itself** where busybox allows (its "standalone" mode),
+  so `ls | sort` in one shell starts no program for either unless it must fork.
+- **Rights.** A child has the rights its own manifest lists that its parent holds. A
+  tool stands between a program and what the tool starts for it (`sh -c "node x.js"`),
+  so each tool's manifest lists every inheritable right (store, net, spawn, the
+  write-execute grant): it then holds exactly what its caller holds, never more, and
+  what it starts can have the same. Without that, a Node started through a shell by Node
+  lost its JIT grant (13 of Node's tests). Starting a tool is "run program" and open by
+  default like any program; a policy rule on `program:bin-sh` closes it.
+- **The package.** `posix-tools` is a repository package (`pkg install posix-tools`):
+  the program, its manifest and the 48 `bin-*` manifests. `tools/test_app_install.py`
+  installs it beside Node and an app whose script runs a shell pipeline.
+- **Also added in the C library**: `umask` (applied when a file is made; inherited by
+  fork, not carried over spawn or exec), `getrlimit`/`prlimit` (fixed answers; a change
+  is EPERM), `/dev` as a folder to be in, and `posix_spawn` now fails itself with ENOENT
+  or ENOTDIR when the folder to start in is not there (before, the child started and
+  ended with 127).
+
+### Limits
+
+- No help texts (`ls --help` prints nothing useful) and no line editing in an
+  interactive `sh`: the tools are for scripts.
+- Limits cannot be changed (`ulimit -n 64` fails), a user id other than one's own
+  cannot be set, and a program file copied elsewhere cannot be run from its new path
+  (programs are manifests).
+- **dash was not used.** Its official site refused HTTPS and the kernel.org copy has no
+  signature or published hash, so nothing could be checked. busybox's ash is the same
+  family of shell.
+
+### Results
+
+| what | on | result |
+|---|---|---|
+| `run c-sh-check` (system, popen, wordexp, the language, pipelines, files and umask, a background job and trap, scripts, `/bin` questions, posix_spawn of a script, fork and exec of `/bin/sh`) | ed895b9, and again with the rights change | all steps ok. 20 times `system("true")`: 111 to 113 ms; 20 tools from one shell: 21 ms |
+| Node's child-process group, 122 tests, 4 CPUs | before the shell (9df699e) | 70 ok, 44 FAIL, 3 TIMEOUT, 5 skip |
+| the same | ed895b9 | 96 ok, 18 FAIL, 3 TIMEOUT, 5 skip |
+| the same | with the rights change | 109 ok, 6 FAIL, 2 TIMEOUT, 5 skip |
+| the same | with the start-folder and user-id fixes (the commit after ed895b9) | 110 ok, 5 FAIL, 2 TIMEOUT, 5 skip |
+| libc-test with `popen`, `vfork`, `execle-env` and `spawn` put back (they were left out for the missing shell) | the same commit | 119 of 130, the four among the passes; the eleventh not passed is `wordexp`, left out again (below) |
+| `tools/test_app_install.py` with the posix-tools package | ed895b9, and the commit after it | PASS both times |
+| xtask unit tests | ed895b9, and the commit after it | pass (15 result lines, none failed) |
+| `tools/regress_native.sh` | ed895b9 | all seven pass |
+| the same | the commit after it | six parts pass. The two-CPU part failed once at c-signal-check's interval timer (60 ms where about 50 is wanted) while the PC was compiling CPython beside it; that part alone, PC idle, passes |
+| `tools/regress_linux.sh` | ed895b9 | as before: stress and node-bun fail, the rest pass |
+
+The seven that still fail, by cause: `emfile` (lowers a limit with `ulimit -n`),
+`fork-exec-path` (runs a copy of node from another path), `set-blocking` (needs python3
+by that name), `send-boundsocket` and `fork-dgram` (a bound UDP socket handed to a
+child), `pass-fd` (80 children, each with a passed descriptor: the descriptor limit),
+`bad-stdio` (not read yet). `cwd` and `spawnsync-validation-errors` pass since the two
+fixes: a missing start folder is `posix_spawn`'s own error, and libuv's spawn takes one's
+own user and group id (any other is still EPERM).
+
+libc-test's `wordexp` case stays left out, now for another reason than a missing shell:
+musl's wordexp hands the words to `sh -c 'eval ...' sh WORDS REDIRECT`, so `$1`, `$2` and
+`$#` in the words are that shell's own arguments, and a syntax error is printed by the
+outer shell; the case expects neither. Whether it passes with musl on Linux was not
+checked. `run c-sh-check` covers wordexp's ordinary cases.
+
+Not run again after the commit that follows ed895b9: `tools/regress_linux.sh` (programs
+under linuxd do not link the C library that changed).
 
 ## Where the work stands (2026-11-30, third session)
 
