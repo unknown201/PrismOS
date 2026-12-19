@@ -696,16 +696,9 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
     if !services.iter().any(|s| s == "spawn") {
         return Err((EACCES, alloc::format!("{label} may not start programs (its manifest does not list `spawn`)")));
     }
-    if program.is_empty() || program.contains(['/', '\\', ' ']) {
-        return Err((ENOENT, alloc::format!("`{program}` is not a program's name")));
-    }
-    let manifest = crate::load_manifest(program, "").map_err(|e| (ENOENT, e))?;
-    let [component] = manifest.components.as_slice() else {
-        return Err((EINVAL, alloc::format!("{program} is not a single native program")));
-    };
-    if manifest.singleton || !manifest.network.is_empty() || !manifest.networks.is_empty() || manifest.machine || component.services.iter().any(|s| s == "linux" || s == "endpoint") {
-        return Err((EINVAL, alloc::format!("{program} is a workload or a Linux program, not something a program starts as its child")));
-    }
+    let (tool, manifest) = child_program(program)?;
+    let program = tool.as_str();
+    let component = &manifest.components[0];
     // Another program than its own: its principal must be allowed to run that one.
     if label.split('/').next() != Some(program) && badge != 0 {
         prism_rt::auth::check(crate::AUTHD, badge, "run", &alloc::format!("program:{program}")).map_err(|e| (EACCES, alloc::format!("not allowed: {e}")))?;
@@ -729,6 +722,29 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
     // The console the parent handed over (its own); the spawn takes this copy and drops it.
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
+}
+
+/// The program a process means by `program` when it starts a child (`link::SPAWN`,
+/// `link::EXEC`), with its manifest; `link::PROGRAM` asks only whether there is one.
+///
+/// What a C-library program calls `NAME` (`/bin/NAME`, or by its search path) is the POSIX
+/// tool of that name when one is installed, the program `bin-NAME`. The base's own `ls`,
+/// `cat` and the rest are console commands with other arguments; a C program never means
+/// those.
+fn child_program(program: &str) -> Result<(String, crate::manifest::Manifest), (u64, String)> {
+    if program.is_empty() || program.contains(['/', '\\', ' ']) {
+        return Err((ENOENT, alloc::format!("`{program}` is not a program's name")));
+    }
+    let tool = alloc::format!("bin-{program}");
+    let program = if crate::file_bytes(&alloc::format!("{tool}.manifest.toml")).is_some() { tool } else { String::from(program) };
+    let manifest = crate::load_manifest(&program, "").map_err(|e| (ENOENT, e))?;
+    let [component] = manifest.components.as_slice() else {
+        return Err((EINVAL, alloc::format!("{program} is not a single native program")));
+    };
+    if manifest.singleton || !manifest.network.is_empty() || !manifest.networks.is_empty() || manifest.machine || component.services.iter().any(|s| s == "linux" || s == "endpoint") {
+        return Err((EINVAL, alloc::format!("{program} is a workload or a Linux program, not something a program starts as its child")));
+    }
+    Ok((program, manifest))
 }
 
 /// `link::EXEC` by a tree's first process (a workload's, or a command's): another program
@@ -1453,6 +1469,13 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     l.leave_listener(at, caller, false);
                 }
                 ipc::Message::new(0)
+            }
+            link::PROGRAM => {
+                let len = msg.bytes_at(0, &mut scratch);
+                match child_program(core::str::from_utf8(&scratch[..len]).unwrap_or("")) {
+                    Ok(_) => ipc::Message::new(0),
+                    Err((errno, _)) => error(errno),
+                }
             }
             link::UNIX_JOIN => {
                 let mut l = LINKS.lock();

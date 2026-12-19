@@ -26,7 +26,8 @@ pub struct Package {
     pub linux: &'static [&'static str],
     /// `linux/<name>` programs that only the repository has (`optional = true` in their
     /// manifest, never on boot media): installed with the package when the repository
-    /// offers them, not required.
+    /// offers them, not required. Also a native program built outside `cargo xtask build`
+    /// (`posix-tools`): a repository package of that name with `<name>.manifest.toml` in it.
     pub repo: &'static [&'static str],
     /// `linux/<name>` folders that are libraries other programs link (no manifest of their
     /// own): placed here, never required.
@@ -89,6 +90,11 @@ pub const PACKAGES: &[Package] = &[
         runtime: &["frigate-check"],
         ..pkg("frigate", &["linux", "shares", "detect", "recorder"])
     },
+    // `/bin/sh` and the POSIX tools for programs on the C library: busybox built with the
+    // SDK (tools/build_posix_tools.py; docs/proposals/2026-11-29-native-node.md). One
+    // program and a manifest a tool (`bin-sh`, `bin-ls`, ...), which procd gives a C
+    // program that starts `sh` or `ls`. Not on boot media.
+    Package { repo: &["posix-tools"], ..pkg("posix-tools", &[]) },
     // vim and git join this when they are built (Section 5).
     pkg("linux-tools", &["linux", "busybox"]),
     Package {
@@ -114,7 +120,7 @@ pub const PACKAGES: &[Package] = &[
     Package {
         programs: &["posix-check"],
         c_programs: &["c-hello", "c-libc-check", "c-spawn-check", "c-signal-check", "c-posix-check", "c-prefork-check"],
-        manifests: &["posix-jit", "posix-jit-wx", "posix-serve", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-posix-solo", "c-app-check", "c-links-check", "c-watch-check", "c-sock-check", "c-oom-check", "c-sock-peer", "c-fork-check", "c-exec-check", "c-prefork-check", "c-sock-child"],
+        manifests: &["posix-jit", "posix-jit-wx", "posix-serve", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-posix-solo", "c-app-check", "c-links-check", "c-watch-check", "c-sock-check", "c-oom-check", "c-sh-check", "c-sock-peer", "c-fork-check", "c-exec-check", "c-prefork-check", "c-sock-child"],
         linux: &["fsbench-linux"],
         ..pkg(VOLUME_TESTS, &[])
     },

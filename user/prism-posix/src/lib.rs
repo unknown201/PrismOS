@@ -97,6 +97,7 @@ pub mod nr {
     pub const CHOWN: i64 = 92;
     pub const FCHOWN: i64 = 93;
     pub const LCHOWN: i64 = 94;
+    pub const UMASK: i64 = 95;
     pub const FCHOWNAT: i64 = 260;
     pub const READLINKAT: i64 = 267;
     pub const FCHMODAT: i64 = 268;
@@ -196,6 +197,9 @@ pub mod nr {
     pub const GETCWD: i64 = 79;
     pub const UNAME: i64 = 63;
     pub const GETRUSAGE: i64 = 98;
+    pub const GETRLIMIT: i64 = 97;
+    pub const SETRLIMIT: i64 = 160;
+    pub const PRLIMIT64: i64 = 302;
     pub const SYSINFO: i64 = 99;
     pub const SCHED_GETAFFINITY: i64 = 204;
     pub const CHDIR: i64 = 80;
@@ -496,6 +500,43 @@ fn sysinfo(at: i64) -> R {
     Ok(0)
 }
 
+/// The limits a process has (`getrlimit`, `setrlimit`, `prlimit` for the process itself):
+/// the ones this library holds to, as (now, at most). The first thread's stack is 8 MiB
+/// (prism-crt), there are 1024 descriptors, no core file is written. Nothing else is
+/// limited for one process: memory is the workload's budget, which is not a process's
+/// limit. None can be changed: a limit can be set to what it is, any other value is
+/// refused (EPERM), since nothing would hold the process to it.
+fn limit(resource: i64) -> Result<[u64; 2], i64> {
+    Ok(match resource {
+        3 => [8 << 20; 2],
+        4 => [0; 2],
+        7 => [1024; 2],
+        0..=15 => [u64::MAX; 2],
+        _ => return Err(EINVAL),
+    })
+}
+
+fn prlimit(pid: i64, resource: i64, new: i64, old: i64) -> R {
+    if pid != 0 && pid != proc::pid() as i64 {
+        return Err(EPERM);
+    }
+    let now = limit(resource)?;
+    if old != 0 {
+        // SAFETY: the caller's `struct rlimit`.
+        let out = unsafe { bytes_mut(old, 16)? };
+        out[..8].copy_from_slice(&now[0].to_le_bytes());
+        out[8..].copy_from_slice(&now[1].to_le_bytes());
+    }
+    if new != 0 {
+        // SAFETY: the caller's `struct rlimit`.
+        let want = unsafe { bytes(new, 16)? };
+        if want[..8] != now[0].to_le_bytes() || want[8..] != now[1].to_le_bytes() {
+            return Err(EPERM);
+        }
+    }
+    Ok(0)
+}
+
 /// `getrusage` for the process itself: its CPU time (all of it as user time; the kernel
 /// does not split it). The other fields are 0: nothing counts them. A thread's or the
 /// children's usage is not something the kernel tells: EINVAL.
@@ -690,6 +731,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         // File locks may wait for another holder: not under the file layer's lock.
         nr::FLOCK => lock::flock(a, b),
         nr::FCNTL if lock::is_lock_command(b) => lock::fcntl(a, b, c),
+        nr::UMASK => Ok(fs::umask(a)),
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::FALLOCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
@@ -747,6 +789,9 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::UNAME => uname(a),
         nr::SYSINFO => sysinfo(a),
         nr::GETRUSAGE => getrusage(a, b),
+        nr::GETRLIMIT => prlimit(0, a, 0, b),
+        nr::SETRLIMIT => prlimit(0, a, b, 0),
+        nr::PRLIMIT64 => prlimit(a, b, c, d),
         nr::SCHED_GETAFFINITY => cpu_set(a, b, c),
         nr::GETPID => Ok(proc::pid() as i64),
         nr::GETPPID => Ok(proc::ppid() as i64),

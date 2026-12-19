@@ -99,6 +99,9 @@ kind = "service"
 singleton = true
 network = "dhcp"
 jit = "write-execute"
+# (One of the child-process tests has 80 Node processes at once. With the default budget
+# the whole tree is out of memory then, the runner with it.)
+memory = "3072M"
 
 [[component]]
 name = "node-tests"

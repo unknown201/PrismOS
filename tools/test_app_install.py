@@ -7,7 +7,8 @@
 The other checks of `/app` put Node, the app's archive and the manifests on a test
 volume, where procd finds them as part of the boot media. Here they are packages and
 there is no test volume: this PC serves a repository (index.txt and archives, as `cargo
-xtask publish` lays them out) and the node installs `node` (Node itself, 90 MiB) and
+xtask publish` lays them out) and the node installs `node` (Node itself, 90 MiB),
+`posix-tools` (the shell and tools of tools/build_posix_tools.py, which the app uses) and
 `hello-app` (a service's manifest and its app archive, `app = "hello-app-app.tar"`) from
 it with `pkg install`. pkgd streams a package into the store as it arrives
 (user/pkgd/src/stream.rs); procd then starts Node from the store and hands it the app
@@ -62,7 +63,10 @@ MAIN = '''const fs = require('fs');
 const { greet } = require('./lib/greet');
 let refused = 'written';
 try { fs.writeFileSync('/app/new.txt', 'x'); } catch (e) { refused = e.code; }
-console.log(`hello-app: ${greet(fs.readFileSync('/app/data/name.txt', 'utf8').trim())}; ${fs.readdirSync('/app').sort().join(',')}; a write under /app: ${refused}`);
+// The shell and its tools are the package posix-tools.
+let shell;
+try { shell = require('child_process').execSync("printf 'b\\na\\n' | sort | tr '\\n' ,").toString(); } catch (e) { shell = e.code || `status ${e.status}`; }
+console.log(`hello-app: ${greet(fs.readFileSync('/app/data/name.txt', 'utf8').trim())}; ${fs.readdirSync('/app').sort().join(',')}; a write under /app: ${refused}; a shell pipeline: ${shell}`);
 setInterval(() => {}, 1000);
 '''
 GREET = "exports.greet = name => `hello, ${name}, from a package`;\n"
@@ -135,6 +139,10 @@ def main():
     node_line = package(folder, 'node', 'program', {'node': node.read_bytes(), 'node.manifest.toml': node_manifest.read_bytes()})
     node_bytes = int(node_line.split()[4])
     index += node_line
+    # The POSIX shell and tools (tools/build_posix_tools.py): one program, a manifest a tool.
+    tools = OUT / 'posix-tools'
+    assert (tools / 'posix-tools').is_file(), 'no built tools: python tools/build_posix_tools.py'
+    index += package(folder, 'posix-tools', 'program', {'posix-tools': (tools / 'posix-tools').read_bytes(), **{f.name: f.read_bytes() for f in sorted((tools / 'manifests').glob('*.manifest.toml'))}})
     index += package(folder, 'hello-app', 'program', {'hello-app.manifest.toml': MANIFEST.encode(), 'hello-app-app.tar': app})
     # A package whose archive is not what the index says: the digest of other content.
     bad = package(folder, 'bad-app', 'program', {'bad-app.manifest.toml': MANIFEST.replace('hello-app', 'bad-app').encode(), 'bad-app-app.tar': app}).split()
@@ -162,7 +170,7 @@ def main():
     repo = http.server.ThreadingHTTPServer(('127.0.0.1', vm.REPO), Repo)
     threading.Thread(target=repo.serve_forever, daemon=True).start()
     ok = False
-    want = 'hello-app: hello, PrismOS, from a package; data,lib,main.js; a write under /app: EROFS'
+    want = 'hello-app: hello, PrismOS, from a package; data,lib,main.js; a write under /app: EROFS; a shell pipeline: a,b,'
     disk = OUT / 'app-install-disk.qcow2'
     disk.unlink(missing_ok=True)
     subprocess.run([vm.QEMU.parent / ('qemu-img' + vm.QEMU.suffix), 'create', '-q', '-f', 'qcow2', '-F', 'raw', '-b', OUT / 'prismos.img', disk], check=True)
@@ -185,7 +193,7 @@ def main():
             left = sl.data.decode(errors='replace').replace('\r', '').rsplit('store find incoming', 1)[1]
             print('app-install: after the refusal: bad-app is not installed; `store find incoming`:', ' '.join(left.split()) or '(nothing)', flush=True)
             assert 'bad-app' not in left, 'the refused package left nodes in the store'
-            for name in ('node', 'hello-app'):
+            for name in ('node', 'posix-tools', 'hello-app'):
                 at = len(sl.data)
                 m = sl.command(f'pkg install {name}', rb'pkgd: installed ' + name.encode() + rb' [^\r\n]*', 600)
                 line = m[0].decode()
@@ -216,9 +224,9 @@ def main():
             sl = vm.Serial(s, log)
             sl.until(rb'prism> ', 240)
             sl.read_for(3)
-            restored = sorted(set(re.findall(rb'pkgd: restored (?:node|hello-app) [^\r\n]*', sl.data)))
+            restored = sorted(set(re.findall(rb'pkgd: restored (?:node|posix-tools|hello-app) [^\r\n]*', sl.data)))
             print('app-install: after the restart:', ' | '.join(r.decode() for r in restored), flush=True)
-            assert len(restored) == 2, 'the two packages were not read back from the store'
+            assert len(restored) == 3, 'the three packages were not read back from the store'
             m = sl.command('run hello-app', rb'hello-app: [^\r\n]*', 90)
             line = m[0].decode().strip()
             print('app-install: after the restart:', line, flush=True)

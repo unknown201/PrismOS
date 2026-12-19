@@ -1,0 +1,17 @@
+# c-posix-check's shell part: system, popen, wordexp and the tools of the package
+# posix-tools (tools/build_posix_tools.py). Its principal must be allowed the shell and
+# the one tool it starts by name:
+#   policy allow run program:bin-sh to svc:c-sh-check
+#   policy allow run program:bin-ls to svc:c-sh-check
+[program]
+name = "c-sh-check"
+kind = "service"
+singleton = true
+autostart = false
+memory = "96M"
+
+[[component]]
+name = "c-sh-check"
+binary = "c-posix-check"
+args = "sh"
+services = ["store", "spawn"]

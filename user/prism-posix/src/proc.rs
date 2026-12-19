@@ -78,6 +78,64 @@ pub(crate) fn ask(m: ipc::Message) -> Result<ipc::Reply, i64> {
     if r.label() == 1 { Err(r.word(0) as i64) } else { Ok(r) }
 }
 
+/// Whether `name` is a program this one could start as a child (`link::PROGRAM`).
+pub(crate) fn program_exists(name: &str) -> bool {
+    !name.is_empty() && ask(ipc::Message::new(link::PROGRAM).bytes(name.as_bytes())).is_ok()
+}
+
+/// A script, if the path to run is one. A path that is a file (of the store or of the
+/// program's archive) is not a program: programs are installed, never something a
+/// program supplies. Its first line may name its interpreter (`#!/bin/sh`,
+/// `#!/usr/bin/env node`): that program is started with the line's one argument, if any,
+/// and the script's path before the caller's other arguments, as a kernel does it (one
+/// level: the interpreter is a program). Returned: the arguments that take the place of
+/// the caller's first. A file without the line is ENOEXEC (a shell then reads it
+/// itself), one without an execute bit or a folder EACCES. None for any other path: it
+/// names a program by its last part. `/bin`, `/usr/bin` and `/usr/local/bin` hold
+/// programs only and are not looked at.
+///
+/// # Safety
+/// `at` is the C string `path` was read from.
+unsafe fn script(at: i64, path: &str) -> Result<Option<Vec<Vec<u8>>>, i64> {
+    if !path.contains('/') || ["/bin/", "/usr/bin/", "/usr/local/bin/"].iter().any(|d| path.strip_prefix(d).is_some_and(|n| !n.contains('/'))) {
+        return Ok(None);
+    }
+    let files = |n: i64, a: [i64; 6]| with(|st| crate::fs::call(&mut st.files, n, a));
+    let Ok(fd) = files(crate::nr::OPEN, [at, 0x8_0000, 0, 0, 0, 0]) else { return Ok(None) };
+    let (mut head, mut stat) = ([0u8; 256], [0u8; 144]);
+    let read = files(crate::nr::FSTAT, [fd, stat.as_mut_ptr() as i64, 0, 0, 0, 0]).and_then(|_| files(crate::nr::READ, [fd, head.as_mut_ptr() as i64, head.len() as i64, 0, 0, 0]));
+    let _ = files(crate::nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    let Ok(n) = read else { return Err(crate::EACCES) };
+    if u32::from_le_bytes(stat[24..28].try_into().unwrap()) & 0o111 == 0 {
+        return Err(crate::EACCES);
+    }
+    let line = head[..n as usize].split(|b| *b == b'\n').next().unwrap_or(&[]);
+    let Some(line) = line.strip_prefix(b"#!") else { return Err(ENOEXEC) };
+    let mut words = line.trim_ascii().splitn(2, |b| *b == b' ' || *b == b'\t');
+    let interpreter = words.next().unwrap_or(&[]);
+    if interpreter.is_empty() {
+        return Err(ENOEXEC);
+    }
+    let mut first = alloc::vec![interpreter.to_vec()];
+    if let Some(argument) = words.next().map(|w| w.trim_ascii()).filter(|w| !w.is_empty()) {
+        first.push(argument.to_vec());
+    }
+    first.push(path.as_bytes().to_vec());
+    Ok(Some(first))
+}
+
+/// The program and the arguments of a start: the caller's, or a script's interpreter
+/// with the script before the caller's other arguments.
+fn target<'a>(path: &'a str, argv: Vec<&'a [u8]>, first: &'a Option<Vec<Vec<u8>>>) -> Result<(&'a str, Vec<&'a [u8]>), i64> {
+    let (path, argv) = match first {
+        Some(first) => (core::str::from_utf8(&first[0]).map_err(|_| ENOEXEC)?, first.iter().map(|a| a.as_slice()).chain(argv.into_iter().skip(1)).collect()),
+        None => (path, argv),
+    };
+    Ok((path.rsplit('/').next().unwrap_or(path), argv))
+}
+
+const ENOEXEC: i64 = 8;
+
 /// (Asked once; a forked child asks again: it is another process.)
 static IDS: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
 
@@ -563,8 +621,10 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
     // (posix_spawn.c: above the count of actions, whether the child is a detached one.)
     let (count, detached) = (count & 0xffff_ffff, count >> 32 & 1 != 0);
     // SAFETY: the caller's contract.
-    let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
-    let program = path.rsplit('/').next().unwrap_or(path);
+    let (at, path, argv, envp) = unsafe { (path, cstr(path)?, strings(argv)?, strings(envp)?) };
+    // SAFETY: `at` is `path`'s string.
+    let first = unsafe { script(at, path)? };
+    let (program, argv) = target(path, argv, &first)?;
     // The descriptors the file actions copy from: a close-on-exec one that none of them
     // names can never be the child's, and is not sent (a program with several children
     // holds pipes to each; all of them together are more than one spawn carries).
@@ -906,7 +966,8 @@ pub fn group(what: u64, pid: i64, group: i64) -> R {
     ask(ipc::Message::new(link::GROUP).word(what).word(pid as u64).word(group as u64)).map(|r| if what == link::GROUP_SET { 0 } else { r.word(0) as i64 })
 }
 
-/// `execve`: the program named by the last part of `path` takes this process's place
+/// `execve`: the program named by the last part of `path` (or the interpreter of the
+/// script `path` is, see `script`) takes this process's place
 /// (`link::EXEC`): with `argv` and `envp`, the descriptors that are not close-on-exec, the
 /// working directory, and this process's place among the others (its parent waits for
 /// it under the id it knows). Not carried: the signal mask and ignored signals, and the
@@ -921,8 +982,10 @@ pub unsafe fn exec(path: i64, argv: i64, envp: i64) -> R {
         return Err(ENOSYS);
     }
     // SAFETY: the caller's contract.
-    let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
-    let program = path.rsplit('/').next().unwrap_or(path);
+    let (at, path, argv, envp) = unsafe { (path, cstr(path)?, strings(argv)?, strings(envp)?) };
+    // SAFETY: `at` is `path`'s string.
+    let first = unsafe { script(at, path)? };
+    let (program, argv) = target(path, argv, &first)?;
     let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&[]))?;
     let mut rest = Writer(Vec::new());
     rest.text(cwd.as_bytes());

@@ -586,6 +586,11 @@ impl Files {
 
     pub(crate) fn chdir(&mut self, path: &str) -> Result<(), i64> {
         let path = real(&absolute(&self.cwd, path), true)?;
+        // The folder of the devices: there to be in, with the five names in it.
+        if path == "/dev" {
+            self.cwd = path;
+            return Ok(());
+        }
         match resolve(&path).map_err(errno)?.entry {
             Entry::Folder(_) => {
                 self.cwd = path;
@@ -688,11 +693,11 @@ impl Files {
                         shm_folder(path);
                         in_a_folder(path)?;
                         // (0644 is what a file without the attribute shows.)
-                        // The file creation mask is 022, fixed (there is no `umask` call).
+                        // The file creation mask (`umask`) takes its bits off.
                         // The mode is part of the creation: set afterwards it was a
                         // second event for whoever watches the folder (IN_ATTRIB after
                         // IN_CREATE; libuv's fs_event_watch_dir counts events).
-                        let mode = mode & 0o755;
+                        let mode = mode & 0o777 & !(MASK.load(core::sync::atomic::Ordering::Relaxed) as i64);
                         let born = alloc::format!("{mode:o}");
                         let id = st.create_with(&[], Some(path), false, (mode != 0o644).then_some(("posix.mode", born.as_str()))).map_err(errno)?;
                         Kind::File { handle: 0, id, pos: 0 }
@@ -1066,6 +1071,17 @@ fn library_length(path: &str) -> Option<(u64, u64)> {
     Some((id, len))
 }
 
+/// The file creation mask: the permission bits a new file does not get. 022 at start.
+/// A forked child has its parent's; a program started by `posix_spawn` or `exec` starts
+/// at 022 again (the mask is not handed over). Folders are not touched by it: the store
+/// keeps no mode for a folder.
+static MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0o022);
+
+/// `umask`: sets the mask, returns the one before.
+pub fn umask(mask: i64) -> i64 {
+    MASK.swap(mask as u32 & 0o777, core::sync::atomic::Ordering::Relaxed) as i64
+}
+
 /// `chmod`: a store file's permission bits, kept as its `posix.mode` attribute (octal, as
 /// linuxd and casd read it). A folder keeps none, and a device file's are not a program's
 /// to change.
@@ -1129,9 +1145,19 @@ fn access(path: &str, want: i64) -> R {
         },
         Err(_) if library_length(path).is_some() => 0o555,
         Err(_) if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") => 0o620,
+        Err(_) if path == "/dev" => 0o555,
+        Err(_) if program_at(path).is_some_and(crate::proc::program_exists) => 0o555,
         Err(e) => return Err(errno(e)),
     };
     if (mode >> 6) as i64 & want == want { Ok(0) } else { Err(EACCES) }
+}
+
+/// The program `/bin/NAME` or `/usr/bin/NAME` is, if the path has that shape. A program
+/// this one may start is there as a file to look at (a shell searches its PATH with
+/// `stat`, a program looks for `/bin/sh` before it uses it): 0555, no content to read.
+/// The two folders themselves are not there (nothing lists the programs).
+fn program_at(path: &str) -> Option<&str> {
+    path.strip_prefix("/bin/").or_else(|| path.strip_prefix("/usr/bin/")).filter(|n| !n.is_empty() && !n.contains('/'))
 }
 
 /// `follow`: `stat`; not: `lstat`, which shows a link itself.
@@ -1151,7 +1177,12 @@ fn stat_path(path: &str, at: i64, follow: bool) -> R {
         Err(e) => {
             return match library_length(path) {
                 Some((id, len)) => put_stat(at, 0x4c49_4200_0000_0000 | id, S_IFREG | 0o555, len, 0),
-                None => Err(errno(e)),
+                None if path == "/dev" => put_stat(at, 2, S_IFDIR | 0o555, 0, 0),
+                None => match program_at(path) {
+                    // (The number: the name's bytes folded, under a prefix of its own.)
+                    Some(name) if crate::proc::program_exists(name) => put_stat(at, 0x5052_4f47_0000_0000 | name.bytes().fold(5381u64, |h, b| (h * 33 + b as u64) & 0xffff_ffff), S_IFREG | 0o555, 0, 0),
+                    _ => Err(errno(e)),
+                },
             };
         }
     };

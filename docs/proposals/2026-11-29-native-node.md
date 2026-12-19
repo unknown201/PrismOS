@@ -1205,6 +1205,28 @@ JavaScript, so the two can be compared); libuv 1.52.1 because that is the versio
 with its own `build_w32.bat` and Visual Studio's compiler (`out/src/make-4.4.1/WinRel/gnumake.exe`,
 copied to `out/tools/make.exe`), not somebody's binary. The Node archive is not unpacked yet.
 
+
+## Third-party sources fetched from 2026-12-19
+
+Allowed by the owner on 2026-12-19 ("Yes to the downloads": bun's source and build set,
+PostgreSQL's source, dash or busybox source, CPython's source). The rules, as the
+coordinator set them: the official source only, over HTTPS; checked against a published
+SHA-256 or a signature (or a hash pinned in source already checked) before it is
+unpacked; each archive in a new folder of its own under `out/dl`; nothing of it in the
+repository.
+
+| What | From | Size | SHA-256 | Checked by |
+|---|---|---|---|---|
+| busybox 1.38.0 | https://busybox.net/downloads/busybox-1.38.0.tar.bz2 | 2,695,723 bytes | 34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2 | the published `busybox-1.38.0.tar.bz2.sha256` (same digest), and the detached signature `.sig`: good, Denis Vlasenko, key C9E9 416F 76E6 10DB D09D 040F 47B7 0C55 ACC9 965B (fetched by that fingerprint from keyserver.ubuntu.com into `out/dl/keys`) |
+| PostgreSQL 19.0 | https://ftp.postgresql.org/pub/source/v19.0/postgresql-19.0.tar.bz2 | 23,982,241 bytes | a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d | the published `postgresql-19.0.tar.bz2.sha256` (same digest; PostgreSQL signs no source archives). 19.0 is the newest release the server lists (no 19.1 there on 2026-12-19) |
+
+Not used: **dash**. Its release folder (gondor.apana.org.au/~herbert/dash/files) answers
+over plain HTTP only (port 443 refuses), and the tag `v0.5.13.6` in its git at
+git.kernel.org is a plain tag on an unsigned commit, so there is nothing published to
+check a copy against. A clone made to look at the tag was deleted unused. The shell is
+busybox's `ash` instead (the same family: both come from the Almquist shell), from the
+one archive above.
+
 ## The SDK's proof with other people's build systems (done 2026-12-04)
 
 `python tools/build_sdk_proof.py` builds, each from a fresh copy of the unchanged source

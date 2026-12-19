@@ -942,6 +942,10 @@ pub mod link {
     /// same tree must hold it): either accepts from then on, and the name is free when
     /// the last of them has closed it.
     pub const UNIX_JOIN: u64 = 34;
+    /// Whether `SPAWN` of the name in the bytes would find a program (the POSIX tool
+    /// `bin-NAME`, or `NAME`, that a program may start as its child). Nothing is started.
+    /// ENOENT when there is none. A program's `/bin/NAME` exists by this.
+    pub const PROGRAM: u64 = 35;
     pub const GROUP_GET: u64 = 0;
     /// `setpgid`: of the caller or a child of its, into its own group or one of its session.
     pub const GROUP_SET: u64 = 1;

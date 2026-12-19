@@ -38,6 +38,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <wordexp.h>
+#include <sys/resource.h>
 
 #define DIR "/var/c-posix-check"
 #define SOCK DIR "/sock"
@@ -1827,8 +1829,131 @@ static void watch(const char *base)
 	rmdir("W");
 }
 
+/* What a shell command writes, and the status pclose gives. */
+static int sh_out(const char *cmd, char *out, size_t cap)
+{
+	FILE *f = popen(cmd, "r");
+	out[0] = 0;
+	if (!f) return -1;
+	size_t n = fread(out, 1, cap - 1, f);
+	out[n] = 0;
+	return pclose(f);
+}
+
+/* `/bin/sh` and the tools (the package posix-tools): system, popen, wordexp, and the
+ * shell's language with the tools in it. */
+static void shell(void)
+{
+	/* A service starts in its home, the one folder it may write; the shells start there too. */
+	char out[512], home[200] = "", want[300];
+	getcwd(home, sizeof home);
+	int st = system(NULL);
+	step("system(NULL) says there is a shell", st != 0, "%d", st);
+	if (!st) return;
+	st = system("exit 3");
+	step("system gives the shell's exit status", WIFEXITED(st) && WEXITSTATUS(st) == 3, "%#x", st);
+	st = system("kill -TERM $$");
+	step("a shell that kills itself is seen killed by SIGTERM", WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM, "%#x", st);
+	setenv("FROM_C", "carried", 1);
+	st = sh_out("echo \"$FROM_C\"; echo aside >&2; printf '%s-%s\\n' a b", out, sizeof out);
+	step("popen reads what a shell writes; the environment is carried; stderr stays apart", st == 0 && !strcmp(out, "carried\na-b\n"), "%#x \"%s\"", st, out);
+	FILE *f = popen("cat > sh-in.txt", "w");
+	if (f) fputs("line one\nline two\n", f);
+	st = f ? pclose(f) : -1;
+	int st2 = sh_out("wc -l < sh-in.txt", out, sizeof out);
+	step("popen writes to a shell (cat into a file), and wc counts its lines", st == 0 && st2 == 0 && atoi(out) == 2, "%#x %#x \"%s\"", st, st2, out);
+	st = sh_out("printf 'b\\na\\nc\\n' | sort | head -n 2 | tr '\\n' ' '", out, sizeof out);
+	step("a pipeline of four tools", st == 0 && !strcmp(out, "a b "), "%#x \"%s\"", st, out);
+	st = sh_out("echo 'key=value' | sed 's/=/ /' | awk '{print $2}'; echo abc | grep -c b; echo x:y:z | cut -d: -f2; expr 6 \\* 7; basename /a/b.txt .txt; seq 3 | xargs echo", out, sizeof out);
+	step("sed, awk, grep, cut, expr, basename, seq, xargs", st == 0 && !strcmp(out, "value\n1\ny\n42\nb\n1 2 3\n"), "%#x \"%s\"", st, out);
+	st = sh_out("f() { echo \"f $1\"; }; n=0; for i in 1 2 3; do n=$((n+i)); done; f $n; case abc in a*) echo case;; esac; cat <<EOF\nhere $(echo sub)\nEOF\n(exit 4); echo $?; x=`echo back`; echo ${x%ck} ${#x}", out, sizeof out);
+	step("the language: a function, a loop, arithmetic, case, a here-document, substitutions, a subshell", st == 0 && !strcmp(out, "f 6\ncase\nhere sub\n4\nba 4\n"), "%#x \"%s\"", st, out);
+	st = sh_out("d=shd; rm -rf $d; umask 027; mkdir -p $d/sub && cd $d && echo data > a.txt && cp a.txt b.txt && mv b.txt sub/c.txt && ls && ls sub && test -f sub/c.txt && find . -name '*.txt' | sort && rm -r sub && ls && pwd && stat -c %a a.txt", out, sizeof out);
+	snprintf(want, sizeof want, "a.txt\nsub\nc.txt\n./a.txt\n./sub/c.txt\na.txt\n%s/shd\n640\n", home);
+	step("files: mkdir -p, cd, a redirection, cp, mv, ls, test, find, rm -r, pwd, and umask 027 on a new file", st == 0 && !strcmp(out, want), "%#x \"%s\"", st, out);
+	st = sh_out("sleep 0.2 & p=$!; wait $p; echo waited $?; false || echo or; true && echo and; sh -c 'exit 5'; echo $?; trap 'echo trapped' USR1; kill -USR1 $$; echo end", out, sizeof out);
+	step("a background job and wait, || and &&, a shell in a shell, a trap", st == 0 && !strcmp(out, "waited 0\nor\nand\n5\ntrapped\nend\n"), "%#x \"%s\"", st, out);
+	f = fopen("shd/run.sh", "w");
+	if (f) {
+		fputs("#!/bin/sh\nset -e\necho \"script $1 $#\"\nwhile read line; do echo \"got $line\"; done < \"$(dirname \"$0\")/a.txt\"\nexit 6\n", f);
+		fclose(f);
+	}
+	st = sh_out("sh shd/run.sh arg", out, sizeof out);
+	step("a script file run by sh, reading a file line by line", WIFEXITED(st) && WEXITSTATUS(st) == 6 && !strcmp(out, "script arg 1\ngot data\n"), "%#x \"%s\"", st, out);
+	/* The programs are there to look at as /bin/NAME: a shell finds them by its PATH. */
+	struct stat sb = {0};
+	int s1 = stat("/bin/sh", &sb), x = access("/usr/bin/env", X_OK), w1 = access("/bin/sh", W_OK);
+	struct stat none;
+	int s2 = stat("/bin/no-such-tool", &none), e2 = errno;
+	step("/bin/sh and /usr/bin/env are there to stat and to run, not to write; a name that is no program is not there", s1 == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0111) && x == 0 && w1 == -1 && s2 == -1 && e2 == ENOENT,
+	     "%d mode %o, %d, %d, %d errno %d", s1, (unsigned)sb.st_mode, x, w1, s2, e2);
+	/* Scripts: a `#!` line names the interpreter; a file without one is the shell's to read. */
+	chmod("shd/run.sh", 0755);
+	st = sh_out("shd/run.sh direct; echo $?; printf 'echo plain $1\\n' > shd/plain; chmod +x shd/plain; ./shd/plain text; echo q | c-posix-check idlechild; echo; no-such-tool 2>/dev/null; echo $?", out, sizeof out);
+	step("from a shell: a #! script by its path, a script without the line, a program that is no tool (by PATH), a name that is nothing (127)", st == 0 && !strcmp(out, "script direct 1\ngot data\n6\nplain text\nq\n127\n"), "%#x \"%s\"", st, out);
+	pid_t sp = -1;
+	char *sv[] = { "run.sh", "spawned", NULL };
+	int e1 = posix_spawn(&sp, "shd/run.sh", NULL, NULL, sv, environ);
+	st = -1;
+	if (e1 == 0) waitpid(sp, &st, 0);
+	int e3 = posix_spawn(&sp, "shd/plain", NULL, NULL, sv, environ);
+	chmod("shd/run.sh", 0644);
+	int e4 = posix_spawn(&sp, "shd/run.sh", NULL, NULL, sv, environ);
+	step("posix_spawn of a #! script runs its interpreter; without the line ENOEXEC; without the execute bit EACCES", e1 == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 6 && e3 == ENOEXEC && e4 == EACCES, "%d %#x, %d, %d", e1, st, e3, e4);
+	struct rlimit rl = {0};
+	int g = getrlimit(RLIMIT_NOFILE, &rl), d1 = chdir("/dev"), d2 = d1 == 0 ? open("null", O_WRONLY) : -1, d3 = chdir(home);
+	step("getrlimit says 1024 descriptors; /dev is a folder to be in", g == 0 && rl.rlim_cur == 1024 && d1 == 0 && d2 >= 0 && d3 == 0, "%d %lu, %d %d %d", g, (unsigned long)rl.rlim_cur, d1, d2, d3);
+	if (d2 >= 0) close(d2);
+	wordexp_t w = {0};
+	int r = wordexp("one $FROM_C $(echo three) shd/*.txt", &w, 0);
+	step("wordexp: a variable, a command and a pattern", r == 0 && w.we_wordc == 4 && !strcmp(w.we_wordv[1], "carried") && !strcmp(w.we_wordv[2], "three") && !strcmp(w.we_wordv[3], "shd/a.txt"),
+	     "%d, %d words, last \"%s\"", r, (int)w.we_wordc, r == 0 && w.we_wordc ? w.we_wordv[w.we_wordc - 1] : "");
+	if (r == 0) wordfree(&w);
+	/* A tool started by its name alone is the POSIX one, not the console's command. */
+	int fd[2];
+	pid_t pid = -1;
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	r = pipe(fd);
+	posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
+	posix_spawn_file_actions_addclose(&fa, fd[0]);
+	char *lsv[] = { "ls", "-1", "shd", NULL };
+	int e = r == 0 ? posix_spawnp(&pid, "ls", &fa, NULL, lsv, environ) : errno;
+	close(fd[1]);
+	size_t got = 0;
+	for (ssize_t n; e == 0 && got < sizeof out - 1 && (n = read(fd[0], out + got, sizeof out - 1 - got)) > 0;) got += n;
+	out[got] = 0;
+	close(fd[0]);
+	st = -1;
+	if (e == 0) waitpid(pid, &st, 0);
+	step("posix_spawnp(\"ls\") is the POSIX ls", e == 0 && st == 0 && !strcmp(out, "a.txt\nplain\nrun.sh\n"), "errno %d, %#x \"%s\"", e, st, out);
+	pid = fork();
+	if (pid == 0) {
+		execl("/bin/sh", "sh", "-c", "exit 9", (char *)NULL);
+		_exit(100);
+	}
+	st = -1;
+	if (pid > 0) waitpid(pid, &st, 0);
+	step("fork, then execl(\"/bin/sh\")", WIFEXITED(st) && WEXITSTATUS(st) == 9, "%#x", st);
+	struct timespec a, b;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (int i = 0; i < 20; i++) st = system("true");
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	st2 = system("i=0; while [ $i -lt 20 ]; do cat /dev/null; i=$((i+1)); done");
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	printf("c-posix-check: 20 times system(\"true\"): %ld ms; 20 times a tool from one shell: %ld ms\n", ms, (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+	step("twenty shells one after another, and twenty tools from one shell", st == 0 && st2 == 0, "%#x %#x", st, st2);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "sh")) {
+		shell();
+		puts(failed ? "c-posix-check: sh FAILED" : "c-posix-check: sh OK");
+		return failed != 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "watch")) {
 		watch(argc > 2 ? argv[2] : DIR);
 		puts(failed ? "c-posix-check: watch FAILED" : "c-posix-check: watch OK");
