@@ -252,6 +252,33 @@ impl Store {
         Ok((r.word(0), r.word(1)))
     }
 
+    /// procd's word that `child` holds `handles` with `parent`, which started it
+    /// (`SHARE`). Returns how many the store took.
+    pub fn share(&self, parent: u64, child: u64, handles: &[u64]) -> R<usize> {
+        let mut shared = 0;
+        for some in handles.chunks(s::MAX_BYTES / 8) {
+            let bytes: Vec<u8> = some.iter().flat_map(|h| h.to_le_bytes()).collect();
+            shared += self.call(ipc::Message::new(s::SHARE).word(parent).word(child).bytes(&bytes))?.word(0) as usize;
+        }
+        Ok(shared)
+    }
+
+    /// A handle of this process goes to another over a socket (`LEND`).
+    pub fn lend(&self, h: u64) -> R<()> {
+        self.call(ipc::Message::new(s::LEND).word(h).word(holder())).map(|_| ())
+    }
+
+    /// A handle received over a socket is this process's too (`JOIN`).
+    pub fn join(&self, h: u64) -> R<()> {
+        self.call(ipc::Message::new(s::JOIN).word(h).word(holder())).map(|_| ())
+    }
+
+    /// The shared position of a handle (`POS`): `op` 0 reads it, 1 sets it to `value`,
+    /// 2 adds `value` and returns what it was.
+    pub fn pos(&self, h: u64, op: u64, value: u64) -> R<u64> {
+        Ok(self.call(ipc::Message::new(s::POS).word(h).word(op).word(value))?.word(0))
+    }
+
     /// procd's word that a process it started belongs to a workload (`HOLDER`).
     pub fn holder(&self, kernel_pid: u64, workload: u64, open_files: u64, principal: u32) -> R<()> {
         self.call(ipc::Message::new(s::HOLDER).word(kernel_pid).word(workload).word(open_files).word(principal as u64)).map(|_| ())
@@ -456,7 +483,7 @@ impl Store {
 
     /// (size, digest when known).
     pub fn close(&self, h: u64) -> R<(u64, Option<[u8; 32]>)> {
-        let r = self.call(ipc::Message::new(s::CLOSE).word(h))?;
+        let r = self.call(ipc::Message::new(s::CLOSE).word(h).word(holder()))?;
         let d = bytes(&r, 2);
         Ok((r.word(0), if r.word(1) == 1 && d.len() == 32 { Some(d[..].try_into().unwrap()) } else { None }))
     }

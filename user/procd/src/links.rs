@@ -55,6 +55,9 @@ struct Linked {
     signals: u64,
     /// procd made it a holder of the sockets its parent offered (`link::NET_HELD`).
     sockets: bool,
+    /// The store took procd's word that it holds the store files its parent offered
+    /// (`link::FILES_HELD`).
+    files: bool,
     /// The first process of its tree: the one procd started for a workload or a command,
     /// from which it descends by `spawn` (0: it is that process). It stays when a parent
     /// in between ends: a tree ends with its first process, whoever is left in it.
@@ -233,6 +236,8 @@ struct Links {
     libraries: Vec<Library>,
     /// The sockets a process offered its next child (`link::NET_OFFER`).
     offers: Vec<(u64, Vec<u64>)>,
+    /// The store handles a process offered its next child (`link::FILE_OFFER`).
+    file_offers: Vec<(u64, Vec<u64>)>,
     /// The processes netd knows as holders of shared sockets: told when one ends.
     net_pids: Vec<u64>,
     endpoint: CapSlot,
@@ -256,7 +261,7 @@ struct Links {
     segments: Vec<Segment>,
 }
 
-static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0, segments: Vec::new() });
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), file_offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), passes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0, segments: Vec::new() });
 
 impl Links {
     /// The first process of the tree `pid` is in (itself, if it is one); 0: not known.
@@ -461,6 +466,19 @@ fn badge_of(pid: u64) -> Option<u64> {
     crate::TABLE.lock().procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).map(|p| p.badge)
 }
 
+/// The store handles `caller` offered the child it starts now.
+fn take_files(caller: u64) -> Vec<u64> {
+    let mut l = LINKS.lock();
+    l.file_offers.iter().position(|(p, _)| *p == caller).map(|at| l.file_offers.swap_remove(at).1).unwrap_or_default()
+}
+
+/// The store has (or has not) taken procd's word that `pid` holds its parent's files.
+pub fn files_held(pid: u64, held: bool) {
+    if let Some(p) = LINKS.lock().procs.iter_mut().find(|p| p.pid == pid) {
+        p.files = held;
+    }
+}
+
 /// What a child is started with.
 pub struct Start {
     pub parent: u64,
@@ -471,6 +489,8 @@ pub struct Start {
     /// The parent's sockets the child becomes a holder of, on the network (netd's id)
     /// both are on. Empty when the child is not on its parent's network.
     pub sockets: Vec<u64>,
+    /// The parent's store handles the child holds with it (`store::SHARE`).
+    pub files: Vec<u64>,
     pub net: u64,
     pub detached: bool,
     /// The child is a fork of its parent (`link::FORK`).
@@ -542,7 +562,7 @@ pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlo
     let label = if root == 0 { String::from(label) } else { String::new() };
     // A child is in its parent's group and session; a tree's first process leads its own.
     let (pgid, sid) = l.procs.iter().find(|p| p.pid == parent && parent != 0).map_or((pid, pid), |p| (p.pgid, p.sid));
-    l.procs.push(Linked { pid, parent, ntf, running: true, status: None, signals: 0, sockets, root, label, detached: child.is_some_and(|s| s.detached), pgid, sid, shown: 0 });
+    l.procs.push(Linked { pid, parent, ntf, running: true, status: None, signals: 0, sockets, files: false, root, label, detached: child.is_some_and(|s| s.detached), pgid, sid, shown: 0 });
     Ok(grants)
 }
 
@@ -595,6 +615,7 @@ pub fn gone(pid: u64, net: bool) {
         });
     }
     l.offers.retain(|(p, _)| *p != pid);
+    l.file_offers.retain(|(p, _)| *p != pid);
     if l.locks.drop_process(pid) {
         l.wake_lockers();
     }
@@ -694,6 +715,7 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
         let mut l = LINKS.lock();
         l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
     };
+    let files = take_files(caller);
     if !services.iter().any(|s| s == "spawn") {
         return Err((EACCES, alloc::format!("{label} may not start programs (its manifest does not list `spawn`)")));
     }
@@ -719,7 +741,7 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
     // On its parent's network (the same interface, or both on the node's outbound
     // address) the child may hold the sockets its parent offered.
     let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
-    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached, fork: None };
+    let start = Start { parent: caller, block, pipes, files, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached, fork: None };
     // The console the parent handed over (its own); the spawn takes this copy and drops it.
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
@@ -779,7 +801,8 @@ fn exec_first(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot
         }
         l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
     };
-    let start = Start { parent: caller, block, pipes, sockets: offered, net: interface.unwrap_or(0), detached: false, fork: None };
+    let files = take_files(caller);
+    let start = Start { parent: caller, block, pipes, files, sockets: offered, net: interface.unwrap_or(0), detached: false, fork: None };
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(program, "", &console_ref, &label, &alloc::format!("exec by {caller}"), priority, false, &services, quiet, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("OutOfMemory") { ENOMEM } else { ENOENT }, e))
 }
@@ -798,6 +821,7 @@ fn fork(caller: u64, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<Cap
         let mut l = LINKS.lock();
         l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
     };
+    let files = take_files(caller);
     if !services.iter().any(|s| s == "spawn") {
         return Err((EACCES, alloc::format!("{label} may not start programs (its manifest does not list `spawn`)")));
     }
@@ -819,7 +843,7 @@ fn fork(caller: u64, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<Cap
     let parent_net = interface.is_some() || services.iter().any(|s| s == "net");
     let services = child_services(&services, &services);
     let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
-    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached: false, fork: Some(mem) };
+    let start = Start { parent: caller, block, pipes, files, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached: false, fork: Some(mem) };
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     let pid = crate::spawn_local_with(&binary, "", &console_ref, program, &alloc::format!("fork of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))?;
     // The libraries its parent has open are its own too: it asks for their code again.
@@ -1386,6 +1410,31 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     l.offers.push((caller, handles));
                 }
                 ipc::Message::new(0)
+            }
+            link::FILE_OFFER => {
+                let n = (words[0] as usize).min(link::FILE_OFFER_MAX);
+                let mut l = LINKS.lock();
+                if l.procs.iter().any(|p| p.pid == caller && p.running) {
+                    let at = match l.file_offers.iter().position(|(p, _)| *p == caller) {
+                        Some(at) => at,
+                        None => {
+                            l.file_offers.push((caller, Vec::new()));
+                            l.file_offers.len() - 1
+                        }
+                    };
+                    // (No more than a process's table of descriptors has places.)
+                    for i in 0..n {
+                        if l.file_offers[at].1.len() < 4096 {
+                            let h = msg.word(1 + i);
+                            l.file_offers[at].1.push(h);
+                        }
+                    }
+                }
+                ipc::Message::new(0)
+            }
+            link::FILES_HELD => {
+                let held = LINKS.lock().procs.iter().any(|p| p.pid == caller && p.files);
+                ipc::Message::new(0).word(held as u64)
             }
             link::NET_HELD => {
                 let held = LINKS.lock().procs.iter().any(|p| p.pid == caller && p.sockets);

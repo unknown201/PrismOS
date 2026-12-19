@@ -54,7 +54,7 @@ pub(crate) fn read_at(handle: u64, offset: u64, out: &mut [u8]) -> Result<usize,
     Ok(done)
 }
 
-fn errno(e: prism_store::Error) -> i64 {
+pub(crate) fn errno(e: prism_store::Error) -> i64 {
     if e.errno == 0 { EIO } else { e.errno as i64 }
 }
 
@@ -244,7 +244,9 @@ pub(crate) enum Kind {
     /// A read-only file made up here (`/etc/resolv.conf` from the network's DNS server).
     Text { data: Vec<u8>, pos: usize },
     /// A store node open through `handle`.
-    File { handle: u64, id: u64, pos: u64 },
+    /// `shared`: a child or another process holds the handle too, and the position is
+    /// the one they have in common, kept at the store (`store::POS`); `pos` is unused.
+    File { handle: u64, id: u64, pos: u64, shared: bool },
     /// An installed shared object, opened by name through procd (`/lib/<name>`;
     /// "Dynamic linking" in the proposal): its bytes mapped read-only at `at`.
     Lib { id: u64, at: u64, len: u64, pos: u64, frame: prism_abi::CapSlot },
@@ -691,7 +693,7 @@ impl Files {
                         Entry::Node(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return Err(EEXIST),
                         // A file whose owner may not write it (`chmod`): every file is the caller's.
                         Entry::Node(_) if writing && r.mode != 0 && r.mode & 0o200 == 0 => return Err(EACCES),
-                        Entry::Node(id) => Kind::File { handle: 0, id, pos: 0 },
+                        Entry::Node(id) => Kind::File { handle: 0, id, pos: 0, shared: false },
                     },
                     Err(e) if e.not_found() && flags & O_CREAT != 0 => {
                         shm_folder(path);
@@ -704,7 +706,7 @@ impl Files {
                         let mode = mode & 0o777 & !(MASK.load(core::sync::atomic::Ordering::Relaxed) as i64);
                         let born = alloc::format!("{mode:o}");
                         let id = st.create_with(&[], Some(path), false, (mode != 0o644).then_some(("posix.mode", born.as_str()))).map_err(errno)?;
-                        Kind::File { handle: 0, id, pos: 0 }
+                        Kind::File { handle: 0, id, pos: 0, shared: false }
                     }
                     // `/lib/<name>`: an installed shared object, which procd knows.
                     Err(e) if !writing && e.not_found() && path.starts_with("/lib/") && !path[5..].contains('/') && crate::proc::linked() => {
@@ -728,7 +730,7 @@ impl Files {
                     Kind::File { id, .. } => {
                         let how = (if writing { s::OPEN_WRITE } else { 0 }) | (if writing && flags & O_TRUNC != 0 { s::OPEN_TRUNC } else { 0 });
                         let (handle, _) = st.open(id, how).map_err(errno)?;
-                        Kind::File { handle, id, pos: 0 }
+                        Kind::File { handle, id, pos: 0, shared: false }
                     }
                     lib => lib,
                 }
@@ -742,7 +744,7 @@ impl Files {
     pub(crate) fn open_node(id: u64, flags: i64, pos: u64) -> Result<Arc<Mutex<Desc>>, i64> {
         let how = if flags & O_ACCMODE != 0 { s::OPEN_WRITE } else { 0 };
         let (handle, _) = store().open(id, how).map_err(errno)?;
-        Ok(Arc::new(Mutex::new(Desc { kind: Kind::File { handle, id, pos }, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })))
+        Ok(Arc::new(Mutex::new(Desc { kind: Kind::File { handle, id, pos, shared: false }, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })))
     }
 
     /// Is the store node `id` open on some descriptor?
@@ -797,44 +799,26 @@ impl Files {
         self.release(desc)
     }
 
-    /// Before `execve`: every store file open here is closed at the store. procd ends this
-    /// process the moment it accepts the exec, with no word to the store, and what was
-    /// still open then stayed open for good, counted against the person's 256 open files
-    /// (a test runner that starts its workers with fork and exec could start none after
-    /// some 120 of them: CPython's own, 2026-12-19). The program that takes this one's
-    /// place opens its files itself, by node. A file unlinked here while open keeps its
-    /// node: the new program may hold it.
-    pub(crate) fn park(&mut self) -> Vec<Arc<Mutex<Desc>>> {
-        let mut parked: Vec<Arc<Mutex<Desc>>> = Vec::new();
-        for (desc, _) in self.fds.iter().flatten() {
-            if parked.iter().any(|p| Arc::ptr_eq(p, desc)) {
-                continue;
-            }
-            if let Some(d) = desc.try_lock()
-                && let Kind::File { handle, .. } = &d.kind
-            {
-                let _ = store().close(*handle);
-                drop(d);
-                parked.push(desc.clone());
-            }
+    /// A store file's handle is about to be another process's too (a child's, or one a
+    /// descriptor is passed to over a socket): from here on its position is the one all
+    /// its descriptors have in common, at the store. Returns the handle and where the
+    /// position is now.
+    pub(crate) fn share(desc: &mut Desc) -> Option<(u64, u64)> {
+        let Kind::File { handle, pos, shared, .. } = &mut desc.kind else { return None };
+        if *handle == 0 {
+            return None;
         }
-        parked
+        if !*shared {
+            store().pos(*handle, 1, *pos).ok()?;
+            *shared = true;
+        }
+        Some((*handle, *pos))
     }
 
-    /// The exec was refused: the files `park` closed are open again where they were.
-    /// (One that cannot be opened again, its node removed meanwhile, keeps its dead
-    /// handle: reads and writes of it fail.)
-    pub(crate) fn unpark(&mut self, parked: Vec<Arc<Mutex<Desc>>>) {
-        for desc in parked {
-            if let Some(mut d) = desc.try_lock() {
-                let how = if d.flags & O_ACCMODE != 0 { s::OPEN_WRITE } else { 0 };
-                if let Kind::File { handle, id, .. } = &mut d.kind
-                    && let Ok((again, _)) = store().open(*id, how)
-                {
-                    *handle = again;
-                }
-            }
-        }
+    /// A store file another process handed over with its handle: this process holds the
+    /// handle too (procd's word to the store for a child, `store::JOIN` otherwise).
+    pub(crate) fn shared_node(handle: u64, id: u64, flags: i64) -> Arc<Mutex<Desc>> {
+        Arc::new(Mutex::new(Desc { kind: Kind::File { handle, id, pos: 0, shared: true }, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW }))
     }
 
     /// One holder less of an open file: its last (a descriptor, or a shared mapping of
@@ -954,11 +938,25 @@ impl Files {
                 }
                 Ok(n as i64)
             }
-            Kind::File { handle, pos, .. } => {
-                let off = at.unwrap_or(*pos);
+            Kind::File { handle, pos, shared, .. } => {
                 let st = store();
-                let n = if out.len() <= s::MAX_BYTES { st.read(*handle, off, out) } else { st.read_bulk(*handle, off, out) }.map_err(errno)?;
-                if at.is_none() {
+                // A shared position: the range is taken first, in one step at the store,
+                // and what was not read of it is given back.
+                let taken = at.is_none() && *shared;
+                let off = match at {
+                    Some(off) => off,
+                    None if taken => st.pos(*handle, 2, out.len() as u64).map_err(errno)?,
+                    None => *pos,
+                };
+                let n = if out.len() <= s::MAX_BYTES { st.read(*handle, off, out) } else { st.read_bulk(*handle, off, out) };
+                if taken {
+                    let short = out.len() - *n.as_ref().unwrap_or(&0);
+                    if short != 0 {
+                        let _ = st.pos(*handle, 2, (short as u64).wrapping_neg());
+                    }
+                }
+                let n = n.map_err(errno)?;
+                if at.is_none() && !taken {
                     *pos += n as u64;
                 }
                 Ok(n as i64)
@@ -979,17 +977,22 @@ impl Files {
             Kind::Console => console_write(data),
             Kind::Random | Kind::Text { .. } | Kind::Lib { .. } | Kind::App { .. } => Err(EBADF),
             Kind::Dir { .. } => Err(EISDIR),
-            Kind::File { handle, id, pos } => {
+            Kind::File { handle, id, pos, shared } => {
                 let st = store();
                 let off = match at {
                     Some(off) => off,
                     None if append => st.stat(*id).map_err(errno)?.size,
+                    None if *shared => st.pos(*handle, 2, data.len() as u64).map_err(errno)?,
                     None => *pos,
                 };
                 st.write(*handle, off, data).map_err(errno)?;
                 written(*id);
                 if at.is_none() {
-                    *pos = off + data.len() as u64;
+                    if !*shared {
+                        *pos = off + data.len() as u64;
+                    } else if append {
+                        let _ = st.pos(*handle, 1, off + data.len() as u64);
+                    }
                 }
                 Ok(data.len() as i64)
             }
@@ -1000,15 +1003,20 @@ impl Files {
         let desc = self.get(fd)?;
         let mut d = desc.lock();
         match &mut d.kind {
-            Kind::File { id, pos, .. } => {
+            Kind::File { handle, id, pos, shared } => {
                 let base = match whence {
                     0 => 0,
+                    1 if *shared => store().pos(*handle, 0, 0).map_err(errno)? as i64,
                     1 => *pos as i64,
                     2 => store().stat(*id).map_err(errno)?.size as i64,
                     _ => return Err(EINVAL),
                 };
                 let to = base.checked_add(offset).filter(|&v| v >= 0).ok_or(EINVAL)?;
-                *pos = to as u64;
+                if *shared {
+                    store().pos(*handle, 1, to as u64).map_err(errno)?;
+                } else {
+                    *pos = to as u64;
+                }
                 Ok(to)
             }
             Kind::Text { data, pos } => {

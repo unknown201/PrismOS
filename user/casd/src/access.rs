@@ -70,6 +70,20 @@ pub const HANDLES_PER_PERSON: usize = s::OPEN_FILES_MAX as usize;
 
 /// A workload as procd named it (`store::HOLDER`): its limit, what its processes have
 /// open, and how many of its processes are known.
+/// Who holds an open handle: the process that opened it and every process it was handed
+/// to (a forked or started child, the receiver of a descriptor passed over a socket).
+/// The handle closes when the last of them closes it or ends, and counts once, in the
+/// workload of the process that opened it.
+struct Held {
+    /// Kernel pids; one with `FLIGHT` set is a descriptor on its way over a socket,
+    /// held for whoever receives it on behalf of the sender.
+    pids: Vec<u64>,
+    workload: Option<u64>,
+}
+
+/// Marks a holder entry as "on its way from this process" (`store::LEND`).
+const FLIGHT: u64 = 1 << 62;
+
 #[derive(Default)]
 struct Workload {
     limit: usize,
@@ -134,7 +148,13 @@ pub struct Access {
     /// Open handles and the principal that opened each.
     handles: BTreeMap<u64, u32>,
     /// The process that opened a handle, where it said: its handles close when it is gone.
-    holders: BTreeMap<u64, u64>,
+    holders: BTreeMap<u64, Held>,
+    /// A close that came from a process before procd's word that it holds the handle
+    /// (`store::SHARE` is sent as the child starts): (handle, process). The word, when it
+    /// comes, is then not taken. Gone with the handle or the process.
+    early: Vec<(u64, u64)>,
+    /// The position of a handle that several descriptors share (`store::POS`).
+    positions: BTreeMap<u64, u64>,
     /// Open handles per principal (what `handles` holds, counted).
     open: BTreeMap<u32, usize>,
     /// The processes procd named: kernel pid to (workload, principal).
@@ -312,10 +332,111 @@ impl Access {
         self.handles.insert(handle, c.principal);
         *self.open.entry(c.principal).or_insert(0) += 1;
         if holder != 0 {
-            self.holders.insert(handle, holder);
-            if let Some(w) = self.workload_of(holder, c.principal) {
+            let workload = match self.procs.get(&holder) {
+                Some(&(id, owner)) if owner == c.principal => Some(id),
+                _ => None,
+            };
+            if let Some(w) = workload.and_then(|id| self.workloads.get_mut(&id)) {
                 w.open += 1;
             }
+            self.holders.insert(handle, Held { pids: alloc::vec![holder], workload });
+        }
+    }
+
+    /// Process `pid` closes `handle` (`store::CLOSE`). True: it was the last to hold it,
+    /// and the handle is to be closed. A process that is not among the holders closes
+    /// nothing; if procd's word that it holds the handle is still on its way, that word
+    /// will not be taken.
+    pub fn leave(&mut self, handle: u64, pid: u64) -> bool {
+        let Some(h) = self.holders.get_mut(&handle) else { return true };
+        match h.pids.iter().position(|&p| p == pid) {
+            Some(at) => {
+                h.pids.swap_remove(at);
+            }
+            // (A caller that could not say who it is closes what one process holds.)
+            None if pid == 0 && h.pids.len() == 1 => h.pids.clear(),
+            None => {
+                if pid != 0 && self.early.len() < 4096 {
+                    self.early.push((handle, pid));
+                }
+                return false;
+            }
+        }
+        h.pids.is_empty()
+    }
+
+    pub fn holds(&self, handle: u64, pid: u64) -> bool {
+        self.holders.get(&handle).is_some_and(|h| h.pids.contains(&pid))
+    }
+
+    /// Does more than one process hold `handle` (or has one been told so)?
+    pub fn shared(&self, handle: u64) -> bool {
+        self.holders.get(&handle).is_some_and(|h| h.pids.len() > 1)
+    }
+
+    /// Process `pid` has ended: it holds `handle` no more, nor does anything it had sent
+    /// on its way. True: nobody holds the handle now.
+    pub fn drop_holder(&mut self, handle: u64, pid: u64) -> bool {
+        let Some(h) = self.holders.get_mut(&handle) else { return false };
+        h.pids.retain(|&p| p != pid && p != pid | FLIGHT);
+        h.pids.is_empty()
+    }
+
+    /// procd's word (`store::SHARE`): `child`, started by `parent`, holds `handle` with it.
+    pub fn share(&mut self, handle: u64, parent: u64, child: u64) -> bool {
+        let Some(h) = self.holders.get_mut(&handle) else { return false };
+        if child == 0 || !h.pids.contains(&parent) {
+            return false;
+        }
+        if let Some(at) = self.early.iter().position(|&e| e == (handle, child)) {
+            // The child has closed it already.
+            self.early.swap_remove(at);
+        } else {
+            h.pids.push(child);
+        }
+        true
+    }
+
+    /// `store::LEND`: `pid`, a holder, sends the handle over a socket.
+    pub fn lend(&mut self, handle: u64, pid: u64) -> bool {
+        match self.holders.get_mut(&handle) {
+            Some(h) if h.pids.contains(&pid) && h.pids.len() < 4096 => {
+                h.pids.push(pid | FLIGHT);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `store::JOIN`: `pid` received the handle; one that is on its way becomes its own.
+    pub fn join(&mut self, handle: u64, pid: u64) -> bool {
+        let Some(h) = self.holders.get_mut(&handle) else { return false };
+        match h.pids.iter().position(|&p| p & FLIGHT != 0) {
+            Some(at) if pid != 0 => {
+                h.pids[at] = pid;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `store::POS`: the position the descriptors of a shared handle have in common.
+    /// 0: read it; 1: set it; 2: add to it, and say what it was (a write or a read takes
+    /// its range in one step, so two processes never take the same one).
+    pub fn pos(&mut self, handle: u64, op: u64, value: u64) -> Option<u64> {
+        let at = self.positions.entry(handle).or_insert(0);
+        match op {
+            0 => Some(*at),
+            1 => {
+                *at = value;
+                Some(value)
+            }
+            2 => {
+                let was = *at;
+                *at = was.wrapping_add(value);
+                Some(was)
+            }
+            _ => None,
         }
     }
 
@@ -327,11 +448,13 @@ impl Access {
                 self.open.remove(&principal);
             }
         }
-        if let Some(holder) = self.holders.remove(&handle)
-            && let Some(w) = self.workload_of(holder, principal)
+        if let Some(held) = self.holders.remove(&handle)
+            && let Some(w) = held.workload.and_then(|id| self.workloads.get_mut(&id))
         {
             w.open = w.open.saturating_sub(1);
         }
+        self.positions.remove(&handle);
+        self.early.retain(|e| e.0 != handle);
     }
 
     /// The workload a handle of `principal` opened by process `holder` counts in: the one
@@ -365,7 +488,13 @@ impl Access {
         if holder == 0 || self.procs.contains_key(&holder) {
             return;
         }
-        let held = self.holders.iter().filter(|&(h, &p)| p == holder && self.handles.get(h) == Some(&principal)).count();
+        let mut held = 0;
+        for (h, e) in self.holders.iter_mut() {
+            if e.workload.is_none() && e.pids.first() == Some(&holder) && self.handles.get(h) == Some(&principal) {
+                e.workload = Some(id);
+                held += 1;
+            }
+        }
         self.procs.insert(holder, (id, principal));
         let w = self.workloads.entry(id).or_default();
         w.limit = (limit.clamp(1, s::OPEN_FILES_MAX)) as usize;
@@ -376,6 +505,7 @@ impl Access {
     /// The process is gone (its handles are closed already): its workload goes with its
     /// last process.
     pub fn gone(&mut self, holder: u64) {
+        self.early.retain(|e| e.1 != holder);
         if let Some((id, _)) = self.procs.remove(&holder)
             && let Some(w) = self.workloads.get_mut(&id)
         {
@@ -389,7 +519,7 @@ impl Access {
     /// A process's workload as counted: (open, limit, its processes, handles this process
     /// holds), for the line said at a limit.
     pub fn workload(&self, holder: u64) -> (usize, usize, usize, usize) {
-        let own = self.holders.values().filter(|&&p| p == holder).count();
+        let own = self.holders.values().filter(|h| h.pids.contains(&holder)).count();
         match self.procs.get(&holder).and_then(|(id, _)| self.workloads.get(id)) {
             Some(w) => (w.open, w.limit, w.procs, own),
             None => (0, 0, 0, own),
@@ -403,7 +533,7 @@ impl Access {
 
     /// The handles a process opened and has not closed.
     pub fn held_by(&self, holder: u64) -> Vec<u64> {
-        self.holders.iter().filter(|&(_, &p)| p == holder).map(|(&h, _)| h).collect()
+        self.holders.iter().filter(|(_, e)| e.pids.iter().any(|&p| p == holder || p == holder | FLIGHT)).map(|(&h, _)| h).collect()
     }
 
     /// A handle is used by whoever opened it (and by the machine).

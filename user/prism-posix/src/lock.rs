@@ -123,7 +123,10 @@ fn file_of(fd: i64) -> Result<(u64, u64, i64, u64), i64> {
     let desc = with(|st| st.files.get(fd))?;
     let d = desc.lock();
     match &d.kind {
-        Kind::File { id, pos, .. } => Ok((*id, Arc::as_ptr(&desc) as u64, d.flags, *pos)),
+        Kind::File { handle, id, pos, shared } => {
+            let pos = if *shared { crate::fs::store().pos(*handle, 0, 0).map_err(crate::fs::errno)? } else { *pos };
+            Ok((*id, Arc::as_ptr(&desc) as u64, d.flags, pos))
+        }
         _ => Err(EINVAL),
     }
 }

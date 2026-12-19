@@ -899,6 +899,13 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     });
     let _ = thread::process_set_exit_notification(cap, t.exit_ntf, 1);
     let kpid = store_named(cap, badge, services);
+    // Its parent's open store files are its own too: said to the store here, by procd,
+    // before the parent's request returns (the parent cannot have closed one yet).
+    if let Some(start) = child {
+        let from = t.procs.iter().find(|p| p.pid == start.parent).map_or(0, |p| p.kpid);
+        let held = start.files.is_empty() || prism_store::Store(STORE).share(from, kpid, &start.files).is_ok_and(|n| n == start.files.len());
+        links::files_held(pid, held);
+    }
     t.procs.push(Proc {
         pid,
         cap,

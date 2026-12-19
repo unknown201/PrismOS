@@ -2039,6 +2039,114 @@ static int free_files(void)
 	return limit ? n : -1;
 }
 
+/* How many store files this program can open now, up to 600: -1 if nothing refused. */
+static int more_files(void)
+{
+	static int fds[600];
+	int n = 0;
+	while (n < 600 && (fds[n] = open("held-probe", O_RDONLY)) >= 0) n++;
+	int e = errno;
+	for (int i = 0; i < n; i++) close(fds[i]);
+	return n < 600 && e == EMFILE ? n : -1;
+}
+
+/* A child has its parent's open files, not opens of its own: they count once, they stay
+ * open until the last process that has them is gone, and they have one position. (The
+ * child that holds BALLAST files is still there.) */
+static void shared_files(void)
+{
+	int up[2];
+	pipe(up);
+	pid_t p = fork();
+	if (p == 0) {
+		close(up[0]);
+		int ok = 1;
+		pid_t kids[10];
+		for (int i = 0; i < 900; i++) ok &= open("held-probe", O_RDONLY) >= 0;
+		for (int k = 0; k < 10; k++) {
+			kids[k] = fork();
+			if (kids[k] == 0) for (;;) pause();
+			ok &= kids[k] > 0;
+		}
+		write(up[1], ok ? "y" : "n", 1);
+		write(up[1], kids, sizeof kids);
+		for (;;) pause();
+	}
+	close(up[1]);
+	char said = 0;
+	pid_t kids[10] = { 0 };
+	read(up[0], &said, 1);
+	read(up[0], kids, sizeof kids);
+	close(up[0]);
+	int left = 1024 - BALLAST - 900, with = more_files();
+	step("a process with 900 files open forks ten children: the 900 count once", said == 'y' && with == left, "said %c, %d more can be opened (%d expected)", said ? said : '-', with, left);
+	for (int k = 0; k < 5; k++) kill(kids[k], SIGKILL);
+	usleep(300000);
+	int five = more_files();
+	kill(p, SIGKILL);
+	waitpid(p, NULL, 0);
+	usleep(300000);
+	int orphans = more_files();
+	step("five of the children killed, then the parent: the other five still hold the 900", five == left && orphans == left, "%d, then %d more can be opened", five, orphans);
+	struct timespec a;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (int k = 5; k < 10; k++) kill(kids[k], SIGKILL);
+	int after = -1;
+	long took = -1;
+	for (int i = 0; i < 100 && took < 0; i++) {
+		after = free_files();
+		if (after == 1024 - BALLAST - HELD) took = ms_since(&a);
+		else usleep(20000);
+	}
+	step("the last five killed: nothing of the 900 stays open", took >= 0 && took < 1500, "%d free of %d after %ld ms", after, 1024 - BALLAST - HELD, took);
+
+	/* One open file, one position. */
+	char text[16] = { 0 };
+	int fd = open("shared-pos", O_RDWR | O_CREAT | O_TRUNC, 0644), st = 0;
+	write(fd, "aa", 2);
+	pid_t c = fork();
+	if (c == 0) {
+		_exit(write(fd, "bb", 2) == 2 && lseek(fd, 0, SEEK_CUR) == 4 ? 0 : 1);
+	}
+	waitpid(c, &st, 0);
+	int wrote = write(fd, "cc", 2);
+	off_t at = lseek(fd, 0, SEEK_CUR);
+	pread(fd, text, sizeof text - 1, 0);
+	close(fd);
+	step("a forked child's write moves its parent's position", st == 0 && wrote == 2 && at == 6 && !strcmp(text, "aabbcc"), "child %#x, the file \"%s\", the parent at %ld", st, text, (long)at);
+
+	/* A descriptor passed over a socket: the receiver has the sender's open file, at the
+	 * sender's position, and it stays open when the sender closes its own. */
+	int sv[2];
+	socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+	c = fork();
+	if (c == 0) {
+		close(sv[0]);
+		char word[8] = { 0 };
+		int got[1] = { -1 };
+		int n = recv_fds(sv[1], word, sizeof word, got, 1);
+		usleep(200000);   /* (the sender has closed its own by now) */
+		_exit(n == 1 && write(got[0], "x", 1) == 1 && lseek(got[0], 0, SEEK_CUR) == 3 ? 0 : 1);
+	}
+	close(sv[1]);
+	fd = open("passed-pos", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	write(fd, "ab", 2);
+	int sent = send_fds(sv[0], "f", &fd, 1);
+	close(fd);
+	st = -1;
+	waitpid(c, &st, 0);
+	close(sv[0]);
+	memset(text, 0, sizeof text);
+	fd = open("passed-pos", O_RDONLY);
+	read(fd, text, sizeof text - 1);
+	close(fd);
+	unlink("shared-pos");
+	unlink("passed-pos");
+	step("a descriptor passed over a socket is the sender's open file: its position, and open after the sender closed its own", sent >= 0 && st == 0 && !strcmp(text, "abx"), "sent %d, receiver %#x, the file \"%s\"", sent, st, text);
+	int end = free_files();
+	step("and nothing of that stays open", end == 1024 - BALLAST - HELD, "%d free of %d", end, 1024 - BALLAST - HELD);
+}
+
 /* `run c-held-person` (its manifest allows the workload 4096 files, which is also what
  * one person may have open over all workloads): five children open a thousand files
  * each. The fifth is refused at the person's limit with ENFILE; the store goes on. */
@@ -2185,10 +2293,11 @@ static void held(void)
 		if (after == free0) took = ms_since(&a) - rounds;
 		else usleep(20000);
 	}
-	kill(ballast, SIGKILL);
-	waitpid(ballast, NULL, 0);
 	step("300 children forked and killed (75 of them as they became another program): nothing stays open", bad == 0 && took >= 0 && took < 1000, "%d not as expected, %d free of %d, %ld ms after the last; the rounds took %ld ms", bad, after, free0, took, rounds);
 	(void)execs;
+	shared_files();
+	kill(ballast, SIGKILL);
+	waitpid(ballast, NULL, 0);
 }
 
 int main(int argc, char **argv)

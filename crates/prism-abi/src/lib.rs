@@ -760,6 +760,15 @@ pub mod link {
     /// Reply: data[0] = 1 if procd made the caller a holder of the sockets its parent
     /// offered (then the handles in its start block are good on its network), else 0.
     pub const NET_HELD: u64 = 24;
+    /// Store handles the caller's next `SPAWN`, `FORK` or `EXEC` hands to the child:
+    /// data[0] = n (at most `FILE_OFFER_MAX`), data[1..=n]. Adds to what was offered
+    /// since the caller's last start of a child. procd tells the store that the child
+    /// holds them too (`store::SHARE`), before the caller's request returns.
+    pub const FILE_OFFER: u64 = 36;
+    pub const FILE_OFFER_MAX: usize = 48;
+    /// Reply: data[0] = 1 if the store took procd's word for every store handle the
+    /// caller's parent offered (the handles in its start block are then its own too).
+    pub const FILES_HELD: u64 = 37;
     /// The most sockets one `SPAWN` hands over.
     pub const SPAWN_SOCKETS: usize = 64;
 
@@ -1833,6 +1842,24 @@ pub mod store {
     /// together. Past a workload's limit `OPEN` answers EMFILE, past the person's ENFILE.
     pub const OPEN_FILES_MAX: u64 = 4096;
     pub const ENFILE: u64 = 23;
+    /// From procd only: the process with kernel pid data[1], which the one with pid
+    /// data[0] started (a fork, a spawned child, the program it became), holds with it
+    /// the handles in bytes at 2 (each 8 bytes, little-endian) that data[0] holds. Reply
+    /// data[0] = how many. A shared handle stays open until its last holder has closed
+    /// it or ended, counts once (in the workload of the process that opened it), and its
+    /// descriptors have one position (`POS`).
+    pub const SHARE: u64 = 55;
+    /// data[0] = a handle the caller (kernel pid data[1]) holds and is sending to another
+    /// process over a socket. It is held for the receiver until that one says `JOIN`, or
+    /// until the sender ends.
+    pub const LEND: u64 = 56;
+    /// data[0] = a handle received over a socket, data[1] = the caller's kernel pid: the
+    /// caller holds it now. ESTALE: nothing of it was on its way (open the node instead).
+    pub const JOIN: u64 = 57;
+    /// The position of a handle whose descriptors share one. data[0] = handle, data[1] =
+    /// 0 read it, 1 set it to data[2], 2 add data[2] to it. Reply data[0] = the position
+    /// (for 2: what it was before).
+    pub const POS: u64 = 58;
     pub const CHANGE_CREATED: u64 = 1;
     pub const CHANGE_REMOVED: u64 = 2;
     /// Content written or cut.

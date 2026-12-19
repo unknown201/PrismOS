@@ -52,6 +52,7 @@ const AUTHD: CapSlot = slots::ARG3;
 const ENOENT: u64 = 2;
 const EIO: u64 = 5;
 const EBADF: u64 = 9;
+const ESTALE: u64 = 116;
 const EACCES: u64 = 13;
 const EEXIST: u64 = 17;
 const ENOTDIR: u64 = 20;
@@ -650,7 +651,7 @@ fn parse(msg: &ipc::Reply) -> Req {
             _ => 1,
         }),
         s::RESOLVE | s::LIST | s::ALIAS_DEL | s::MKDIR | s::RMDIR | s::INSTALLED | s::UNLOCK => Some(0),
-        s::WATCH => Some(2),
+        s::WATCH | s::SHARE => Some(2),
         s::SNAPSHOT => Some(1),
         s::FIND => Some(4),
         s::SYNC_NEED => Some(0),
@@ -1244,7 +1245,43 @@ impl Server<'_> {
                 if !self.acc.may_use(w[0], self.c) {
                     return fail(EBADF, "not a handle of yours");
                 }
+                let held = self.acc.holds(w[0], w[1]);
+                if !self.acc.leave(w[0], w[1]) {
+                    if !held && !self.acc.shared(w[0]) {
+                        // Not one of its holders, and no child's word on its way explains it.
+                        dprintln!("casd: handle {} closed by process {}, which does not hold it: it stays open", w[0], w[1]);
+                    }
+                    // Others hold it still: it stays open, at the size it has.
+                    let node = self.pool.node_of(Handle(w[0])).map_err(errno)?;
+                    return Ok(words(&[self.pool.stat(node).map(|st| st.size).unwrap_or(0), 0]));
+                }
                 self.close(w[0])
+            }
+            s::SHARE => {
+                if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
+                    return fail(EACCES, "only procd says that a child holds its parent's files");
+                }
+                let shared = q.data.chunks_exact(8).filter(|h| self.acc.share(u64::from_le_bytes((*h).try_into().unwrap()), w[0], w[1])).count();
+                Ok(words(&[shared as u64]))
+            }
+            s::LEND | s::JOIN => {
+                if !self.acc.may_use(w[0], self.c) {
+                    return fail(EBADF, "not a handle of yours");
+                }
+                let done = if q.label == s::LEND { self.acc.lend(w[0], w[1]) } else { self.acc.join(w[0], w[1]) };
+                if !done {
+                    return fail(ESTALE, if q.label == s::LEND { "not a holder of this handle" } else { "nothing of this handle is on its way" });
+                }
+                Ok(Out::default())
+            }
+            s::POS => {
+                if !self.acc.may_use(w[0], self.c) || self.pool.node_of(Handle(w[0])).is_err() {
+                    return fail(EBADF, "not a handle of yours");
+                }
+                match self.acc.pos(w[0], w[1], w[2]) {
+                    Some(at) => Ok(words(&[at])),
+                    None => fail(EINVAL, "no such position request"),
+                }
             }
             s::HOLDER => {
                 if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
@@ -1260,12 +1297,17 @@ impl Server<'_> {
                 // What the process had open closes as if it had closed it (a written file's
                 // close is a durability point all the same); its watches end.
                 let held = if w[0] == 0 { Vec::new() } else { self.acc.held_by(w[0]) };
+                let mut closed = 0u64;
                 for &h in &held {
-                    let _ = self.close(h);
+                    // (A handle others hold too stays open for them.)
+                    if self.acc.drop_holder(h, w[0]) {
+                        let _ = self.close(h);
+                        closed += 1;
+                    }
                 }
                 let watches = if w[0] == 0 { 0 } else { watch::holder_gone(w[0]) };
                 self.acc.gone(w[0]);
-                Ok(words(&[held.len() as u64, watches as u64]))
+                Ok(words(&[closed, watches as u64]))
             }
             s::TAG | s::UNTAG => {
                 let tag = q.text.trim();

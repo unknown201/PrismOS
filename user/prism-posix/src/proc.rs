@@ -43,6 +43,10 @@ const FD_NULL: u32 = 2;
 const FD_PIPE: u32 = 3;
 /// A file in the store: its node and the position, for the child to open again.
 const FD_FILE: u32 = 6;
+/// A store file the child holds with its parent: a, b = its node, c, e = the handle.
+const FD_SHARED: u32 = 11;
+/// The store handles in the start block being made (`hand_over`), for `offer`.
+static FILE_OFFERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// A TCP connection or listener: its handle at netd, good in a child that procd put on
 /// this process's network and made a holder of it (`link::NET_OFFER`, `link::NET_HELD`).
 const FD_TCP: u32 = 7;
@@ -309,6 +313,17 @@ pub(crate) fn passable(descs: &[Arc<Mutex<Desc>>]) -> Result<Vec<[u64; link::PAS
                     return Ok([link::PASS_UDP, handle, peer, flags, port, addr]);
                 }
             }
+            // A store file goes with its handle, held at the store for whoever receives it
+            // (the receiver then shares this descriptor's position, as POSIX has it).
+            if let Kind::File { id, .. } = &d.kind {
+                let id = *id;
+                if let Some((handle, at)) = Files::share(&mut d) {
+                    return Ok(match crate::fs::store().lend(handle) {
+                        Ok(()) => [link::PASS_FILE, handle, 0, flags, id, 0],
+                        Err(_) => [link::PASS_FILE, 0, 0, flags, id, crate::fs::store().pos(handle, 0, 0).unwrap_or(at)],
+                    });
+                }
+            }
             Ok(match &d.kind {
                 Kind::Console => [link::PASS_CONSOLE, 0, 0, flags, 0, 0],
                 Kind::Null => [link::PASS_NULL, 0, 0, flags, 0, 0],
@@ -368,6 +383,7 @@ pub(crate) fn take(id: u64, upto: u32) -> Option<Option<Arc<Mutex<Desc>>>> {
         link::PASS_NULL => Some(Kind::Null),
         link::PASS_TCP_NEW => Some(Kind::Net(Sock::Fresh { port: w[4] as u16, addr: w[5] as u32, share: w[1] })),
         link::PASS_UDP => Some(Kind::Net(crate::net::udp_taken(w[1], w[2], w[4] as u16, w[5] as u32))),
+        link::PASS_FILE if w[1] != 0 && crate::fs::store().join(w[1]).is_ok() => return Some(Some(Files::shared_node(w[1], w[4], w[3] as i64))),
         link::PASS_FILE => return Some(Files::open_node(w[4], w[3] as i64, w[5]).ok()),
         link::PASS_TCP => Some(Kind::Net(crate::net::inherited(w[1], (w[4] >> 16 != 0).then_some((w[4] as u16, w[5] as u32))))),
         link::PASS_PIPE_READ => pipe(w[1], link::END_READ).map(|p| Kind::Net(Sock::Local(Obj::PipeRead(p)))),
@@ -481,6 +497,9 @@ pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u
     let mut fds = Writer(Vec::new());
     let mut nfd = 0u32;
     let mut sockets: Vec<u64> = Vec::new();
+    // (What an earlier start block listed and no child was started with is forgotten; a
+    // forked child has its parent's memory, this list too.)
+    FILE_OFFERS.lock().clear();
     let cwd = with(|st| -> Result<String, i64> {
         for (fd, desc, cloexec) in st.files.all() {
             if cloexec && named.is_some_and(|n| !n.contains(&(fd as i64))) {
@@ -513,7 +532,25 @@ pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u
                     }
                 }
             };
+            // A store file: the child holds this handle too (procd says so to the store).
+            let shared = match &d.kind {
+                Kind::File { id, .. } => {
+                    let id = *id;
+                    Files::share(&mut d).map(|(handle, _)| (id, handle))
+                }
+                _ => None,
+            };
+            if let Some((_, handle)) = shared {
+                let mut offers = FILE_OFFERS.lock();
+                if !offers.contains(&handle) {
+                    offers.push(handle);
+                }
+            }
             let (kind, a, b, c, e) = match &d.kind {
+                _ if shared.is_some() => {
+                    let (id, handle) = shared.unwrap();
+                    (FD_SHARED, id as u32, (id >> 32) as u32, handle as u32, (handle >> 32) as u32)
+                }
                 Kind::Console => (FD_CONSOLE, 0, 0, 0, 0),
                 Kind::Null => (FD_NULL, 0, 0, 0, 0),
                 Kind::File { id, pos, .. } => (FD_FILE, *id as u32, (*id >> 32) as u32, *pos as u32, (*pos >> 32) as u32),
@@ -601,6 +638,14 @@ pub(crate) fn block_frame(handed: &[(u64, u64)], fds: &[u8], nfd: u32, counts: [
 /// holder of them at netd if it puts the child on this process's network, and tells the
 /// child so.
 pub(crate) fn offer(sockets: &[u64]) {
+    let files = core::mem::take(&mut *FILE_OFFERS.lock());
+    for some in files.chunks(link::FILE_OFFER_MAX) {
+        let mut offer = ipc::Message::new(link::FILE_OFFER).word(some.len() as u64);
+        for handle in some {
+            offer = offer.word(*handle);
+        }
+        let _ = ask(offer);
+    }
     if !sockets.is_empty() {
         let mut offer = ipc::Message::new(link::NET_OFFER).word(sockets.len() as u64);
         for handle in sockets {
@@ -743,6 +788,7 @@ fn parse(block: &'static [u8]) -> Parsed {
     // (None: a descriptor the child does not get, a socket on a network it is not on.)
     let mut descs: Vec<Option<Arc<Mutex<Desc>>>> = Vec::new();
     let mut held: Option<bool> = None;
+    let mut files_held: Option<bool> = None;
     // A forked child: its parent's descriptors as its copy of the parent's memory has them.
     let old = OLD.lock().take();
     let mut epolls: Vec<(Arc<Mutex<Desc>>, Arc<Mutex<Desc>>)> = Vec::new();
@@ -751,6 +797,13 @@ fn parse(block: &'static [u8]) -> Parsed {
         let pipe = |i: u32| pipes.get(i as usize).cloned();
         let desc = match descs.get(same as usize) {
             Some(d) => d.clone(),
+            // The parent's open file, which this process holds with it.
+            None if kind == FD_SHARED => {
+                if !*files_held.get_or_insert_with(|| ask(ipc::Message::new(link::FILES_HELD)).is_ok_and(|r| r.word(0) == 1)) {
+                    fail("the store did not take procd's word that this program holds its parent's files", EIO);
+                }
+                Some(Files::shared_node(c as u64 | (e as u64) << 32, a as u64 | (b as u64) << 32, flags as i64))
+            }
             // The parent's open file, opened again here by its node.
             None if kind == FD_FILE => match Files::open_node(a as u64 | (b as u64) << 32, flags as i64, c as u64 | (e as u64) << 32) {
                 Ok(d) => Some(d),
@@ -1060,10 +1113,10 @@ pub unsafe fn exec(path: i64, argv: i64, envp: i64) -> R {
     }
     let frame = block_frame(&handed, &fds, nfd, [0, argv.len() as u32, envp.len() as u32], 0, &rest.0)?;
     offer(&sockets);
-    // Nothing of this process runs once procd accepts: its store files are closed now
-    // (before the request is written: a call to the store uses the same message buffer).
+    // Nothing of this process runs once procd accepts. Its store files stay open: the
+    // new program holds them too (procd's word to the store), and this process's hold
+    // ends with it.
     let taking = TAKING.lock();
-    let parked = with(|st| st.files.park());
     let mut m = ipc::Message::new(link::EXEC).word(handed.len() as u64);
     for (id, ends) in &handed {
         m = m.word(id | ends << 32);
@@ -1072,7 +1125,6 @@ pub unsafe fn exec(path: i64, argv: i64, envp: i64) -> R {
     let _ = cap::delete(frame);
     if let Err(errno) = r {
         drop(taking);
-        with(|st| st.files.unpark(parked));
         return Err(errno);
     }
     // procd ends this process; nothing of it runs on.
