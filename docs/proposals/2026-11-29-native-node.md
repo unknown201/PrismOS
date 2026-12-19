@@ -4349,6 +4349,20 @@ and `tools/test_app_install.py` (PASS). The pool's own tests (`cargo test -p
 prism-casfs`) passed before the commit. Not run on this head: `regress_linux.sh`,
 `test_pkg_faults.py`, the other Python checks, node-areas.
 
+### bun's JavaScriptCore: the abort at shutdown (2026-12-19)
+
+The check program (`out/bun-work/jsc1`, the prebuilt library through the C API)
+evaluated its script and then aborted in `JSGlobalContextRelease`. The assertion is
+`Heap::relinquishConn`'s "the caller has heap access" (Heap.cpp line 2140), reached from
+`VM::~VM` -> `Heap::shutDown` -> `Heap::waitForMembershipChange`. A thread sampling the
+heap's state word showed it at 0 from before the release to the abort: with the API lock
+held the C API's release path has no heap access in Oven's build, whatever the system
+under it. bun does not take that path: it takes heap access itself when it makes its VM
+and never destroys the main VM. The check now leaves as bun does, without the release,
+and passes with the interpreter and with the JIT (`jsc-check`, `jsc-check-jit`: `sum
+5050, 2-4-6, object`, OK). Nothing in PrismOS was changed for it. The calls 157 (`prctl`)
+and 25 (`mremap`) it makes answer ENOSYS and it goes on.
+
 ### Results (each run once in QEMU, ports 5900)
 
 | check | result |
