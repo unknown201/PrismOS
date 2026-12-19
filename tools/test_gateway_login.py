@@ -12,6 +12,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +47,7 @@ def main():
             '-qmp', f'tcp:127.0.0.1:{QMP},server=on,wait=off', '-display', 'none', '-no-reboot']
     log = open(OUT / 'g4-serial.log', 'wb')
     errors = open(OUT / 'g4-qemu.log', 'wb')
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+    process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     serial = None
     try:

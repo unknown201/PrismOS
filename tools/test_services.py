@@ -14,6 +14,7 @@ import os
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import threading
 import time
 from pathlib import Path
@@ -264,7 +265,7 @@ def main():
     args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "service-probe/boot.fat"}',
              '-device', 'ide-hd,drive=probe-boot,bootindex=0']
     with open(OUT / 'services-serial.log', 'wb') as log, open(OUT / 'services-qemu.log', 'wb') as errors:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+        process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             deadline = time.monotonic() + 30

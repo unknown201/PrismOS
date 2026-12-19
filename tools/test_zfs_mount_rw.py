@@ -36,6 +36,7 @@ import re
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import sys
 import time
 from pathlib import Path
@@ -104,7 +105,7 @@ def main(mode):
             args += ['-drive', f'if=none,id=pool{i},format=raw,file={d}', '-device', f'usb-storage,drive=pool{i},bus=xhci.0']
     sums = {}
     with open(OUT / 'zfs-mount-rw-serial.log', 'wb') as log:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             serial, deadline = None, time.monotonic() + 30
             while serial is None:

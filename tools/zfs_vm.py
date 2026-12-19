@@ -16,6 +16,7 @@ runs shell commands, printing their output and exit status; it exits 1 if any fa
 import argparse
 import os
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import sys
 import threading
 import time
@@ -53,7 +54,7 @@ class Guest:
             args += ['-drive', f'file={SYSTEM},if=virtio,format=qcow2,snapshot=on']
         for disk in disks:
             args += ['-drive', f'file={disk},if=virtio,format=raw,cache=writethrough']
-        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.proc = qemu_tmp.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.buffer = b''
         self.lock = threading.Condition()
         self.log = open(log, 'wb') if log else None

@@ -33,6 +33,7 @@ import re
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import sys
 import tarfile
 import threading
@@ -41,7 +42,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_service_caps as vm  # noqa: E402  (boot, Serial, the ports)
-import qemu_tmp  # noqa: E402
 
 ROOT, OUT = vm.ROOT, vm.OUT
 VERSION = '1.0.0'
@@ -105,7 +105,7 @@ def boot(disk):
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{vm.SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
-    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=qemu_tmp.env(vm.SERIAL),
+    p = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     end = time.monotonic() + 30
     while True:

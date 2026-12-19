@@ -28,6 +28,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import tarfile
 import time
 from pathlib import Path
@@ -62,7 +63,7 @@ class Guest:
 
     def __init__(self, args, log_path):
         self.log = open(log_path, 'ab')
-        self.process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        self.process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         deadline = time.monotonic() + 30
         self.serial = None

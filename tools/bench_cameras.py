@@ -24,6 +24,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import sys
 import threading
 import time
@@ -230,7 +231,7 @@ class Guest:
                 '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
         self.log = log
         self.errors = open(OUT / f'bench-cameras-{SERIAL}-qemu.log', 'wb')
-        self.process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=self.errors, stderr=self.errors,
+        self.process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=self.errors, stderr=self.errors,
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.serial = None
         deadline = time.monotonic() + 30

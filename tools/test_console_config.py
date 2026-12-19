@@ -19,6 +19,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, urlencode
@@ -59,7 +60,7 @@ def main():
     if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
     log = open(OUT / 'minimal-config-serial.log', 'wb')
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     serial = None
     try:

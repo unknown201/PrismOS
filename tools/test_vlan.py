@@ -26,6 +26,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import sys
 import time
 
@@ -136,7 +137,7 @@ def main():
         args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
     log = open(OUT / 'vlan-serial.log', 'wb')
     errors = open(OUT / 'vlan-qemu.log', 'wb')
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+    process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     serial = None
     seen = ''

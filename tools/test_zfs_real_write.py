@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import sys
 import time
 from pathlib import Path
@@ -57,7 +58,7 @@ def main():
             '-device', 'qemu-xhci,id=xhci']
     for i, d in enumerate(disks):
         args += ['-drive', f'if=none,id=pool{i},format=raw,file={d}', '-device', f'usb-storage,drive=pool{i},bus=xhci.0']
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     try:
         time.sleep(3)
         with open(OUT / 'zfs-real-write-serial.log', 'wb') as log:

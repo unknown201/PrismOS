@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import time
 from pathlib import Path
 
@@ -41,7 +42,7 @@ class Guest:
             args += ['-monitor', f"tcp:127.0.0.1:{os.environ['BENCH_MONITOR']},server=on,wait=off"]
         self.log = log
         self.errors = open(OUT / f'bench-smp-{SERIAL}-{smp}-qemu.log', 'wb')
-        self.process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=self.errors, stderr=self.errors,
+        self.process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=self.errors, stderr=self.errors,
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.serial = None
         deadline = time.monotonic() + 30

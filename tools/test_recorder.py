@@ -22,6 +22,7 @@ import re
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import sys
 import time
 from pathlib import Path
@@ -85,7 +86,7 @@ def with_frigate(options):
             '-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "frigate-probe/boot.fat"}', '-device', 'ide-hd,drive=probe-boot,bootindex=0',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     with open(OUT / 'recorder-frigate-serial.log', 'wb') as log, open(OUT / 'recorder-qemu.log', 'wb') as errors:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         serial = None
         try:
             deadline = time.monotonic() + 30
@@ -202,7 +203,7 @@ def main():
     if os.environ.get('PRISM_LINUX_DECLARED') in ('0', '1'):
         args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
     with open(OUT / 'recorder-serial.log', 'wb') as log, open(OUT / 'recorder-qemu.log', 'wb') as errors:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         serial = None
         try:
             deadline = time.monotonic() + 30

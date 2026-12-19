@@ -28,6 +28,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import time
 from urllib.parse import urlsplit, parse_qs, urlencode, quote
 
@@ -81,7 +82,7 @@ def main():
             '-qmp', f'tcp:127.0.0.1:{QMP},server=on,wait=off', '-display', 'none', '-no-reboot']
     log = open(OUT / f'gate-upload-serial-{PORTS}.log', 'wb')
     errors = open(OUT / f'gate-upload-qemu-{PORTS}.log', 'wb')
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+    process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     serial = None
     try:

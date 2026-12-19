@@ -1,5 +1,6 @@
 """Read-only ISO -> RAM setup -> disk install -> disk-only reboot acceptance."""
 import subprocess,socket,time,shutil,re,http.client,os,json,hashlib
+import qemu_tmp
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'out'
 Q=Path(os.environ.get('QEMU',r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
@@ -23,7 +24,7 @@ def main():
  def boot(live):
   nonlocal process,serial
   args=base+(['-drive',f'file={iso},media=cdrom,readonly=on,if=none,id=cd0','-device','ide-cd,drive=cd0,bootindex=2'] if live else [])
-  process=subprocess.Popen(args,stdout=err,stderr=err,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+  process=qemu_tmp.popen(args,stdout=err,stderr=err,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
   for _ in range(100):
    try:serial=socket.create_connection(('127.0.0.1',SERIAL),1);serial.settimeout(.3);break
    except OSError:time.sleep(.1)

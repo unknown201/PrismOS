@@ -16,6 +16,7 @@ import re
 import shutil
 import socket
 import subprocess
+import qemu_tmp  # noqa: E402  (tools/qemu_tmp.py: QEMU with a temp folder of its own)
 import time
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def main():
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none']
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     with open(OUT / 'host-record-serial.log', 'wb') as log:
         try:
             serial, deadline = None, time.monotonic() + 30
@@ -135,7 +136,7 @@ def from_the_hypervisor():
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     for name, value in [('linux-instance', '0'), ('linux-declared', '0'), ('shares-legacy', '1'), ('gpud-store-reader', '0'), ('detectd-store-scoped', '0')]:
         args += ['-fw_cfg', f'name=opt/prism/{name},string={value}']
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     with open(OUT / 'host-record-fw-serial.log', 'wb') as log:
         try:
             serial, deadline = None, time.monotonic() + 30
