@@ -709,6 +709,7 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
             at_folder = crate::fs::folder_from(&at_folder, unsafe { cstr(to)? })?;
         }
     }
+    let _gate = crate::FORK_GATE.write();
     let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&named))?;
     let mut rest = Writer(Vec::new());
     for r in records.chunks_exact(32) {
@@ -1109,6 +1110,7 @@ pub unsafe fn exec(path: i64, argv: i64, envp: i64) -> R {
     // SAFETY: `at` is `path`'s string.
     let first = unsafe { script(at, path)? };
     let (program, argv) = target(path, argv, &first)?;
+    let _gate = crate::FORK_GATE.write();
     let (handed, fds, nfd, sockets, cwd) = hand_over(Some(&[]))?;
     let mut rest = Writer(Vec::new());
     rest.text(cwd.as_bytes());

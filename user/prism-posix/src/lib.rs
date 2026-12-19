@@ -215,6 +215,17 @@ pub mod nr {
     pub const UNLINK: i64 = 87;
     pub const GETTIMEOFDAY: i64 = 96;
     pub const GETUID: i64 = 102;
+    pub const SETUID: i64 = 105;
+    pub const SETGID: i64 = 106;
+    pub const SETREUID: i64 = 113;
+    pub const SETREGID: i64 = 114;
+    pub const SETRESUID: i64 = 117;
+    pub const GETRESUID: i64 = 118;
+    pub const SETRESGID: i64 = 119;
+    pub const GETRESGID: i64 = 120;
+    pub const GETPRIORITY: i64 = 140;
+    pub const COPY_FILE_RANGE: i64 = 326;
+    pub const FCHMODAT2: i64 = 452;
     pub const GETGID: i64 = 104;
     pub const GETGROUPS: i64 = 115;
     pub const GETEUID: i64 = 107;
@@ -339,12 +350,22 @@ impl State {
     }
 }
 
+/// A fork, spawn or exec lists the descriptors the child gets and then asks procd; a
+/// descriptor another thread closed in between was no longer this process's to hand
+/// over, and procd refused the start (EINVAL from `fork` in CPython's test runner, whose
+/// threads each start workers and close pipes; 2026-12-19). The start holds this for
+/// writing from its list to procd's answer; `close`, `dup2` and `dup3` (which close)
+/// hold it for reading.
+pub(crate) static FORK_GATE: spin::RwLock<()> = spin::RwLock::new(());
+
 /// In a forked child (`fork.rs`), on its first thread before the program runs again:
 /// everything the library keeps about the process is its parent's. Each file forgets
 /// what names the parent's capabilities and threads; then the descriptors are built
 /// from the child's own start block and the mapped regions are mapped again from its own
 /// copy of the parent's memory. `index`: the parent's thread that forked.
 pub(crate) fn after_fork(index: u64, arena: bool) {
+    // SAFETY: the parent's forking thread held it; this is the child's only thread.
+    unsafe { FORK_GATE.force_write_unlock() };
     STATE.word.store(0, Ordering::Release);
     signal::after_fork(index);
     proc::after_fork();
@@ -781,7 +802,8 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::FALLOCATE | nr::GETCWD
         | nr::CHDIR | nr::FCHDIR | nr::TRUNCATE | nr::LINKAT | nr::FACCESSAT2 | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
         | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK
-        | nr::READLINK | nr::READLINKAT | nr::SYMLINK | nr::SYMLINKAT | nr::INOTIFY_ADD_WATCH | nr::INOTIFY_RM_WATCH | nr::SENDFILE | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
+        | nr::READLINK | nr::READLINKAT | nr::SYMLINK | nr::SYMLINKAT | nr::INOTIFY_ADD_WATCH | nr::INOTIFY_RM_WATCH | nr::SENDFILE | nr::COPY_FILE_RANGE | nr::FCHMODAT2 | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
+            let _gate = matches!(n, nr::CLOSE | nr::DUP2 | nr::DUP3).then(|| FORK_GATE.read());
             with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f]))
         }
         // MAP_ANONYMOUS (0x20), or a file's contents.
@@ -886,6 +908,22 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         // The program is its principal; a C program asking for a user id gets the one
         // unprivileged answer there is. (Who it is to the system is its badge, not this.)
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(1000),
+        // Real, effective and saved ids are that one.
+        nr::GETRESUID | nr::GETRESGID => {
+            for at in [a, b, c] {
+                // SAFETY: the caller's `uid_t`/`gid_t`.
+                unsafe { bytes_mut(at, 4)? }.copy_from_slice(&1000u32.to_le_bytes());
+            }
+            Ok(0)
+        }
+        // Setting an id to the one the program has (or leaving it, -1) changes nothing and
+        // succeeds, as for any unprivileged process; any other id is refused.
+        nr::SETUID | nr::SETGID => if a as u32 == 1000 { Ok(0) } else { Err(EPERM) },
+        nr::SETREUID | nr::SETREGID => if [a, b].iter().all(|id| matches!(*id as u32, 1000 | u32::MAX)) { Ok(0) } else { Err(EPERM) },
+        nr::SETRESUID | nr::SETRESGID => if [a, b, c].iter().all(|id| matches!(*id as u32, 1000 | u32::MAX)) { Ok(0) } else { Err(EPERM) },
+        // `getpriority` of the program itself: nice 0 (the call's answer is 20 - nice).
+        // There is no other process, group or user whose priority it may ask.
+        nr::GETPRIORITY => if a == 0 && (b == 0 || b == proc::pid() as i64) { Ok(20) } else { Err(3) },
         // (No further groups: a program is its one user and group.)
         nr::GETGROUPS => Ok(0),
         nr::GETRANDOM => getrandom(a, b),

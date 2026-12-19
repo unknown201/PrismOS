@@ -744,13 +744,8 @@ impl Files {
         Ok(Arc::new(Mutex::new(Desc { kind: Kind::File { handle, id, pos, shared: false }, flags, epoll: None, timeouts: [0; 2], tcp: crate::fs::TcpOptions::NEW })))
     }
 
-    /// Is the store node `id` open on some descriptor?
-    fn is_open(&self, id: u64) -> bool {
-        self.fds.iter().flatten().any(|f| f.0.try_lock().is_some_and(|d| matches!(d.kind, Kind::File { id: open, .. } if open == id)))
-    }
-
-    /// `unlink` (and `rmdir`): the name goes at once; a file that is open here goes when
-    /// its last descriptor closes.
+    /// `unlink` (and `rmdir`): the name goes at once; a file that is open, here or in
+    /// another process, goes at the store when its last handle closes.
     fn unlink(&mut self, path: &str, dir: bool) -> R {
         let st = store();
         let path = real(path, false)?;
@@ -819,8 +814,7 @@ impl Files {
     pub(crate) fn release(&mut self, desc: Arc<Mutex<Desc>>) -> R {
         if let Ok(desc) = Arc::try_unwrap(desc) {
             match desc.into_inner().kind {
-                Kind::File { handle, id, .. } => {
-                    let _ = id;
+                Kind::File { handle, .. } => {
                     store().close(handle).map_err(errno)?;
                 }
                 Kind::Net(sock) => crate::net::close(sock),
@@ -992,7 +986,7 @@ impl Files {
         let desc = self.get(fd)?;
         let mut d = desc.lock();
         match &mut d.kind {
-            Kind::File { handle, id, pos, shared } => {
+            Kind::File { handle, pos, shared, .. } => {
                 let base = match whence {
                     0 => 0,
                     1 if *shared => store().pos(*handle, 0, 0).map_err(errno)? as i64,
@@ -1294,6 +1288,40 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 }
                 Ok(done as i64)
             }
+            // `copy_file_range`: between two store files, each at the offset given or at
+            // its own position (which then moves).
+            nr::COPY_FILE_RANGE => {
+                if a[5] != 0 || !matches!(f.get(a[0])?.lock().kind, Kind::File { .. }) || !matches!(f.get(a[2])?.lock().kind, Kind::File { .. }) {
+                    return Err(EINVAL);
+                }
+                let offset = |at: i64| -> Result<Option<u64>, i64> { if at == 0 { Ok(None) } else { Ok(Some(u64::from_le_bytes(bytes(at, 8)?.try_into().unwrap()))) } };
+                let (mut from, mut to) = (offset(a[1])?, offset(a[3])?);
+                let mut left = usize::try_from(a[4]).map_err(|_| EINVAL)?;
+                let mut buf = alloc::vec![0u8; left.min(256 << 10)];
+                let mut done = 0usize;
+                while left != 0 {
+                    let want = left.min(buf.len());
+                    let n = f.read(a[0], &mut buf[..want], from)? as usize;
+                    if n == 0 {
+                        break;
+                    }
+                    let mut put = 0;
+                    while put < n {
+                        let w = f.write(a[2], &buf[put..n], to)? as usize;
+                        put += w;
+                        to = to.map(|o| o + w as u64);
+                    }
+                    from = from.map(|o| o + n as u64);
+                    done += n;
+                    left -= n;
+                }
+                for (at, o) in [(a[1], from), (a[3], to)] {
+                    if let Some(o) = o {
+                        bytes_mut(at, 8)?.copy_from_slice(&o.to_le_bytes());
+                    }
+                }
+                Ok(done as i64)
+            }
             nr::READV => {
                 let mut total = 0;
                 for (base, len) in iovecs(a[1], a[2])? {
@@ -1335,6 +1363,15 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::FACCESSAT2 => access(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
             nr::CHMOD => chmod_path(&absolute(&f.cwd, cstr(a[0])?), a[1]),
             nr::FCHMODAT => chmod_path(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
+            // `fchmodat2`: with flags. A link's own mode cannot be set (as on Linux).
+            nr::FCHMODAT2 if a[3] & !AT_SYMLINK_NOFOLLOW != 0 => Err(EINVAL),
+            nr::FCHMODAT2 => {
+                let path = f.path_at(a[0], cstr(a[1])?)?;
+                if a[3] & AT_SYMLINK_NOFOLLOW != 0 && matches!(resolve(&real(&path, false)?), Ok(r) if is_link(&r)) {
+                    return Err(95);
+                }
+                chmod_path(&path, a[2])
+            }
             nr::FCHMOD => match &f.get(a[0])?.lock().kind {
                 Kind::File { id, .. } => set_mode(*id, a[1]),
                 _ => Err(EPERM),

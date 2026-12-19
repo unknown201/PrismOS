@@ -236,6 +236,7 @@ extern "C" fn parent(fork: u64) -> i64 {
     // SAFETY: the record `fork` below made for this call.
     let fork = unsafe { &mut *(fork as *mut Fork) };
     let made = (|| -> R {
+        let _gate = crate::FORK_GATE.write();
         let (handed, fds, nfd, sockets, cwd) = crate::proc::hand_over(None)?;
         let block = crate::proc::block_frame(&handed, &fds, nfd, [0; 3], crate::proc::BLOCK_FORK, &crate::proc::block_text(cwd.as_bytes()))?;
         crate::proc::watch();

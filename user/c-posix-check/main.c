@@ -2006,6 +2006,44 @@ static void six_calls(void)
 	e3 = errno;
 	step("waitid: a child that exited, one ended by a signal, none left", exited && killed && r3 == -1 && e3 == ECHILD, "exited %d, killed %d (code %d status %d), then %d %s", exited, killed, si.si_code, si.si_status, r3, strerror(e3));
 }
+/* The next calls CPython's test suite asked for (2026-12-19). */
+static void more_calls(void)
+{
+	uid_t r = 0, e = 0, s = 0;
+	gid_t gr = 0, ge = 0, gs = 0;
+	int a = getresuid(&r, &e, &s), b = getresgid(&gr, &ge, &gs);
+	step("getresuid and getresgid give the one id three times", a == 0 && b == 0 && r == getuid() && e == r && s == r && gr == getgid() && ge == gr && gs == gr, "%d: %d %d %d, %d: %d %d %d", a, (int)r, (int)e, (int)s, b, (int)gr, (int)ge, (int)gs);
+	int s1 = setuid(getuid()), s2 = setgid(getgid()), s3 = setreuid(-1, getuid()), s4 = setresgid(getgid(), -1, -1);
+	int s5 = setuid(0), e5 = errno, s6 = setresuid(-1, 0, -1), e6 = errno, s7 = setregid(0, -1), e7 = errno;
+	step("the set-id calls accept the program's own id and refuse any other", !s1 && !s2 && !s3 && !s4 && s5 == -1 && e5 == EPERM && s6 == -1 && e6 == EPERM && s7 == -1 && e7 == EPERM && getuid() == r, "%d %d %d %d, %d %s, %d %s, %d %s", s1, s2, s3, s4, s5, strerror(e5), s6, strerror(e6), s7, strerror(e7));
+	errno = 0;
+	int p1 = getpriority(PRIO_PROCESS, 0), e1 = errno, p2 = getpriority(PRIO_PROCESS, getpid());
+	errno = 0;
+	int p3 = getpriority(PRIO_PROCESS, 1), e3 = errno;
+	step("getpriority: the program's own is 0, another process's is not told", p1 == 0 && e1 == 0 && p2 == 0 && p3 == -1 && e3 == ESRCH, "%d %s, %d, %d %s", p1, strerror(e1), p2, p3, strerror(e3));
+	int in = open("more-in", O_RDWR | O_CREAT | O_TRUNC, 0644), out = open("more-out", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	char got[16] = "";
+	write(in, "0123456789", 10);
+	lseek(in, 2, SEEK_SET);
+	off_t from = 6, to = 1;
+	ssize_t c1 = copy_file_range(in, NULL, out, NULL, 3, 0);            /* "234" at 0 */
+	ssize_t c2 = copy_file_range(in, &from, out, &to, 100, 0);          /* "6789" at 1 */
+	off_t pin = lseek(in, 0, SEEK_CUR), pout = lseek(out, 0, SEEK_CUR);
+	ssize_t n = pread(out, got, sizeof got - 1, 0);
+	ssize_t c3 = copy_file_range(in, NULL, 1, NULL, 1, 0);
+	int e33 = errno;
+	step("copy_file_range copies at the files' positions and at given offsets", c1 == 3 && c2 == 4 && from == 10 && to == 5 && pin == 5 && pout == 3 && n == 5 && !memcmp(got, "26789", 5) && c3 == -1 && e33 == EINVAL, "%zd %zd, offsets %lld %lld, positions %lld %lld, '%s', to the console %zd %s", c1, c2, (long long)from, (long long)to, (long long)pin, (long long)pout, got, c3, strerror(e33));
+	close(in);
+	close(out);
+	struct stat st;
+	symlink("more-in", "more-link");
+	int m1 = fchmodat(AT_FDCWD, "more-in", 0600, AT_SYMLINK_NOFOLLOW), mode1 = stat("more-in", &st) == 0 ? st.st_mode & 0777 : -1;
+	int m2 = fchmodat(AT_FDCWD, "more-link", 0640, AT_SYMLINK_NOFOLLOW), e2 = errno, mode2 = stat("more-in", &st) == 0 ? st.st_mode & 0777 : -1;
+	step("fchmodat with a flag: a file's mode is set, a link's own is refused", m1 == 0 && mode1 == 0600 && m2 == -1 && e2 == EOPNOTSUPP && mode2 == 0600, "%d %o, %d %s %o", m1, mode1, m2, strerror(e2), mode2);
+	unlink("more-link");
+	unlink("more-in");
+	unlink("more-out");
+}
 
 static long ms_since(const struct timespec *a)
 {
@@ -2423,6 +2461,7 @@ int main(int argc, char **argv)
 		step("a forked child with a file of its parent's becomes another program (20 times, from this program's first moment)", became == 20, "%d of 20", became);
 		held();
 		six_calls();
+		more_calls();
 		puts(failed ? "c-posix-check: held FAILED" : "c-posix-check: held OK");
 		return failed != 0;
 	}

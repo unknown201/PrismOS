@@ -4363,6 +4363,50 @@ and passes with the interpreter and with the JIT (`jsc-check`, `jsc-check-jit`: 
 5050, 2-4-6, object`, OK). Nothing in PrismOS was changed for it. The calls 157 (`prctl`)
 and 25 (`mremap`) it makes answer ENOSYS and it goes on.
 
+### The long suites on 97eb46d, a fork that lost a race with a close, and more calls (2026-12-19)
+
+Run once on 97eb46d (QEMU, 4 CPUs for the two big ones):
+
+| Run | Result | Before |
+|---|---|---|
+| libc-test | 119 of 129 pass | 115 of 125 |
+| Node's tests, all groups | 1,960: 1,827 ok, 87 FAIL, 4 TIMEOUT, 42 skip | 1,790 / 120 / 5 / 44 of 1,959 |
+| CPython's suite (`run python-tests`) | stopped after 85 of 561 files, "WORKER BUG" | ran to its end |
+
+libc-test's ten: functional/mntent, pthread_mutex_pi, pthread_robust, socket, strptime,
+utime; regression/pthread-robust-detach, raise-race, regex-backref-oob, regexec-backref.
+
+**Why CPython's suite stopped.** Its runner starts each worker process from a thread of
+its own, and those threads close pipes. `fork` (also `posix_spawn` and `exec`) listed
+the descriptors the child gets and asked procd afterwards; a pipe another thread closed
+in between was no longer the caller's, procd refused the start (`procd: 4 could not
+fork: pipe 206: not the caller's to hand over`), `fork` answered EINVAL and the runner
+gave up. The race is older than the shared file handles; they made the window longer.
+Now the start holds a lock (`FORK_GATE` in `user/prism-posix`) for writing from its list
+to procd's answer, and `close`, `dup2` and `dup3` hold it for reading, so a descriptor
+is closed before the list is made or after the child exists. The forked child gives its
+copy of the lock back.
+
+**Calls added** (the next of the list CPython's suite gave; checked by `run
+c-held-check`): `getresuid`, `getresgid` (the one id three times); `setuid`, `setgid`,
+`setreuid`, `setregid`, `setresuid`, `setresgid` (the program's own id or -1 succeeds
+and changes nothing, any other id is EPERM, as for any unprivileged process);
+`getpriority` (the program's own: nice 0; another's: ESRCH); `copy_file_range` (between
+two store files, at their positions or at given offsets; flags and other kinds of
+descriptor EINVAL); `fchmodat2` (the flagged `fchmodat`: a link's own mode is
+EOPNOTSUPP, as on Linux). Still ENOSYS: `mremap` (1,519 times in the suite; musl falls
+back to allocate and copy), `prctl` (172), `mknod`, `execveat`, `memfd_create`,
+`splice`, `clock_settime`, `sched_setaffinity`, `sethostname`, `chroot`, `setpriority`.
+
+Run on that code after a full rebuild (2026-12-19): the xtask unit tests (16 groups ok),
+`tools/regress_native.sh`: 7 of 8 parts passed; `c-sock-check` ended in its step "a
+connection outlives the killed process that accepted it" without a line saying why. Run
+alone five times afterwards it passed five times; the cause of the one failure is not
+known. `python-check-handles` OK. CPython's suite ran to its end in 16 min 48 s: 552 of
+561 files run, 40,625 tests, **316 files pass, 105 fail, 130 skipped** (315 / 106 / 130
+before), and no start was refused. Not run on this code: `regress_linux.sh`,
+`test_pkg_faults.py`, `test_app_install.py`, Node's tests, libc-test.
+
 ### Results (each run once in QEMU, ports 5900)
 
 | check | result |
