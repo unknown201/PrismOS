@@ -2446,6 +2446,14 @@ static void zones(void)
 		"%d entries, \"%s\", open for writing %d %s, mapped %d, shared for writing %s", count, magic, fd, strerror(e_open), mapped, strerror(e_w));
 	if (shared != MAP_FAILED) munmap(shared, 4096);
 	if (own != MAP_FAILED) munmap(own, 4096);
+	/* An archive file open at a fork: the child has it too (a shell's `wc < /app/file`). */
+	int zf = open("/usr/share/zoneinfo/UTC", O_RDONLY), zst = -1;
+	char zmagic[4] = "";
+	pid_t kid = fork();
+	if (kid == 0) _exit(read(zf, zmagic, 4) == 4 && !memcmp(zmagic, "TZif", 4) ? 0 : 1);
+	waitpid(kid, &zst, 0);
+	step("a forked child reads a time zone file its parent opened", zf >= 0 && WIFEXITED(zst) && WEXITSTATUS(zst) == 0, "descriptor %d, status %d", zf, zst);
+	close(zf);
 }
 
 static void more_calls(void)

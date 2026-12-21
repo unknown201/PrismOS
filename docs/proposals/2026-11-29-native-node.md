@@ -4759,6 +4759,78 @@ table, and CPython hands it a copy; `tm_zone` and `zoneinfo` are right).
   and in the image; no program in the Linux set was refused the call. The program that
   showed the gap is the trial's redis 8 (`real-redis`), whose save is in the longer trial.
 
+## nginx, natively (2026-12-21, branch `native-apps`)
+
+nginx 1.30.9 as a native program on the C library: `python tools/build_nginx.py`, then
+`run nginx-native` (the stock configuration in its archive) or, from a program of an app,
+`nginx -c FILE` (`bin-nginx`: started with its caller's app folder and rights). Master and
+worker processes, epoll, the rewrite module on PCRE2 10.50 (8-bit, no JIT), gzip on the
+zlib in Node's tree, SSL on the OpenSSL in Node's tree, plus realip, gzip_static and
+stub_status. Package row `nginx-native`.
+
+Sources fetched (rule of 2026-12-19; each in its own folder under `out\dl`):
+
+| What | From | Bytes | SHA-256 | How it was verified |
+|---|---|---|---|---|
+| nginx-1.30.9.tar.gz | https://nginx.org/download/nginx-1.30.9.tar.gz | 1,335,461 | ac9d2bdee6da1f98e12eedf25775048dab2ca2253a4979f54f0402eaaf414039 | its detached `.asc`: good signature of Roman Arutyunyan, key 4338 7825 DDB1 BB97 EC36 BA5D 007C 8D7C 15D8 7369, keys from https://nginx.org/keys/ |
+| pcre2-10.50.tar.bz2 | https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.bz2 | 2,570,952 | 7fab184d17d8f24f52deb4eb3782af7484541913cbc75295c5d292b1cf9e1a1d | the digest GitHub's release API publishes for the asset. Its `.sig` could not be checked: no public key for the signing key was at hand. |
+
+nginx's `configure` is a script that compiles and runs probes on the build machine; it
+is not run. The build tool writes what it would write (`ngx_auto_config.h`,
+`ngx_auto_headers.h`, `ngx_modules.c`) and refuses to build when a compiled file defines
+a module the list does not have. Three places of nginx's source are changed, in copies
+under `out\nginx-work` (table `PATCHES` in the tool):
+
+- A listener on an IPv6 address is left out with a notice when the system has no IPv6
+  (`listen [::]:80;` beside `listen 80;` in a site file written for Linux), instead of
+  ending the start. A worker and the close at its end pass a listener with no socket.
+- The master does not ask for SIGIO on its end of a worker's channel (FIOASYNC,
+  F_SETOWN). nginx does nothing on SIGIO, and PrismOS sends none: left out, not answered
+  with a success.
+
+What the C layer lacked, found by this port (each with a step in `c-posix-check`):
+
+| Call | Now |
+|---|---|
+| `sendfile` into a socket or a pipe | Was EINVAL (file to file only). Now read in pieces and written as `write` would: a socket that does not block takes a part; the offset, or the file's own position, moves by what went. |
+| `recv(MSG_PEEK)` on a connection | Took the bytes (nginx looks at the first byte of a TLS connection: the handshake then failed with "wrong version number"). netd's `TCP_RECV` has a look-only flag (data[2]); no other netd change. |
+| `recv`/`send` with MSG_DONTWAIT | Was honoured in `recvmsg`/`sendmsg` only. |
+| Edge-triggered epoll | A socket emptied by a short read (or filled by a send) and ready again before the next wait was not reported: netd's view went away and came back between two takes, and "still readable" was no edge. nginx reads once, takes a short count as empty, and waits: large files and proxied answers stalled now and then. A receive that emptied the socket and a send that filled it now tell the instance. Programs that poll level-triggered (Node, Python, PostgreSQL) never used this path. |
+| `/dev/urandom` across fork and spawn | The child did not have it (a TLS library keeps one open). |
+| An archive file (`/app`, time zones) across fork and spawn | The child did not have it: `wc -l < /app/file` in the shell read nothing. The child now finds the file by its number in its own mapping of the archive; the position is its own from then on (not shared with the parent, unlike a store file). |
+
+The check (`run nginx-check`, driven by `python tools/test_nginx_native.py`; QEMU, WHPX,
+2 CPUs; all 9 steps pass on the tree after fc70eda):
+
+| Step | What is asked |
+|---|---|
+| static files | index, a folder's index, 2 MiB compared byte for byte, a range (206), HEAD, If-Modified-Since (304), 404 |
+| return and rewrite | `return 301` with Location, `return 418` with a body, a regex location with a numbered and a named capture, `rewrite ... last` |
+| gzip | 262,890 bytes of text arrive as 10,483 with `Vary`, whole without the request header; a location with `gzip off` is not packed |
+| proxy_pass | to a backend on 127.0.0.1: its header, Host and X-Forwarded-For passed on, 3,000,000 bytes through; a WebSocket upgrade: text and 59,904 binary bytes echoed, ping and pong, close |
+| TLS | TLS 1.3 (TLS_AES_256_GCM_SHA384) with Node's test certificate; 2 MiB byte for byte |
+| stub_status | the counters page |
+| reload | SIGHUP to the master: the new configuration answers 0.15 s later, no request failed meanwhile, both workers replaced, a connection open across it kept its answer |
+| a worker killed | SIGKILL to a worker: the master logs it and starts another, which answers 0.12 s later; the other worker answers meanwhile |
+| the guests' site files | the files nginx has on the lostintime and bricktag guests load with only the root folder and the port changed (2 of 16 and 3 of 30 lines) and serve; bricktag's `/ws` location upgrades through to the backend. The files come from `..\app-compat-inputs`, are packed under `out\` only, and are not in the repository. |
+
+Requests a second from the build PC through QEMU's forwarded port (10 s each, keep-alive,
+one run; the Linux layer's nginx is Alpine's 1.26.3 serving a store file of the same
+size; a run before the last C-layer change, which touches neither path):
+
+| | 1 connection | 16 connections |
+|---|---|---|
+| native, 78-byte page | 900 (median 0.35 ms) | 5,195 (median 2.9 ms) |
+| Linux layer, 77-byte page | 1,065 (median 0.90 ms) | 502 (median 27.9 ms) |
+| native, 2 MiB file | 44 (92 MiB/s) | 55 (115 MiB/s) |
+
+The single-connection figures are bounded by the test client and the forwarded port more
+than by either server. The 2 MiB file was not measured on the Linux layer (its nginx
+serves the store's `/www`, which the console can fill with text only).
+
+Not done: IPv6 listeners (PrismOS has none), `aio`, `reuseport`, dynamic modules, the
+mail and stream modules, nginx's own test suite.
+
 ## bun's native build: where it stands (2026-12-20)
 
 - bun's own configure (`scripts/build.ts --configure-only`, profile release, os linux,
