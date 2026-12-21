@@ -83,6 +83,44 @@ form is scoped under "Importing a Docker image" below; not built.
 | Go natively | Go source, and whether the port is worth it | a decision first |
 | Durability claims | what the store promises at `fsync` is written down (proposal, "PostgreSQL 19.0, natively"); a power-cut test in QEMU is open; folder mode and time | with Josh |
 
+## The five real apps with their real data (2026-12-20, branch `native-apps`)
+
+redis (CT 114), lostintime (CT 119), ose (CT 120), cloudreve (CT 130) and bricktag
+(CT 131), each started in QEMU on a copy of its own files and data. Nothing was switched
+over and nothing on the nodes changed.
+
+**The copy.** Read-only, from the node side: the running container's root file system as
+the node sees it (`/proc/<init pid>/root`), listed with `ls` and `du` and copied with
+`tar` piped over ssh. No command inside a guest, no `pct mount`, nothing written or
+started on the node. Only each app's own program files, configuration and data, under
+`..\app-compat-inputs\real\<app>\` in the guest's paths; never in git. The data was
+copied while the apps ran: redis's dump as its last own save left it (no save was
+triggered), SQLite files with their `-wal` and `-shm` where they had them. Left on the
+node: five of ose's eight asset folders (5.1 of 5.5 GiB), ose's OTP environment file (a
+secrets file), older releases and backups.
+
+**The trial.** `python tools/build_real_apps.py`, `cargo xtask build`,
+`cargo xtask probe-boot --service real-redis --service real-ose --service real-cloudreve
+--service real-bricktag --service real-lostintime`, then for each NAME
+`python tools/test_app_compat.py --run "run NAME => NAME: start 1 OK" --run "stop NAME =>
+stays stopped" --run "run NAME => NAME: start 2 OK"`. Each workload is started by a script
+that copies the data into its store folder at the first start, starts the program as its
+guest does, asks it from inside the workload, and prints counts and sizes only
+(`tools/fixtures/app-compat/real/`). The second start must find what the first left.
+
+| App | Runs on | First start | After stop and start | Missing or different |
+|---|---|---|---|---|
+| redis 8.6.2 (`real-redis`) | Linux layer: the guest's own binary (Debian 13, glibc) with the 11 libraries it names and its four modules. No native build: its source is not approved, and the redis 7.2 in the test image cannot read this dump (RDB version 13) | Loads the dump (119 keys: hashes, streams, sorted sets, a list among 40 looked at), the JSON, bloom, time series and search modules load, answers PING, takes a SET and a SAVE | 120 keys, the key written before the stop is there | `posix_fadvise` is refused (ENOSYS), so redis says "Unable to reclaim page cache" at each load and save; harmless. Its configuration is the guest's with three lines changed (data folder, log to the console, no systemd) |
+| ose (`real-ose`) | Linux layer (static binary) | Answers on 7777: the client's index.html, an asset file of 57 MiB byte for byte in size; starts on the copied save (7.8 MiB) and accounts files | The same, on the files in the store | Run without the guest's OTP environment file; one asset folder of eight; no client was connected (no WebSocket session, no game played) |
+| cloudreve (`real-cloudreve`) | Linux layer (static Go) | Starts on the copied database (10 MiB) and conf.ini, no new installation made; `/api/v4/site/ping` and the site configuration answer code 0, `/` is served | The same | No sign-in, upload or download was tried; files it stores elsewhere were not copied |
+| bricktag (`real-bricktag`) | Linux layer (static binary) behind PrismOS's nginx | `/healthz`, index.html and the 10 MiB client wasm through nginx, `/api/status` | The same (it keeps no data) | nginx is PrismOS's build with a configuration written for the trial, not the guest's; no WebSocket game session |
+| lostintime, the site (`real-lostintime`) | Linux layer: PrismOS's nginx with the guest's site file's root and locations | latest.json, the docs, a build archive of 23 MiB with the right size, an unknown path refused | The same | No `return` and no gzip in PrismOS's nginx; the smallest of five build archives; the `/requests` proxy is left out |
+| lostintime, the feedback server (`real-feedback`) | Native: the guest's Python file unchanged on the native CPython 3.15.3 | Opens the copied SQLite file with its `-wal`, lists its one request, takes a new one | Two requests, as the first start left them | `mremap` and `prctl` answer ENOSYS (CPython goes on without); not behind nginx here, since the site and the server are two workloads |
+
+Each line is one run of the committed scripts (redis's after a fix of its script: redis
+reads `dir` before any override on its command line). What the trial does not show: load,
+a real client's session, or any of them as the app people use.
+
 # History
 
 The sections below are the record, oldest first, with the dates they were written.

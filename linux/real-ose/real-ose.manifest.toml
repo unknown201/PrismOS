@@ -1,0 +1,22 @@
+# ose-server of guest 120 (static) on the save and accounts files copied from it.
+# Its files come from ../app-compat-inputs/real (copied read-only from the guest, never in
+# the repository): tools/build_real_apps.py real-ose. Started and checked by a busybox script
+# (tools/fixtures/app-compat/real/real-ose.sh), which prints "real-ose: start N OK ...".
+[program]
+name = "real-ose"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service real-ose`.
+optional = true
+singleton = true
+network = "dhcp"
+memory = "1G"
+
+[[component]]
+name = "real-ose"
+binary = "busybox"
+args = "sh /init.sh"
+rootfs = "real-ose-rootfs.tar"
+mounts = ["/data=/var/real-ose tags=real-ose", "/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false

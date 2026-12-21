@@ -1,0 +1,22 @@
+# bricktag of guest 131: its current release behind nginx. It keeps no data.
+# Its files come from ../app-compat-inputs/real (copied read-only from the guest, never in
+# the repository): tools/build_real_apps.py real-bricktag. Started and checked by a busybox script
+# (tools/fixtures/app-compat/real/real-bricktag.sh), which prints "real-bricktag: start N OK ...".
+[program]
+name = "real-bricktag"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service real-bricktag`.
+optional = true
+singleton = true
+network = "dhcp"
+memory = "512M"
+
+[[component]]
+name = "real-bricktag"
+binary = "busybox"
+args = "sh /init.sh"
+rootfs = "real-bricktag-rootfs.tar"
+mounts = ["/data=/var/real-bricktag tags=real-bricktag", "/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false

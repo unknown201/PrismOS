@@ -1,0 +1,22 @@
+# The redis of guest 114 (its own binary, modules and configuration; Debian 13, glibc) on the dump copied from it.
+# Its files come from ../app-compat-inputs/real (copied read-only from the guest, never in
+# the repository): tools/build_real_apps.py real-redis. Started and checked by a busybox script
+# (tools/fixtures/app-compat/real/real-redis.sh), which prints "real-redis: start N OK ...".
+[program]
+name = "real-redis"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service real-redis`.
+optional = true
+singleton = true
+network = "dhcp"
+memory = "1G"
+
+[[component]]
+name = "real-redis"
+binary = "busybox"
+args = "sh /init.sh"
+rootfs = "real-redis-rootfs.tar"
+mounts = ["/data=/var/real-redis tags=real-redis", "/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false
