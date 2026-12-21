@@ -20,6 +20,7 @@ import concurrent.futures
 import hashlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -367,7 +368,48 @@ def stage():
     print('build_nginx: staged nginx (`run nginx-native`) and its check (`run nginx-check`)', flush=True)
 
 
+def sites(backend):
+    """`python tools/build_nginx.py sites [ADDRESS]`: the two guests' sites behind the
+    native nginx, for the trial (tools/trial_real_apps.py --native-nginx). Each is the
+    guest's own site file with its root folder set to the archive's /app/www, and for
+    bricktag the game server's address (another workload: the Linux binary, real-bricktag)
+    in place of 127.0.0.1. Workloads site-lostintime and site-bricktag; their archives
+    hold the guests' files and stay under out/."""
+    real = Path(os.environ.get('APP_COMPAT_INPUTS', ROOT.parent / 'app-compat-inputs')) / 'real'
+    release = next((real / 'bricktag/opt/bricktag/releases').iterdir())
+    plan = {
+        'site-lostintime': (real / 'lostintime/etc/nginx/sites-available/lostintime', real / 'lostintime/var/www/lostintime', None, '768M'),
+        'site-bricktag': (release / 'nginx.conf', release / 'web', backend, '256M'),
+    }
+    for name, (site, www, address, memory) in plan.items():
+        text, changed = [], 0
+        for line in site.read_text(encoding='utf-8').splitlines():
+            new = re.sub(r'^(\s*root\s+)/[^;]*;', r'\1/app/www;', line)
+            if address: new = new.replace('http://127.0.0.1:9090', f'http://{address}:9090')
+            changed += new != line
+            text.append(new)
+        files = conf_files()
+        files['conf/site'] = ('\n'.join(text) + '\n').encode()
+        files['conf/nginx.conf'] = (b'# The guest\'s site file (conf/site) in the smallest main file around it.\n'
+                                    b'daemon off;\nmaster_process on;\nworker_processes 2;\nerror_log stderr notice;\npid nginx.pid;\n'
+                                    b'events { worker_connections 256; }\n'
+                                    b'http {\n    include /app/conf/mime.types;\n    default_type application/octet-stream;\n    access_log off;\n    sendfile on;\n    include /app/conf/site;\n}\n')
+        count = 0
+        for f in sorted(www.rglob('*')):
+            if f.is_file() and f.name != '.trunk-lock':
+                files['www/' + f.relative_to(www).as_posix()] = f.read_bytes()
+                count += 1
+        pack(f'{name}-app.tar', files)
+        shutil.copyfile(WORK / 'bin/nginx', WORK / 'bin' / name)
+        add(name, f'# The guest\'s site behind the native nginx, for the trial (tools/build_nginx.py sites).\n'
+                  f'[program]\nname = "{name}"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "{memory}"\nnetwork = "dhcp"\n\n'
+                  f'[[component]]\nname = "{name}"\nbinary = "{name}"\napp = "{name}-app.tar"\n{RIGHTS}')
+        print(f'build_nginx: {name}: the guest\'s site file with {changed} of {len(text)} lines changed, {count} files', flush=True)
+
+
 def main():
+    if sys.argv[1:2] == ['sites']:
+        return sites(sys.argv[2] if len(sys.argv) > 2 else '10.0.2.20')
     if sys.argv[1:] == ['clean']:
         shutil.rmtree(OBJ, ignore_errors=True)
         return
