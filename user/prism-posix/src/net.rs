@@ -24,7 +24,11 @@
 //! Edge-triggered TCP items are reported when netd's view of them changes (readable or
 //! not, writable or not, open or not): more data arriving on a socket that was readable
 //! already is not a new edge, as it would be on Linux. A program that reads until EAGAIN
-//! after each report, as edge-triggered programs must, is not affected.
+//! after each report, as edge-triggered programs must, is not affected: a receive that
+//! emptied the socket (EAGAIN, or fewer bytes than it asked for) and a send that filled
+//! it say so to the instance (`drained`), so that what comes next is reported even when
+//! netd's view went away and came back between two waits (nginx reads once, takes a short
+//! count as "empty" and waits for the next edge).
 //!
 //! `poll`, and a blocking call on a socket (no O_NONBLOCK), wait on a notification of
 //! their own: each socket is subscribed to it for the call and given back to its epoll
@@ -445,7 +449,33 @@ fn poll(fds: i64, count: i64, timeout_us: Option<u64>) -> R {
 // --- descriptors ------------------------------------------------------------------------------
 
 fn nonblocking(desc: &Arc<Mutex<Desc>>) -> bool {
-    desc.lock().flags & O_NONBLOCK != 0
+    desc.lock().flags & O_NONBLOCK != 0 || (NO_WAITS.load(Ordering::Relaxed) != 0 && NO_WAIT.lock().contains(&crate::thread::tid()))
+}
+
+/// The threads inside a `recv` or `send` that said MSG_DONTWAIT: such a call does not
+/// wait, whatever its descriptor says (`NoWait`).
+static NO_WAIT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+static NO_WAITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+struct NoWait;
+
+impl NoWait {
+    fn new() -> NoWait {
+        NO_WAIT.lock().push(crate::thread::tid());
+        NO_WAITS.fetch_add(1, Ordering::Relaxed);
+        NoWait
+    }
+}
+
+impl Drop for NoWait {
+    fn drop(&mut self) {
+        let mut g = NO_WAIT.lock();
+        let me = crate::thread::tid();
+        if let Some(k) = g.iter().position(|&t| t == me) {
+            g.swap_remove(k);
+        }
+        NO_WAITS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A new descriptor for `sock`: `access` is its O_ access mode, `flags` may hold
@@ -531,6 +561,47 @@ fn put_sockaddr(at: i64, len_at: i64, addr: u32, port: u16) -> Result<(), i64> {
 
 // --- TCP --------------------------------------------------------------------------------------
 
+/// Edge-triggered: the socket was just seen empty (`bits` = EPOLLIN) or full (EPOLLOUT),
+/// so the next time it is readable or writable is an edge to report, whatever was
+/// reported before.
+fn drained(desc: &Arc<Mutex<Desc>>, handle: u64, bits: u32) {
+    let ep = desc.lock().epoll.as_ref().and_then(|w| w.upgrade());
+    let Some(ep) = ep else { return };
+    let mut g = ep.inner.lock();
+    let Some(&fd) = g.by_handle.get(&handle) else { return };
+    let Some(item) = g.items.get_mut(&fd) else { return };
+    if item.events & EPOLLET == 0 || item.last & bits == 0 {
+        return;
+    }
+    item.last &= !bits;
+    // (Its state is netd's last word and may be stale here: the next wait takes the
+    // change before it reports.)
+    if item.wants() {
+        g.active.insert(fd);
+    }
+}
+
+/// `recv(MSG_PEEK)`: what is there, left in the socket (at most one message's worth).
+fn tcp_peek(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        let r = call(ipc::Message::new(n::TCP_RECV).word(handle).word(out.len().min(n::MAX_BYTES) as u64).word(1))?;
+        if r.label() != 0 {
+            return Err(ECONNRESET);
+        }
+        let got = r.bytes_at(1, out);
+        if got > 0 || r.word(0) == n::TCP_FINISHED {
+            return Ok(got as i64);
+        }
+        if nonblocking(desc) {
+            return Err(EAGAIN);
+        }
+        wait_for(desc, Source::Tcp(handle), EPOLLIN)?;
+    }
+}
+
 fn tcp_recv(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
     if out.is_empty() {
         return Ok(0);
@@ -554,6 +625,7 @@ fn tcp_recv(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
             }
             Ok((got, r.word(0) & 0xff))
         }) } else { None };
+        let asked = if bulk.is_some() { out.len().min(TCP_BULK_BYTES) } else { out.len().min(n::MAX_BYTES) };
         let (got, state) = match bulk {
             Some(r) => r?,
             None => {
@@ -565,8 +637,13 @@ fn tcp_recv(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
             }
         };
         if got > 0 || state == n::TCP_FINISHED {
+            // Fewer than asked for: that was all of it.
+            if state != n::TCP_FINISHED && got < asked {
+                drained(desc, handle, EPOLLIN | EPOLLRDHUP);
+            }
             return Ok(got as i64);
         }
+        drained(desc, handle, EPOLLIN | EPOLLRDHUP);
         if nonblocking(desc) {
             return Err(EAGAIN);
         }
@@ -604,6 +681,7 @@ fn tcp_send(desc: &Arc<Mutex<Desc>>, handle: u64, data: &[u8]) -> R {
             continue;
         }
         // The send buffer is full.
+        drained(desc, handle, EPOLLOUT);
         if nonblocking(desc) {
             return if sent > 0 { Ok(sent as i64) } else { Err(EAGAIN) };
         }
@@ -1707,12 +1785,15 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
 }
 
 fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
+    // `recv` and `send` with MSG_DONTWAIT: this call does not wait.
+    let _no_wait = (matches!(num, nr::RECVFROM | nr::SENDTO) && a[3] & MSG_DONTWAIT != 0).then(NoWait::new);
     match num {
         // SAFETY (here and below): the C library's buffers for the call.
         nr::READ | nr::RECVFROM => {
             let out = unsafe { bytes_mut(a[1], a[2])? };
             // (The descriptor's lock is let go before anything that takes it again or sleeps.)
             match target(desc)? {
+                Target::Tcp(handle) if num == nr::RECVFROM && a[3] & MSG_PEEK != 0 => tcp_peek(desc, handle, out),
                 Target::Tcp(handle) => tcp_recv(desc, handle, out),
                 Target::Udp => udp_recv(desc, out, if num == nr::RECVFROM { (a[4], a[5]) } else { (0, 0) }),
                 Target::Local(o) => local_io(desc, &o, EPOLLIN, |nonblock| o.read(nonblock, out)),

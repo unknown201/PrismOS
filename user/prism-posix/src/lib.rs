@@ -783,6 +783,55 @@ pub unsafe extern "C" fn __prism_call_cp(cancel: *const i32, n: i64, a: i64, b: 
     r
 }
 
+/// `sendfile(out, from, offset, count)` into a socket or a pipe: the file is read in
+/// pieces and written as `write` would, so a socket that does not block takes a part (the
+/// count sent, or EAGAIN when it took nothing). What was read and not sent does not
+/// count: the offset, or the file's own position when there is none, moves by what went.
+fn send_file(out: i64, from: i64, offset: i64, count: i64) -> R {
+    if !with(|st| st.files.get(from).map(|d| matches!(d.lock().kind, fs::Kind::File { .. } | fs::Kind::App { .. })))? {
+        return Err(EINVAL);
+    }
+    let file = |n: i64, args: [i64; 6]| with(|st| fs::call(&mut st.files, n, args));
+    let own = offset == 0;
+    // SAFETY: the caller's off_t.
+    let mut at = if own { file(nr::LSEEK, [from, 0, 1, 0, 0, 0])? as u64 } else { u64::from_le_bytes(unsafe { bytes(offset, 8) }?.try_into().unwrap()) };
+    let mut left = usize::try_from(count).map_err(|_| EINVAL)?;
+    let mut buf = alloc::vec![0u8; left.min(64 << 10)];
+    let (mut done, mut stopped) = (0usize, None);
+    while left != 0 && stopped.is_none() {
+        let want = left.min(buf.len());
+        let n = file(nr::PREAD64, [from, buf.as_mut_ptr() as i64, want as i64, at as i64, 0, 0])? as usize;
+        if n == 0 {
+            break;
+        }
+        let mut put = 0;
+        while put < n {
+            match net::try_call(nr::WRITE, [out, buf[put..].as_ptr() as i64, (n - put) as i64, 0, 0, 0]) {
+                Some(Ok(w)) if w > 0 => put += w as usize,
+                Some(Ok(_)) => stopped = Some(EAGAIN),
+                Some(Err(e)) => stopped = Some(e),
+                None => return Err(EINVAL),
+            }
+            if stopped.is_some() {
+                break;
+            }
+        }
+        at += put as u64;
+        done += put;
+        left -= put;
+    }
+    if own {
+        file(nr::LSEEK, [from, at as i64, 0, 0, 0, 0])?;
+    } else {
+        // SAFETY: the caller's off_t.
+        unsafe { bytes_mut(offset, 8) }?.copy_from_slice(&at.to_le_bytes());
+    }
+    match stopped {
+        Some(e) if done == 0 => Err(e),
+        _ => Ok(done as i64),
+    }
+}
+
 /// The calls that start again after a handler with SA_RESTART (the sleeps, `poll`,
 /// `epoll_wait` and the signal waits never do).
 const RESTARTS: [i64; 14] = [nr::WAITID, nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::RECVFROM, nr::SENDTO, nr::SENDMSG, nr::RECVMSG, nr::ACCEPT, nr::ACCEPT4, nr::CONNECT, nr::WAIT4, nr::FUTEX];
@@ -803,6 +852,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::FLOCK => lock::flock(a, b),
         nr::FCNTL if lock::is_lock_command(b) => lock::fcntl(a, b, c),
         nr::UMASK => Ok(fs::umask(a)),
+        nr::SENDFILE if with(|st| st.files.get(a).map(|d| matches!(d.lock().kind, fs::Kind::Net(_)))).unwrap_or(false) => send_file(a, b, c, d),
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::SYNCFS | nr::FADVISE64 | nr::FTRUNCATE | nr::FALLOCATE | nr::GETCWD
         | nr::CHDIR | nr::FCHDIR | nr::TRUNCATE | nr::LINKAT | nr::FACCESSAT2 | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT

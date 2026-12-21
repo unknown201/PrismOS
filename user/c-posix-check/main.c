@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <sys/file.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -1382,6 +1383,69 @@ static void service_home(void)
 	step("a child has its parent's folder, HOME and TMPDIR", rc == 0, "exit %d", rc);
 }
 
+/* A look at a connection's bytes without taking them, and edge-triggered reports for a
+ * socket that was emptied or filled since the last wait (what nginx relies on). */
+static void edges(int l, int port)
+{
+	struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int a = socket(AF_INET, SOCK_STREAM, 0), b = -1;
+	if (connect(a, (struct sockaddr *)&to, sizeof to) == 0) b = accept(l, NULL, NULL);
+	if (b < 0) {
+		step("a process connects to its own listener", 0, "errno %d", errno);
+		close(a);
+		return;
+	}
+	char buf[256] = "";
+	write(a, "hello", 5);
+	ssize_t p1 = recv(b, buf, 1, MSG_PEEK), p2 = recv(b, buf + 1, 3, MSG_PEEK), all = recv(b, buf + 8, 16, 0);
+	step("recv with MSG_PEEK shows a connection's bytes and leaves them for the next receive", p1 == 1 && buf[0] == 'h' && p2 == 3 && !memcmp(buf + 1, "hel", 3) && all == 5 && !memcmp(buf + 8, "hello", 5),
+		"%zd, %zd, then %zd", p1, p2, all);
+	errno = 0;
+	ssize_t none = recv(b, buf, 16, MSG_DONTWAIT);
+	int e = errno;
+	step("recv with MSG_DONTWAIT on an empty connection that blocks is EAGAIN at once", none == -1 && e == EAGAIN, "%zd, errno %d", none, e);
+
+	fcntl(b, F_SETFL, fcntl(b, F_GETFL) | O_NONBLOCK);
+	int ep = epoll_create1(0);
+	struct epoll_event ev = { .events = EPOLLIN | EPOLLRDHUP | EPOLLET, .data.fd = b }, got[2];
+	epoll_ctl(ep, EPOLL_CTL_ADD, b, &ev);
+	write(a, "0123456789", 10);
+	int n1 = epoll_wait(ep, got, 2, 3000);
+	ssize_t r1 = read(b, buf, 100);		/* fewer than asked for: the socket is empty */
+	write(a, "more", 4);
+	int n2 = epoll_wait(ep, got, 2, 3000);
+	ssize_t r2 = read(b, buf, 100);
+	step("edge-triggered: bytes that arrive after a short read are a new report (no wait in between, no read up to EAGAIN)",
+		n1 == 1 && r1 == 10 && n2 == 1 && (got[0].events & EPOLLIN) && r2 == 4, "wait %d, read %zd, wait %d, read %zd", n1, r1, n2, r2);
+
+	ev.events = EPOLLOUT | EPOLLET;
+	epoll_ctl(ep, EPOLL_CTL_MOD, b, &ev);
+	int w0 = epoll_wait(ep, got, 2, 3000);
+	static char block[65536];
+	memset(block, 'w', sizeof block);
+	size_t sent = 0, taken = 0;
+	int stuck = 0;
+	for (int i = 0; i < 400 && !stuck; i++) {
+		ssize_t w = write(b, block, sizeof block);
+		if (w > 0) sent += (size_t)w;
+		if (w < (ssize_t)sizeof block) stuck = 1;
+	}
+	int quiet = epoll_wait(ep, got, 2, 0);	/* full: nothing to report */
+	struct timeval limit = { 5, 0 };
+	setsockopt(a, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+	while (taken < sent) {
+		ssize_t r = read(a, block, sizeof block);
+		if (r <= 0) break;
+		taken += (size_t)r;
+	}
+	int w1 = epoll_wait(ep, got, 2, 3000);
+	step("edge-triggered: a socket that was filled and then read by its peer is reported writable again",
+		w0 == 1 && stuck && quiet == 0 && taken == sent && w1 == 1 && (got[0].events & EPOLLOUT), "first %d, filled with %zu bytes (%d), then %d, peer read %zu, then %d", w0, sent, stuck, quiet, taken, w1);
+	close(ep);
+	close(a);
+	close(b);
+}
+
 static void sockets(void)
 {
 	self = "c-sock-child";
@@ -1398,6 +1462,7 @@ static void sockets(void)
 	ok = ok && bind(l, (struct sockaddr *)&at, sizeof at) == 0 && listen(l, 8) == 0;
 	step("a workload listens on its own address", ok, "%s port %d (errno %d)", ip, PORT, errno);
 	if (!ok) return;
+	edges(l, PORT);
 	/* The clients are children too, on this interface: they reach the listener over
 	 * the network's loopback address. */
 	strcpy(ip, "127.0.0.1");
@@ -2271,6 +2336,57 @@ static void advice_calls(void)
 }
 
 /* The time zone data (the `tzdata` package: tools/build_tzdata.py), when it is installed. */
+/* sendfile into a socket and a pipe (a web server's way to send a file). */
+static void sendfile_calls(void)
+{
+	enum { SIZE = 300000 };
+	static unsigned char data[SIZE], back[SIZE];
+	for (int i = 0; i < SIZE; i++) data[i] = (unsigned char)(i * 31 + (i >> 8));
+	int fd = open("sendfile", O_RDWR | O_CREAT | O_TRUNC, 0644), sv[2] = { -1, -1 }, p[2] = { -1, -1 };
+	write(fd, data, SIZE);
+	socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+	/* With an offset: the file's own position stays, the offset moves by what was sent. */
+	lseek(fd, 7, SEEK_SET);
+	off_t at = 1000;
+	ssize_t n = sendfile(sv[0], fd, &at, 5000);
+	ssize_t got = n > 0 ? recv(sv[1], back, sizeof back, MSG_DONTWAIT) : -1;
+	step("sendfile into a socket pair from an offset: the bytes arrive, the offset moves, the file's own position stays",
+		n == 5000 && got == 5000 && at == 6000 && !memcmp(back, data + 1000, 5000) && lseek(fd, 0, SEEK_CUR) == 7, "sent %zd, received %zd, offset %lld", n, got, (long long)at);
+	/* Without one: from the file's position, which moves. */
+	n = sendfile(sv[0], fd, NULL, 100);
+	got = n > 0 ? recv(sv[1], back, sizeof back, MSG_DONTWAIT) : -1;
+	step("sendfile with no offset reads at the file's position and moves it", n == 100 && got == 100 && !memcmp(back, data + 7, 100) && lseek(fd, 0, SEEK_CUR) == 107, "sent %zd, received %zd, position %lld", n, got, (long long)lseek(fd, 0, SEEK_CUR));
+	/* A socket that does not block takes what fits; the rest goes after it is read, and
+	   nothing is lost or sent twice. */
+	fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+	at = 0;
+	size_t total = 0;
+	int calls = 0, full = 0, bad = 0;
+	while (total < SIZE && calls < 10000) {
+		n = sendfile(sv[0], fd, &at, SIZE - (size_t)at);
+		calls++;
+		if (n < 0 && errno != EAGAIN) { bad = errno; break; }
+		if (n < 0) full++;
+		for (;;) {
+			got = recv(sv[1], back + total, SIZE - total, MSG_DONTWAIT);
+			if (got <= 0) break;
+			total += (size_t)got;
+		}
+	}
+	step("sendfile into a socket that does not block: it takes a part, says EAGAIN when full, and the whole file arrives in order",
+		!bad && total == SIZE && at == SIZE && !memcmp(back, data, SIZE) && calls > 1, "%zu of %d bytes in %d calls, %d of them EAGAIN, errno %d", total, SIZE, calls, full, bad);
+	pipe(p);
+	at = 250000;
+	n = sendfile(p[1], fd, &at, 100000);
+	got = n > 0 ? read(p[0], back, sizeof back) : -1;
+	step("sendfile into a pipe stops at the file's end", n == 50000 && got == 50000 && at == SIZE && !memcmp(back, data + 250000, 50000), "sent %zd, read %zd", n, got);
+	errno = 0;
+	n = sendfile(sv[0], sv[1], NULL, 10);
+	step("sendfile from a socket is EINVAL", n == -1 && errno == EINVAL, "%zd, errno %d", n, errno);
+	close(sv[0]); close(sv[1]); close(p[0]); close(p[1]); close(fd);
+	unlink("sendfile");
+}
+
 static void zones(void)
 {
 	struct stat st;
@@ -2788,6 +2904,7 @@ int main(int argc, char **argv)
 		six_calls();
 		more_calls();
 		advice_calls();
+		sendfile_calls();
 		zones();
 		puts(failed ? "c-posix-check: held FAILED" : "c-posix-check: held OK");
 		return failed != 0;
