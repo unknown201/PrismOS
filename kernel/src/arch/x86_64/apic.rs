@@ -279,6 +279,12 @@ pub fn resume_tick() {
 }
 
 pub fn on_timer_tick() {
+    // A one-shot that fired is gone, whatever time `SLOW_DUE` says: the APIC's count runs
+    // on its own clock, not the TSC's, and fires a little early or late. Kept as armed
+    // after an early firing, the idle loop's next sleep found it "still due" and halted
+    // with no timer at all: on VM 136 two CPUs slept 814 s with a timer of linuxd's
+    // due on one of them (2026-12-21).
+    SLOW_DUE[crate::cpu::current() as usize].store(0, Ordering::Relaxed);
     if crate::cpu::current() == 0 {
         TICKS.fetch_add(1, Ordering::Relaxed);
     }
