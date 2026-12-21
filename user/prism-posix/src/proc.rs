@@ -60,6 +60,9 @@ const FD_UDP: u32 = 9;
 /// parent's memory shows (an eventfd, a timerfd, an epoll instance, a named listener).
 const FD_AGAIN: u32 = 10;
 
+/// `/dev/urandom` or `/dev/random`, open (a TLS library keeps one open for its life).
+const FD_RANDOM: u32 = 12;
+
 /// The spawn's file actions, as musl numbers them (src/process/fdop.h).
 const FDOP_CLOSE: u32 = 1;
 const FDOP_DUP2: u32 = 2;
@@ -557,6 +560,7 @@ pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u
                 }
                 Kind::Console => (FD_CONSOLE, 0, 0, 0, 0),
                 Kind::Null => (FD_NULL, 0, 0, 0, 0),
+                Kind::Random => (FD_RANDOM, 0, 0, 0, 0),
                 Kind::File { id, pos, .. } => (FD_FILE, *id as u32, (*id >> 32) as u32, *pos as u32, (*pos >> 32) as u32),
                 Kind::Net(Sock::Fresh { port, addr, share }) => (FD_TCP_NEW, *port as u32, *addr, *share as u32, (*share >> 32) as u32),
                 Kind::Net(sock) if crate::net::tcp_of(sock).is_some() => {
@@ -864,6 +868,7 @@ fn parse(block: &'static [u8]) -> Parsed {
                     FD_TCP_NEW => Kind::Net(Sock::Fresh { port: a as u16, addr: b, share: c as u64 | (e as u64) << 32 }),
                     FD_CONSOLE => Kind::Console,
                     FD_NULL => Kind::Null,
+                    FD_RANDOM => Kind::Random,
                     k => match pipe(a).and_then(|pa| Obj::from_pipes(k.wrapping_sub(FD_PIPE), pa, pipe(b))) {
                         Some(obj) => Kind::Net(Sock::Local(obj)),
                         None => fail("a descriptor of an unknown kind", EINVAL),
