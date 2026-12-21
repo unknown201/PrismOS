@@ -4846,6 +4846,41 @@ mail and stream modules, nginx's own test suite.
   has to be pointed at the approved bun 1.4.5 under `out\dl`.
 - Alpine's libstdc++ packages are fetched and verified, not unpacked.
 
+### The install stage (2026-12-21)
+
+Josh's yes of 2026-12-21 covers `bun install` of the packages in bun's three lock files.
+
+- Run by the approved bun 1.4.5 (`out\tools\bun`), with `--frozen-lockfile
+  --ignore-scripts`, registry.npmjs.org, the cache in `out\bun-work\install-cache`: the
+  tree's root, `packages/bun-error` and `src/node-fallbacks`, exit 0 each, 20 + 1 + 103 =
+  124 packages placed (the rest of the 155 are for other platforms). No lock file names
+  anything outside the npm registry and no package file of the three has an install
+  script. bun checks each archive against the lock file's SHA-512.
+- The build's home folder is `out\bun-work\home` (`USERPROFILE`, `HOME`): bun's
+  configure looks for a bun under the user's home first, and found the PC's 1.3.3. With
+  the empty home it takes the one on `PATH`, the approved one.
+- Configured without LTO (`--lto=off`): the WebKit build that was verified is the plain
+  musl one (`bun-webkit-linux-amd64-musl.tar.gz`), and with LTO the build asks for the
+  `-lto` archive, another file. Same WebKit commit (d6375c72).
+- Nothing is fetched by the build's own fetch steps: 18 libraries by `--local-deps` from
+  `out\dl\bun-deps`, and lolhtml, rust-argon2 (bun's two patches applied), WebKit and
+  the Node 26.3.0 headers placed from the verified copies with the mark bun's fetch
+  leaves (`.ref`: SHA-256 of commit and patches, 16 hex digits; `.identity`), by
+  `out\bun-work\seed.py`. The four steps then say "up to date".
+- **A fetch that was not intended:** regenerating the build file runs bun's "rust plan"
+  step, which ran cargo, and cargo downloaded 23 crates from crates.io (8,042,751 bytes)
+  into `out\dl\bun-crates\cargo-home`. Checked afterwards: each one's SHA-256 is the
+  checksum in a lock file of verified source. 17 are the Rust standard library's own
+  (`library\Cargo.lock` of the toolchain's rust-src: addr2line 0.27.1, adler2 2.0.1, cc
+  1.4.3, find-msvc-tools 0.1.11, getopts 0.2.24, gimli 0.34.0, hashbrown 0.17.1, libc
+  0.2.189, memchr 2.8.3, miniz_oxide 0.9.1, object 0.39.1, rand 0.9.5, rand_core 0.9.5,
+  rand_xorshift 0.4.0, rustc-demangle 0.1.28, rustc-literal-escaper 0.0.8, shlex 2.0.1);
+  6 are in bun's `Cargo.lock`, for build scripts on Windows (winapi-util 0.1.11,
+  windows-link 0.2.1, windows-sys 0.59.0 and 0.61.2, windows-targets 0.52.6,
+  windows_x86_64_msvc 0.52.6). Nothing was compiled from them; reported and asked.
+  `CARGO_NET_OFFLINE=true` is set for every later step (`out\bun-work\env.sh`).
+- Generate, compile and link: not started.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
