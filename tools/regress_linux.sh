@@ -12,6 +12,9 @@ step build cargo xtask build
 step probe-python cargo xtask probe-boot
 step loader-python python tools/test_linux_loader.py --python
 step stress python tools/test_linux_loader.py --stress
+# A program that is not the first of its boot (its root file system is read from the store by
+# then): the files it maps are still counted as cache (the case needs more than 0 KB).
+step images env PRISM_TEST_STRESS=exitbusy,images python tools/test_linux_loader.py --stress
 step isolation python tools/test_linux_loader.py --isolation
 step probe-services cargo xtask probe-boot --service redis --service site
 step redis python tools/test_services.py --service redis
