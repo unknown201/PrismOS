@@ -21,7 +21,7 @@ for site in /app/guest/*; do
 	[ -f "$site" ] || continue
 	name=${site##*/}
 	sed -e "s|^\( *root  *\)/[^;]*;|\1/app/check/www;|" -e "s|listen \(\[::\]:\)\{0,1\}80|listen \1$port|" "$site" > "site-$name" || fail "copying $name"
-	changed=$(grep -c "^ *root  */\|listen \(\[::\]:\)\{0,1\}80" "$site")
+	changed=$(grep -c -v -x -F -f "$site" "site-$name")
 	printf 'daemon off;\nerror_log stderr notice;\npid guest-'"$name"'.pid;\nevents { worker_connections 64; }\nhttp {\n    include /app/conf/mime.types;\n    access_log off;\n    include %s/site-%s;\n}\n' "$H" "$name" > "guest-$name.conf"
 	nginx -t -c "$H/guest-$name.conf" 2>&1 | sed "s/^/nginx-check: guest $name: /"
 	nginx -t -q -c "$H/guest-$name.conf" 2>/dev/null || fail "the guest's file $name does not load"

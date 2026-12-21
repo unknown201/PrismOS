@@ -339,22 +339,28 @@ def main():
                                   + (f', {len(errs)} errors: {errs[0]}' if errs else ''), flush=True)
                             t.until(b'no such marker', .5, need=False)
                 numbers('native', port, [('/', len(www['index.html'])), ('/files/blob.bin', len(www['files/blob.bin']))])
-                # The Linux layer's nginx: its own index page (out/linux/nginx-rootfs.tar).
+                # The Linux layer's nginx (out/linux/nginx-rootfs.tar) serves the store's /www:
+                # a page of the same size as the native one's index is put there.
                 try:
-                    other = start('nginx', b'dhcp lease', 60)
+                    page = 'x' * (len(www['index.html']) - 1)
+                    t.shell(f'store put /www/same-size.txt {page}', timeout=20)
+                    t.shell('store tag /www/same-size.txt www', timeout=20)
+                    other = start('nginx', b'netd: nginx: dhcp lease 10.', 60)
                     lp = forwarded(80, other)
                     r, data = None, b''
                     deadline = time.monotonic() + 60
                     while time.monotonic() < deadline:
                         try:
-                            r, data = ask(lp, '/', timeout=3)
-                            break
+                            r, data = ask(lp, '/same-size.txt', timeout=3)
+                            if r.status == 200: break
                         except OSError:
-                            t.until(b'no such marker', 1, need=False)
-                    assert r is not None and r.status == 200, 'the Linux layer\'s nginx did not answer'
-                    numbers('linux layer', lp, [('/', len(data))])
+                            pass
+                        t.until(b'no such marker', 1, need=False)
+                    assert r is not None and r.status == 200, f'the Linux layer\'s nginx: {r and r.status}'
+                    print(f'      the Linux layer\'s nginx: {r.getheader("Server")}', flush=True)
+                    numbers('linux layer', lp, [('/same-size.txt', len(data))])
                 except Exception as e:  # noqa: BLE001
-                    print(f'      the Linux layer\'s nginx: not measured: {str(e)[:300]}', flush=True)
+                    print(f'      the Linux layer\'s nginx: not measured: {type(e).__name__}: {str(e)[:300]}', flush=True)
         finally:
             process.kill()
             process.wait()
