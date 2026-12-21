@@ -103,6 +103,9 @@ pub const PACKAGES: &[Package] = &[
     // program and a manifest a tool (`bin-sh`, `bin-ls`, ...), which procd gives a C
     // program that starts `sh` or `ls`. Not on boot media.
     Package { repo: &["posix-tools"], ..pkg("posix-tools", &[]) },
+    // The time zone data native programs read under /usr/share/zoneinfo: one file,
+    // `zoneinfo.tar` (tools/build_tzdata.py), built outside `cargo xtask build`.
+    Package { repo: &["tzdata"], ..pkg("tzdata", &[]) },
     // vim and git join this when they are built (Section 5).
     pkg("linux-tools", &["linux", "busybox"]),
     Package {

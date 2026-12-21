@@ -445,7 +445,7 @@ def python():
         f'    "BINDIR": "{PREFIX}/bin", "LIBDIR": "{PREFIX}/lib", "INCLUDEPY": "{PREFIX}/include/python{VERSION}", "ABIFLAGS": "", "SOABI": "",\n'
         '    "EXT_SUFFIX": ".so", "MULTIARCH": "x86_64-linux-musl", "HOST_GNU_TYPE": "x86_64-pc-linux-musl", "Py_ENABLE_SHARED": 0, "Py_DEBUG": 0,\n'
         '    "Py_GIL_DISABLED": 0, "SIZEOF_VOID_P": 8, "WITH_DOC_STRINGS": 1, "CC": "", "CFLAGS": "", "LDFLAGS": "", "CCSHARED": "", "LDSHARED": "",\n'
-        '    "AR": "", "ARFLAGS": "", "CONFIG_ARGS": "", "TZPATH": "", "userbase": "", "platlibdir": "lib"}\n').encode()
+        '    "AR": "", "ARFLAGS": "", "CONFIG_ARGS": "", "TZPATH": "/usr/share/zoneinfo", "userbase": "", "platlibdir": "lib"}\n').encode()
     # (The folder CPython looks for to settle where its library is; built-in modules need nothing in it.)
     app[f'lib/python{VERSION}/lib-dynload/.keep'] = b''
     for p in sorted((ROOT / 'ports/python/check').glob('*.py')):

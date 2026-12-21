@@ -61,6 +61,19 @@ sql "do \$\$ begin perform 1; raise notice 'plpgsql runs'; end \$\$" 2>&1 | grep
 [ "$(sql "select convert_to('é', 'LATIN1') = '\\xe9'::bytea")" = t ] || fail "encoding conversion"
 ok "tables, plpgsql, text search, conversion"
 
+# Time zones, when the system's data is installed (the `tzdata` package: /usr/share/zoneinfo).
+if [ -f /usr/share/zoneinfo/UTC ]; then
+	z=$(sql "select (timestamptz '2026-07-01 12:00+00' at time zone 'Europe/Berlin')::text || ' ' || (timestamptz '2026-01-01 12:00+00' at time zone 'America/New_York')::text")
+	[ "$z" = "2026-07-01 14:00:00 2026-01-01 07:00:00" ] || fail "time zones: $z"
+	z=$(PGTZ=Asia/Tokyo psql -h /tmp -X -A -t -c "select to_char(timestamptz '2026-07-01 12:00+00', 'HH24:MI TZ')")
+	[ "$z" = "21:00 JST" ] || fail "a session in another time zone: $z"
+	n=$(sql "select count(*) from pg_timezone_names")
+	[ "$n" -gt 400 ] || fail "pg_timezone_names has $n rows"
+	ok "time zones ($n names)"
+else
+	echo "pg-check: note: no time zone data installed, zones not checked"
+fi
+
 pgbench -h /tmp -i -s 1 -q postgres > $H/pgbench-init.txt 2>&1 || { cat $H/pgbench-init.txt; fail "pgbench -i"; }
 pgbench -h /tmp -c 4 -j 2 -T ${PGBENCH_SECONDS:-10} postgres > $H/pgbench.txt 2>&1 || { cat $H/pgbench.txt; fail pgbench; }
 grep -E "^tps|number of failed|latency average|number of transactions actually" $H/pgbench.txt | sed 's/^/pg-check: pgbench: /'

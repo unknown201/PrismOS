@@ -36,7 +36,7 @@ use prism_rt::{cap, dprintln, ipc, mem};
 use spin::Mutex;
 
 use crate::fs::{Desc, Kind};
-use crate::{EACCES, EINVAL, ENODEV, ENOMEM, R};
+use crate::{EACCES, EFAULT, EINVAL, ENODEV, ENOMEM, R};
 
 const PAGE: u64 = 4096;
 /// The arena: 1 TiB of addresses, clear of prism-rt's heap (0x2000_0000_0000) and of its
@@ -153,6 +153,10 @@ pub struct Map {
     regions: BTreeMap<u64, (u64, u32)>,
     /// Where the search for free addresses starts.
     cursor: u64,
+    /// The private mappings of files (start, end): copies in the arena like any private
+    /// memory, kept apart only so that `mremap` does not grow one with zeros where Linux
+    /// would show more of the file.
+    file_copies: Vec<(u64, u64)>,
 }
 
 fn page_up(v: u64) -> Option<u64> {
@@ -184,7 +188,7 @@ fn map_error(e: prism_abi::Error) -> i64 {
 
 impl Map {
     pub const fn new() -> Map {
-        Map { segs: BTreeMap::new(), libs: Vec::new(), shared: BTreeMap::new(), released: Vec::new(), anon: None, regions: BTreeMap::new(), cursor: BASE }
+        Map { segs: BTreeMap::new(), libs: Vec::new(), shared: BTreeMap::new(), released: Vec::new(), anon: None, regions: BTreeMap::new(), cursor: BASE, file_copies: Vec::new() }
     }
 
     /// The object the mappings are ranges of, if any was made yet (`fork.rs` clones it).
@@ -473,6 +477,27 @@ impl Map {
         if let Some((id, bytes)) = files.library(fd) {
             return self.map_library(id, bytes, addr, len, prot, flags, offset as u64);
         }
+        // A file of a read-only archive (`/app`, the time zone data): nobody can change it,
+        // so a shared mapping and a private one read the same for ever, and both are this
+        // program's copy of the bytes. (musl's `localtime` maps a zone file shared.)
+        if let Some(bytes) = files.archived(fd) {
+            if wx(prot) || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 {
+                return Err(EACCES);
+            }
+            let at = self.map(addr, len, PROT_READ | PROT_WRITE, (flags & !(MAP_POPULATE | MAP_SHARED)) | MAP_PRIVATE | MAP_ANONYMOUS, -1)? as u64;
+            let from = (offset as usize).min(bytes.len());
+            let n = (len as usize).min(bytes.len() - from);
+            // SAFETY: the mapping just made, `len` bytes at least, writable, nobody else's yet.
+            unsafe { core::ptr::copy_nonoverlapping(bytes[from..].as_ptr(), at as *mut u8, n) };
+            if prot != PROT_READ | PROT_WRITE
+                && let Err(e) = self.protect(at, len, prot)
+            {
+                let _ = self.unmap(at, len);
+                return Err(e);
+            }
+            self.file_copies.push((at, at + page_up(len).unwrap_or(len)));
+            return Ok(at as i64);
+        }
         if flags & MAP_SHARED != 0 {
             return self.map_shared(files, len, prot, flags, fd, offset as u64);
         }
@@ -486,12 +511,85 @@ impl Map {
         let memory = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len as usize) };
         let done = crate::fs::read_at(handle, offset as u64, memory).and_then(|_| if prot == PROT_READ | PROT_WRITE { Ok(0) } else { self.protect(at, len, prot) });
         match done {
-            Ok(_) => Ok(at as i64),
+            Ok(_) => {
+                self.file_copies.push((at, at + page_up(len).unwrap_or(len)));
+                Ok(at as i64)
+            }
             Err(e) => {
                 let _ = self.unmap(at, len);
                 Err(e)
             }
         }
+    }
+
+    /// `mremap` of private anonymous memory: shrink in place, grow in place when the
+    /// addresses after it are free, else (MREMAP_MAYMOVE) to new addresses with the old
+    /// contents copied. The arena's pages belong to their addresses, so a move is a copy:
+    /// it touches every page of the old range. Shared memory, mappings of files and of
+    /// libraries are EINVAL (their pages are not this arena's to move), as are
+    /// MREMAP_FIXED and MREMAP_DONTUNMAP.
+    pub fn remap(&mut self, addr: u64, old: u64, new: u64, flags: u32) -> R {
+        const MREMAP_MAYMOVE: u32 = 1;
+        let (old, new) = (page_up(old).ok_or(EINVAL)?, page_up(new).filter(|&l| l != 0).ok_or(EINVAL)?);
+        // (A length of 0 asks for a second mapping of shared pages: there is none here.)
+        if flags & !MREMAP_MAYMOVE != 0 || addr % PAGE != 0 || old == 0 {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(old).filter(|&e| addr >= BASE && e <= END).ok_or(EFAULT)?;
+        if !self.covered(addr, end) {
+            return Err(EFAULT);
+        }
+        let overlaps = |s: u64, e: u64| s < end && e > addr;
+        if self.segs.iter().any(|(&s, g)| overlaps(s, g.end))
+            || self.shared.iter().any(|(&s, m)| overlaps(s, m.end))
+            || self.libs.iter().any(|&(s, e, _, _)| overlaps(s, e))
+            || self.file_copies.iter().any(|&(s, e)| overlaps(s, e))
+        {
+            return Err(EINVAL);
+        }
+        // One kind of access over the whole range, as one Linux mapping has.
+        let pieces = self.pieces(addr, end);
+        let prot = pieces[0].2;
+        if pieces.iter().any(|p| p.2 != prot) {
+            return Err(EFAULT);
+        }
+        if new == old {
+            return Ok(addr as i64);
+        }
+        if new < old {
+            self.unmap(addr + new, old - new)?;
+            return Ok(addr as i64);
+        }
+        if new > PAGES * PAGE || prot & PROT_WRITE != 0 && mem::pool_info().is_ok_and(|(_, limit)| limit != 0 && new / PAGE > limit) {
+            return Err(ENOMEM);
+        }
+        if addr.checked_add(new).is_some_and(|e| e <= END) && self.free_after(end, addr + new) {
+            self.map(end, new - old, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1)?;
+            return Ok(addr as i64);
+        }
+        if flags & MREMAP_MAYMOVE == 0 {
+            return Err(ENOMEM);
+        }
+        // Writable while the old contents are copied in, then as the old range was.
+        let to = self.map(0, new, if prot == 0 { 0 } else { PROT_READ | PROT_WRITE }, MAP_PRIVATE | MAP_ANONYMOUS, -1)? as u64;
+        if prot != 0 {
+            // SAFETY: both ranges are mapped (the old one readable: on x86 any access is
+            // read access; the new one just made, writable) and do not overlap.
+            unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, to as *mut u8, old as usize) };
+            if prot != PROT_READ | PROT_WRITE
+                && let Err(e) = self.protect(to, new, prot)
+            {
+                let _ = self.unmap(to, new);
+                return Err(e);
+            }
+        }
+        self.unmap(addr, old)?;
+        Ok(to as i64)
+    }
+
+    /// Is [start, end) free of mappings, where `start` is the end of one?
+    fn free_after(&self, start: u64, end: u64) -> bool {
+        self.regions.range(start..end).next().is_none()
     }
 
     /// A private mapping of an installed shared object (`bytes`, procd's read-only frame).
@@ -710,6 +808,7 @@ impl Map {
             self.detach(start)?;
         }
         self.forget_library(addr, addr + len);
+        self.file_copies.retain(|&(s, e)| !(s >= addr && e <= addr + len));
         let Some(obj) = self.anon else { return Ok(0) };
         for (s, e, prot) in self.pieces(addr, addr + len) {
             let pages = (e - s) / PAGE;

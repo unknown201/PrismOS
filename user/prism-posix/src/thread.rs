@@ -36,8 +36,75 @@ pub fn set_clear_address(addr: i64) -> R {
     Ok(tid())
 }
 
+/// The names threads gave themselves (`prctl(PR_SET_NAME)`), by thread id, and the
+/// program's name, which a thread that gave itself none has.
+static NAMES: spin::Mutex<alloc::collections::BTreeMap<i64, [u8; 16]>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+static PROGRAM: spin::Mutex<[u8; 16]> = spin::Mutex::new([0; 16]);
+/// `PR_SET_DUMPABLE`'s word. Nothing here writes a core file or attaches to a process,
+/// whatever it says.
+static DUMPABLE: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1);
+
+fn name16(text: &[u8]) -> [u8; 16] {
+    let mut name = [0u8; 16];
+    let n = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(15);
+    name[..n].copy_from_slice(&text[..n]);
+    name
+}
+
+/// The program's name, from the start code.
+pub fn program_name(name: &str) {
+    *PROGRAM.lock() = name16(name.as_bytes());
+}
+
+/// `prctl`: a thread's name (what `pthread_setname_np` of oneself sets) and the
+/// dumpable word. Every other kind is EINVAL, as Linux answers a kind it does not know.
+pub fn prctl(kind: i64, a: i64) -> R {
+    const PR_GET_DUMPABLE: i64 = 3;
+    const PR_SET_DUMPABLE: i64 = 4;
+    const PR_SET_NAME: i64 = 15;
+    const PR_GET_NAME: i64 = 16;
+    match kind {
+        PR_SET_NAME => {
+            // Up to 16 bytes, or to the string's end: read a byte at a time, the string
+            // may end right before memory that is not mapped.
+            let mut text = [0u8; 16];
+            for (i, b) in text.iter_mut().enumerate().take(15) {
+                // SAFETY: `bytes` checks the address.
+                *b = unsafe { bytes(a + i as i64, 1)? }[0];
+                if *b == 0 {
+                    break;
+                }
+            }
+            NAMES.lock().insert(tid(), name16(&text));
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            let name = NAMES.lock().get(&tid()).copied().unwrap_or_else(|| *PROGRAM.lock());
+            // SAFETY: `bytes_mut` checks the address.
+            unsafe { crate::bytes_mut(a, 16)? }.copy_from_slice(&name);
+            Ok(0)
+        }
+        PR_GET_DUMPABLE => Ok(DUMPABLE.load(core::sync::atomic::Ordering::Relaxed)),
+        PR_SET_DUMPABLE if a == 0 || a == 1 => {
+            DUMPABLE.store(a, core::sync::atomic::Ordering::Relaxed);
+            Ok(0)
+        }
+        PR_SET_DUMPABLE => Err(EINVAL),
+        _ => {
+            static SAID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let bit = 1u64 << (kind as u64 % 64);
+            if SAID.fetch_or(bit, core::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                prism_rt::dprintln!("prism-posix: prctl kind {kind} is not implemented (EINVAL)");
+            }
+            Err(EINVAL)
+        }
+    }
+}
+
 /// The calling thread ends (the C library's `exit` call: one thread, not the program).
 pub fn exit_thread() -> ! {
+    // (Its id may be the next thread's: the name does not go with it.)
+    NAMES.lock().remove(&tid());
     crate::signal::thread_ended();
     sys::thread_exit_clearing(prism_rt::thread_block().local)
 }
@@ -47,6 +114,8 @@ struct Start {
     arg: *mut c_void,
     tls: u64,
     clear: u64,
+    /// The name its maker gave itself, if any: a new thread starts with it.
+    name: Option<[u8; 16]>,
 }
 
 /// Where a new thread begins, on its own stack.
@@ -54,6 +123,9 @@ extern "C" fn begin(start: u64) -> ! {
     // SAFETY: the Box `clone` leaked for this thread, read once.
     let s = unsafe { Box::from_raw(start as *mut Start) };
     prism_rt::thread_block().local = s.clear;
+    if let Some(name) = s.name {
+        NAMES.lock().insert(tid(), name);
+    }
     if s.tls != 0 && thread::set_fs_base(s.tls).is_err() {
         prism_rt::dprintln!("prism-posix: a new thread could not set its thread pointer");
         exit_thread();
@@ -97,6 +169,7 @@ pub unsafe extern "C" fn __prism_clone(
     let record = Box::into_raw(Box::new(Start {
         start,
         arg,
+        name: NAMES.lock().get(&tid()).copied(),
         tls: if flags & CLONE_SETTLS != 0 { tls } else { 0 },
         clear: if flags & CLONE_CHILD_CLEARTID != 0 { ctid as u64 } else { 0 },
     }));

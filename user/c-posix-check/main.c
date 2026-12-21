@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <wordexp.h>
 #include <sys/resource.h>
+#include <sys/prctl.h>
 
 #define DIR "/var/c-posix-check"
 #define SOCK DIR "/sock"
@@ -2142,6 +2143,169 @@ static void six_calls(void)
 	step("waitid: a child that exited, one ended by a signal, none left", exited && killed && r3 == -1 && e3 == ECHILD, "exited %d, killed %d (code %d status %d), then %d %s", exited, killed, si.si_code, si.si_status, r3, strerror(e3));
 }
 /* The next calls CPython's test suite asked for (2026-12-19). */
+static void *thread_name(void *arg)
+{
+	prctl(PR_GET_NAME, arg);
+	prctl(PR_SET_NAME, "second");
+	return NULL;
+}
+
+/* posix_fadvise, mremap, prctl, sync and the fsync of a folder. */
+static void advice_calls(void)
+{
+	int fd = open("advice", O_RDWR | O_CREAT | O_TRUNC, 0644), p[2] = { -1, -1 }, kinds = 0;
+	char block[8192];
+	memset(block, 'a', sizeof block);
+	write(fd, block, sizeof block);
+	pipe(p);
+	int all[] = { POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE };
+	for (int i = 0; i < 6; i++) kinds += posix_fadvise(fd, 0, 0, all[i]) == 0;
+	int f1 = posix_fadvise(fd, 0, 4096, 9), f2 = posix_fadvise(p[0], 0, 0, POSIX_FADV_NORMAL), f3 = posix_fadvise(987, 0, 0, POSIX_FADV_NORMAL), f4 = posix_fadvise(fd, 0, -1, POSIX_FADV_NORMAL);
+	char after[8] = "";
+	pread(fd, after, 4, 4096);
+	step("posix_fadvise accepts the six kinds for a file and changes nothing; an unknown kind and a negative length are EINVAL, a pipe ESPIPE, no descriptor EBADF",
+		kinds == 6 && f1 == EINVAL && f2 == ESPIPE && f3 == EBADF && f4 == EINVAL && !memcmp(after, "aaaa", 4), "%d kinds, %d %d %d %d", kinds, f1, f2, f3, f4);
+	close(p[0]);
+	close(p[1]);
+
+	long page = 4096;
+	unsigned char *m = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	for (int i = 0; i < 2 * page; i++) m[i] = (unsigned char)(i * 7);
+	unsigned char *g = mremap(m, 2 * page, 8 * page, MREMAP_MAYMOVE);
+	int kept = g != MAP_FAILED, zero = kept;
+	for (int i = 0; kept && i < 2 * page; i++) kept = g[i] == (unsigned char)(i * 7);
+	for (int i = 2 * page; zero && i < 8 * page; i++) zero = g[i] == 0;
+	if (g != MAP_FAILED) g[8 * page - 1] = 9;
+	step("mremap grows private memory: the old bytes are there, the new pages read zero and can be written", kept && zero, "%p to %p", (void *)m, (void *)g);
+	unsigned char *s = g == MAP_FAILED ? g : mremap(g, 8 * page, page, 0);
+	void *again = s == MAP_FAILED ? s : mmap(s + page, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	step("mremap shrinks in place and the pages cut off are free addresses again", s == g && s != MAP_FAILED && again == s + page && s[1] == 7, "%p, then %p", (void *)s, again);
+	/* The addresses after the page are taken now: no room to grow in place. */
+	errno = 0;
+	void *stay = s == MAP_FAILED ? s : mremap(s, page, 4 * page, 0);
+	int e_stay = errno;
+	unsigned char *moved = s == MAP_FAILED ? s : mremap(s, page, 4 * page, MREMAP_MAYMOVE);
+	void *old = moved == MAP_FAILED ? moved : mmap(s, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	step("mremap with no room after it: ENOMEM when it may not move; moved with its bytes when it may, and the old addresses are free",
+		stay == MAP_FAILED && e_stay == ENOMEM && moved != MAP_FAILED && moved != s && moved[1] == 7 && moved[4 * page - 1] == 0 && old == s, "%s; %p to %p, then %p", strerror(e_stay), (void *)s, (void *)moved, old);
+	void *shared = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0), *of_file = mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, 0);
+	errno = 0;
+	void *r1 = mremap(shared, page, 2 * page, MREMAP_MAYMOVE);
+	int e1 = errno;
+	errno = 0;
+	void *r2 = mremap(of_file, page, 2 * page, MREMAP_MAYMOVE);
+	int e2 = errno;
+	errno = 0;
+	void *r3 = mremap(moved, 4 * page, page, MREMAP_MAYMOVE | MREMAP_FIXED, (char *)moved + 64 * page);
+	int e3 = errno;
+	errno = 0;
+	void *r4 = mremap((void *)0x10000, page, 2 * page, MREMAP_MAYMOVE);
+	int e4 = errno;
+	step("mremap refuses what it does not do: shared memory, a file's mapping and MREMAP_FIXED are EINVAL, addresses with nothing mapped EFAULT",
+		r1 == MAP_FAILED && e1 == EINVAL && r2 == MAP_FAILED && e2 == EINVAL && r3 == MAP_FAILED && e3 == EINVAL && r4 == MAP_FAILED && e4 == EFAULT && ((char *)of_file)[0] == 'a',
+		"%s, %s, %s, %s", strerror(e1), strerror(e2), strerror(e3), strerror(e4));
+	munmap(shared, page);
+	munmap(of_file, page);
+	size_t big = 1 << 20;
+	unsigned char *heap = malloc(big);
+	for (size_t i = 0; i < big; i += 4096) heap[i] = (unsigned char)(i >> 12);
+	unsigned char *more = realloc(heap, 64 << 20);
+	int same = more != NULL;
+	for (size_t i = 0; same && i < big; i += 4096) same = more[i] == (unsigned char)(i >> 12);
+	if (more) more[(64 << 20) - 1] = 1;
+	step("realloc of 1 MiB to 64 MiB keeps the bytes", same, "%p", (void *)more);
+	free(more);
+
+	char name[32] = "", first[32] = "", long_name[32] = "", in_thread[32] = "", after_thread[32] = "";
+	int n0 = prctl(PR_GET_NAME, first), n1 = prctl(PR_SET_NAME, "a-name-longer-than-fifteen"), n2 = prctl(PR_GET_NAME, long_name);
+	int n3 = pthread_setname_np(pthread_self(), "worker"), n4 = pthread_getname_np(pthread_self(), name, sizeof name);
+	pthread_t t;
+	pthread_create(&t, NULL, thread_name, in_thread);
+	pthread_join(t, NULL);
+	prctl(PR_GET_NAME, after_thread);
+	step("prctl: a thread's name is the program's until it sets one (15 bytes kept); a new thread starts with its maker's and changes only its own",
+		!n0 && first[0] && !n1 && !n2 && !strcmp(long_name, "a-name-longer-t") && !n3 && !strcmp(in_thread, "worker") && !strcmp(after_thread, "worker"),
+		"\"%s\", \"%s\", setname %d getname %d \"%s\", in a thread \"%s\", after it \"%s\"", first, long_name, n3, n4, name, in_thread, after_thread);
+	int d0 = prctl(PR_GET_DUMPABLE), d1 = prctl(PR_SET_DUMPABLE, 0), d2 = prctl(PR_GET_DUMPABLE), d3 = prctl(PR_SET_DUMPABLE, 1), d4 = prctl(PR_SET_DUMPABLE, 7), e_d = errno;
+	errno = 0;
+	int u = prctl(PR_SET_PDEATHSIG, SIGTERM), e_u = errno;
+	step("prctl: the dumpable word is kept; a kind that is not implemented is EINVAL, not success", d0 == 1 && !d1 && d2 == 0 && !d3 && d4 == -1 && e_d == EINVAL && u == -1 && e_u == EINVAL, "%d %d %d %d %d, %d %s", d0, d1, d2, d3, d4, u, strerror(e_u));
+
+	int folder = open(".", O_RDONLY | O_DIRECTORY), made = open("advice-new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	write(made, "x", 1);
+	close(made);
+	int s1 = rename("advice-new", "advice-kept"), s2 = fsync(folder), s3 = unlink("advice-kept"), s4 = fdatasync(folder), s5 = syncfs(folder), e_s = errno;
+	sync();
+	errno = 0;
+	int s6 = syncfs(987), e6 = errno;
+	step("fsync and fdatasync of a folder, syncfs and sync return when the store has everything", !s1 && !s2 && !s3 && !s4 && !s5 && s6 == -1 && e6 == EBADF, "%d %d %d %d %d %s, %d %s", s1, s2, s3, s4, s5, strerror(e_s), s6, strerror(e6));
+	close(folder);
+	close(fd);
+	unlink("advice");
+}
+
+/* The time zone data (the `tzdata` package: tools/build_tzdata.py), when it is installed. */
+static void zones(void)
+{
+	struct stat st;
+	if (stat("/usr/share/zoneinfo/UTC", &st)) {
+		printf("c-posix-check: note time zones: /usr/share/zoneinfo is not installed here (%s), nothing checked\n", strerror(errno));
+		return;
+	}
+	time_t summer = 1782907200, winter = 1767268800; /* 2026-07-01 and 2026-01-01, 12:00 UTC */
+	struct tm a, b, c, d, e;
+	char za[16], zb[16], zc[16], zd[16];
+	setenv("TZ", "Europe/Berlin", 1);
+	tzset();
+	localtime_r(&summer, &a);
+	localtime_r(&winter, &b);
+	strftime(za, sizeof za, "%Z", &a);
+	strftime(zb, sizeof zb, "%Z", &b);
+	setenv("TZ", "America/New_York", 1);
+	tzset();
+	localtime_r(&summer, &c);
+	strftime(zc, sizeof zc, "%Z", &c);
+	setenv("TZ", "Asia/Kolkata", 1);
+	tzset();
+	localtime_r(&summer, &d);
+	strftime(zd, sizeof zd, "%Z", &d);
+	setenv("TZ", "Nowhere/Place", 1);
+	tzset();
+	localtime_r(&summer, &e);
+	unsetenv("TZ");
+	tzset();
+	step("time zones by name: Berlin in summer and winter, New York, Kolkata; a name that is no zone is UTC",
+		a.tm_hour == 14 && a.tm_isdst == 1 && !strcmp(za, "CEST") && b.tm_hour == 13 && b.tm_isdst == 0 && !strcmp(zb, "CET")
+		&& c.tm_hour == 8 && !strcmp(zc, "EDT") && d.tm_hour == 17 && d.tm_min == 30 && !strcmp(zd, "IST") && e.tm_hour == 12,
+		"%d %s, %d %s, %d %s, %d:%d %s, %d", a.tm_hour, za, b.tm_hour, zb, c.tm_hour, zc, d.tm_hour, d.tm_min, zd, e.tm_hour);
+	int berlin = 0, count = 0, fd = open("/usr/share/zoneinfo/Europe/Berlin", O_RDWR), e_open = errno;
+	char magic[5] = "";
+	int ro = open("/usr/share/zoneinfo/Europe/Berlin", O_RDONLY);
+	read(ro, magic, 4);
+	close(ro);
+	__auto_type dir = opendir("/usr/share/zoneinfo/Europe"); /* (DIR is this file's folder name) */
+	for (struct dirent *x; dir && (x = readdir(dir));) {
+		count++;
+		berlin |= !strcmp(x->d_name, "Berlin");
+	}
+	if (dir) closedir(dir);
+	/* Mapped, as the C library reads a zone: shared and private read the same; a shared
+	 * mapping for writing is refused. */
+	ro = open("/usr/share/zoneinfo/Europe/Berlin", O_RDONLY);
+	char *shared = mmap(NULL, 4096, PROT_READ, MAP_SHARED, ro, 0), *own = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, ro, 0);
+	errno = 0;
+	void *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0);
+	int e_w = errno, mapped = shared != MAP_FAILED && own != MAP_FAILED && !memcmp(shared, "TZif", 4) && !memcmp(own, "TZif", 4);
+	if (own != MAP_FAILED) own[0] = 'x';
+	mapped = mapped && shared[0] == 'T';
+	close(ro);
+	step("the zone files: a folder lists them, a file reads as TZif, maps shared and private, and cannot be opened or mapped for writing",
+		berlin && count > 40 && !strcmp(magic, "TZif") && fd == -1 && e_open == EROFS && S_ISREG(st.st_mode) && mapped && w == MAP_FAILED && e_w == EACCES,
+		"%d entries, \"%s\", open for writing %d %s, mapped %d, shared for writing %s", count, magic, fd, strerror(e_open), mapped, strerror(e_w));
+	if (shared != MAP_FAILED) munmap(shared, 4096);
+	if (own != MAP_FAILED) munmap(own, 4096);
+}
+
 static void more_calls(void)
 {
 	uid_t r = 0, e = 0, s = 0;
@@ -2597,6 +2761,8 @@ int main(int argc, char **argv)
 		held();
 		six_calls();
 		more_calls();
+		advice_calls();
+		zones();
 		puts(failed ? "c-posix-check: held FAILED" : "c-posix-check: held OK");
 		return failed != 0;
 	}

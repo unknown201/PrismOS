@@ -4551,9 +4551,10 @@ Left out by the configuration, where PostgreSQL has another way: `preadv` and `p
 Seen at run time and not done:
 
 - `mremap` (call 25) answers ENOSYS, said once on the console for each process that asks.
-  musl's `realloc` then allocates and copies. Not added.
+  musl's `realloc` then allocates and copies. (Added 2026-12-21: "Power cuts, the
+  folder's `fsync`, and four calls".)
 - No time zone data: `zic` is not built or run, so only UTC and offsets work (the log
-  says so once at start).
+  says so once at start). (Done 2026-12-21: "Time zone data for native programs".)
 - `initdb` runs the command `locale -a`, which is not there: a warning, and the cluster
   is made with the locale it was given (C).
 - busybox's `sh` keeps its script on descriptor 10, which a forked child cannot be
@@ -4567,7 +4568,7 @@ Not tried: parallel query (dynamic shared memory), replication, `pg_dump` and th
 client programs, extensions, more than one database cluster in a workload, a data folder
 larger than the check's.
 
-### What `fsync` on the store guarantees (read in the code, not tested by a power cut)
+### What `fsync` on the store guarantees (as read in the code on 2026-12-20; tested by power cuts since: next section)
 
 - `fsync` and `fdatasync` of a file are one request to the store (`store::FSYNC`,
   `Pool::fsync` in `crates/prism-casfs/src/pool.rs`), which is `Pool::durable`: everything
@@ -4579,7 +4580,8 @@ larger than the check's.
   leaves the previous generation whole).
 - So an `fsync` here is at least what PostgreSQL asks of one, and more: it cannot be
   cheaper than a flush of the whole pool's pending changes.
-- `fsync` of a folder answers 0 without a request. A new name or a rename is durable
+- (Until 2026-12-21; a folder's `fsync` is real now, see the next section.)
+  `fsync` of a folder answers 0 without a request. A new name or a rename is durable
   with the next `fsync` of any file (PostgreSQL's `durable_rename` does one on the file
   right after the rename), a replace of an existing name at once (the store's own rule),
   and anything else at the next commit: 250 ms after the last change, or 5 s at most. A
@@ -4604,6 +4606,158 @@ larger than the check's.
 
 pgbench's rate is a number from one short run on a debug build, for the order of
 magnitude only; nothing was compared against it.
+
+## Power cuts, the folder's `fsync`, and four calls (2026-12-21, branch `native-apps`)
+
+No kernel change: the kernel table is as it was. Nothing goes through linuxd except
+linuxd's own `posix_fadvise`. procd is not changed by this section.
+
+### The power-cut test (`tools/test_power_cut.py`)
+
+A cut is: the machine runs on a disk of its own, a program writes and says each thing on
+the console when the call that makes it durable has returned, QEMU's process is killed at
+a random moment (0.5 to 12 s after the first thing said), and the next start, on what the
+disk holds, must show everything that was said.
+
+Killing QEMU alone is not a power cut: what the guest wrote without a flush is in the
+host's file and survives. So the disk is watched. QEMU's `blklogwrites` driver logs every
+write and every flush the guest sends, and after the kill the writes that came after the
+last flush are taken out of the disk again: all of them on even cuts, a random half on
+odd ones (a real disk may have kept any of them). A program that was told "durable"
+before the flush reached the device loses it here. Every cut starts from the same settled
+disk (the image after one start and a clean restart).
+
+Three writers:
+
+| `test_power_cut.py …` | Writer | What it says | What must be there after the cut |
+|---|---|---|---|
+| `files` | `run cut-check` (`ports/cut/cut-check.c`) | `A i`: record i (512 bytes with a sum) appended, `fsync` of the file. `B i`: file r-i written and fsynced under another name, renamed, `fsync` of the file again (PostgreSQL's `durable_rename` without the folder). `C i`: r-(i-1) removed, `fsync` of the folder | records 1..A whole and good; r-B or a later one, good; no r-j with j < C |
+| `folder` | `run cut-folder` (the same program) | `D i`: empty file d-i created, `fsync` of the folder. `E i`: renamed to e-i, `fsync` of the folder. No file is written, fsynced or removed | every e-1..e-E; d-D if said after that; no d- file of before E |
+| `postgres` | `run pg-cut` (`pg-check.sh`, stage `cut`) | `committed i` when `insert into cut values (i, …)` has returned through `psql` | PostgreSQL starts, recovers, and has rows 1..i with none missing |
+
+What the store does by itself, found while making the `folder` writer show anything: a
+removal is durable when `unlink` returns, with everything before it (`Pool::delete` ends
+in `durable`); so is a rename that replaces a name, a tag or attribute change, and the
+close of a written file. A creation and a plain rename are not: they wait for the next
+of those, an `fsync`, or the store's own commit (250 ms after the last change, 5 s at
+most). The first `folder` writer removed a file each turn and passed on the old system
+for that reason; the one above does none of those things between two `fsync`s.
+
+Two mistakes of the test itself, corrected before any result below: writing the old
+sectors back with `qemu-io -s` damaged them (on Windows it reads its pattern file as
+text), which looked like a lost record twice; the disk of a cut is a raw file patched by
+the tool now. And the first check of the removals allowed one file too many.
+
+### The folder's `fsync`, `sync`, `syncfs`
+
+`fsync` and `fdatasync` of a folder of the store now ask the store (`store::FSYNC` with
+no file: `Pool::durable`, as linuxd's `fsync` of a folder has done since 2026-11-14), so
+every creation, rename and removal so far is durable when they return. `sync` and
+`syncfs` do the same (they were ENOSYS). A folder of the program's own archive, and a
+program without a store, have nothing to make durable and answer 0 without a request.
+
+### Results of the cuts (each cut run once, QEMU, WHPX, ports 5900)
+
+| Run | System | Result |
+|---|---|---|
+| `files`, 20 cuts | before this section's change | 20 of 20: every record and renamed file said durable is there (13 cuts with an unflushed write taken out, 7 with none pending) |
+| `folder`, 3 cuts | before | 0 of 3: 305, 413 and 1,099 renames that the folder's `fsync` had acknowledged are gone (the last ones before the cut; the store had last committed by itself seconds earlier) |
+| `folder`, 20 cuts | after | 20 of 20: every creation and rename said durable is there (11 cuts with unflushed writes taken out) |
+| `postgres`, 20 cuts | after | 20 of 20: PostgreSQL starts, recovers once and has every committed row with none missing (1,367 commits acknowledged in all, 13 to 186 a cut; 9 cuts with an unflushed write taken out) |
+
+Not covered: a cut during the store's own commit of more than 4 MiB (these writers stay
+in the intent log), a device that lies about its flush, two disks (data and metadata
+apart), linuxd's programs (SQLite and redis under the Linux layer use the same store
+calls; no cut was run for them), and torn sectors (a write is taken out whole or kept
+whole).
+
+### `posix_fadvise`, `mremap`, `prctl` for native programs; `posix_fadvise` under linuxd
+
+| Call | What it does now | What it refuses |
+|---|---|---|
+| `posix_fadvise` (native, and linuxd's) | The six kinds of advice for an open file are accepted and change nothing: nothing here reads ahead or keeps pages on advice, and Linux may ignore each kind too | an unknown kind or a negative length: EINVAL; a pipe or socket: ESPIPE (linuxd: a pipe); no descriptor: EBADF |
+| `mremap` (native) | Private anonymous memory: shrinks in place; grows in place when the addresses after it are free; otherwise, with MREMAP_MAYMOVE, moves to new addresses with the old bytes copied. The arena's pages belong to their addresses, so a move is a copy and touches every old page | shared memory, a file's mapping (the private copy of one too: growing it would show zeros where Linux shows more of the file), a library's pages, MREMAP_FIXED, MREMAP_DONTUNMAP, an old length of 0: EINVAL; addresses not mapped, or mapped with two kinds of access: EFAULT; no room and not allowed to move, or more than the budget: ENOMEM |
+| `prctl` (native) | PR_SET_NAME and PR_GET_NAME: a thread's name, 15 bytes, the program's name until it sets one, a new thread starts with its maker's (`pthread_setname_np` of oneself). PR_SET_DUMPABLE and PR_GET_DUMPABLE: the word is kept; nothing here writes a core file or attaches to a process whatever it says | every other kind: EINVAL, said once on the console for each kind (PR_SET_PDEATHSIG among them: a parent's death is not signalled, so it is not accepted) |
+
+The native calls are in the C library's layer (`user/prism-posix`: `mm.rs` `remap`,
+`thread.rs` `prctl`, `fs.rs`); musl's `realloc` of a large block now uses `mremap`
+instead of allocate, copy and free. Steps in `c-posix-check` (`advice_calls`): one for
+each row, the refusals included, and a `realloc` of 1 MiB to 64 MiB.
+
+Not done: naming another thread (`pthread_setname_np` of another thread
+writes `/proc/self/task/<tid>/comm`, which is not there), `PR_SET_NO_NEW_PRIVS`,
+`PR_SET_PDEATHSIG`, `PR_SET_TIMERSLACK`.
+
+### Time zone data for native programs (2026-12-21)
+
+No kernel change. procd's link gained one request, `link::ZONES_OPEN` (38): the one
+installed file `zoneinfo.tar`, in a frame nobody can write, the same frame for every
+asker. The request names nothing, so it gives this file and no other, to any native
+program that runs under procd (the data is public and the same for all). Nothing goes
+through linuxd; its programs carry their own zone files in their root archives as before.
+
+- The data: the IANA database as PostgreSQL's source carries it
+  (`src/timezone/data/tzdata.zi`, version 2026f; the tarball is the one already recorded
+  and verified for PostgreSQL). Nothing new was downloaded.
+- The compiler: PostgreSQL's `zic`, built with the SDK by `tools/build_postgres.py`. The
+  build PC has no C compiler of its own, so `zic` runs on PrismOS: `tools/build_tzdata.py`
+  starts QEMU once, `run tz-build` (`ports/tzdata/tz-build.c`) runs
+  `zic -d $HOME/zoneinfo /app/tz/tzdata.zi` and prints every compiled file on the console
+  as hex, each line with a sum and the whole with a count and a sum, three times over
+  (other programs write on the console too: in one pass 9 of 5,953 lines were cut in two
+  by them). The tool takes each line from a pass where it is whole, checks the sums and
+  that every file is a TZif file, and writes `out/tzdata/zoneinfo.tar` (598 zones,
+  345,682 bytes of zone files, an archive of 839,680 bytes; names sorted, no times, so
+  the same input gives the same archive) and a copy in `out/sdk-programs`, from where
+  `cargo xtask probe-boot` puts it on its volumes.
+- Where a program sees it: `/usr/share/zoneinfo` (`link::ZONES_ROOT`), read-only, served
+  by the C library from the mapped archive like a program's own `/app`
+  (`user/prism-posix/src/app.rs`): `open`, `stat`, `access` and folder listings; nothing
+  leaves the process after the first request. Without the file the folder is not there
+  and everything is UTC, as before.
+- A file of a read-only archive (this one, or `/app`) can now be mapped (`mmap`, shared
+  or private, for reading; private for writing): musl's `localtime` maps a zone file
+  shared, and such a mapping was ENODEV. Nobody can change the file, so both kinds are
+  the program's own copy of the bytes. A shared mapping for writing is EACCES.
+- Who uses it: musl (`TZ=Europe/Berlin`), CPython's `zoneinfo` (the build's `TZPATH` is
+  this folder) and its `time` module, and PostgreSQL, which is now built as with
+  `--with-system-tzdata=/usr/share/zoneinfo` and installs no zone files of its own.
+- The package: a row `tzdata` in `crates/prism-install/src/packages.rs`, a repository
+  entry like `posix-tools`. `cargo xtask publish` does not yet publish any program or
+  file built outside `cargo xtask build` (`posix-tools`, Python, PostgreSQL, this), so
+  on a node the file comes with a test volume only until that is done for all of them.
+
+Limits: one version of the data for the whole machine; no leap-second files (`right/`);
+`/etc/localtime` is not there, so a program without `TZ` runs in UTC; `time.strftime('%Z')`
+in Python prints nothing for a local time (musl prints a zone name only from its own
+table, and CPython hands it a copy; `tm_zone` and `zoneinfo` are right).
+
+### What was run (2026-12-21, QEMU with WHPX, ports 5900)
+
+- `run c-held-check` (the mode of `user/c-posix-check` that holds the new steps): all
+  pass. `posix_fadvise`: six kinds accepted, an unknown kind and a negative length EINVAL,
+  a pipe ESPIPE, no descriptor EBADF. `mremap`: grows in place, shrinks in place, ENOMEM
+  with no room when it may not move, moves with its bytes when it may; shared memory, a
+  file's mapping and `MREMAP_FIXED` are EINVAL, unmapped addresses EFAULT; `realloc` of
+  1 MiB to 64 MiB keeps its bytes. `prctl`: a thread's name (15 bytes kept, a new thread
+  starts with its maker's), the dumpable word, an unknown kind EINVAL and said once on
+  the console. `fsync` and `fdatasync` of a folder, `syncfs`, `sync`. Time zones by name
+  (Berlin in summer and winter, New York, Kolkata), a zone file listed, read, mapped
+  shared and private, refused for writing.
+- `run pg-check`: OK, with a new stage for time zones (598 names in
+  `pg_timezone_names`, two conversions, a session in Asia/Tokyo). `run python-check`: OK
+  with `zoneinfo` (Sydney, Berlin, Los Angeles), 598 names, `TZ=Asia/Tokyo`.
+- `cargo test -p prism-install`, `-p prism-casfs`, `-p xtask --no-fail-fast`: all pass.
+- `tools/regress_native.sh`: every step passes but the socket step, once: its first
+  instance ended and the second stopped at "a connection outlives the killed process
+  that accepted it" (log `out/r43/sockets-fail-1.txt`, the tail only). Run alone three
+  times after that it passed three times. Not the datagram step. Open: not explained.
+- `tools/regress_linux.sh`: passes but the two steps that failed in the runs before
+  these changes too: `stress` (framepipe: one wake-up waited 541 ms, limit 200) and
+  `node-bun` (bun says the CPU lacks SSE4.2 under WHPX; the Node cases pass).
+- `posix_fadvise` under linuxd (`SYS_FADVISE64`, the same answers as natively): compiled
+  and in the image; no program in the Linux set was refused the call. The program that
+  showed the gap is the trial's redis 8 (`real-redis`), whose save is in the longer trial.
 
 ## bun's native build: where it stands (2026-12-20)
 

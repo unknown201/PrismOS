@@ -841,6 +841,13 @@ pub mod link {
     /// archive and no other's: procd reads the name from the caller's manifest, never
     /// from the request. Label 1 with ENOENT: its manifest carries none.
     pub const APP_OPEN: u64 = 25;
+    /// The time zone data every native program may read (`ZONES_FILE`, the `tzdata`
+    /// package's one file: an archive of compiled zones): the reply is APP_OPEN's. The
+    /// request names nothing: this file and no other. Label 1 with ENOENT: not installed.
+    pub const ZONES_OPEN: u64 = 38;
+    /// The installed file ZONES_OPEN gives, and where a native program sees its contents.
+    pub const ZONES_FILE: &str = "zoneinfo.tar";
+    pub const ZONES_ROOT: &str = "/usr/share/zoneinfo";
     /// Hand descriptors to whoever reads a shared pipe (`sendmsg` with SCM_RIGHTS on a
     /// socket pair): data[0] = the pipe the caller writes (it must hold that end),
     /// data[1] = the pipe's `tail` where the bytes that carry them start, data[2] = n (at

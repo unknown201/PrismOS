@@ -1534,6 +1534,19 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     }
                 }
             }
+            link::ZONES_OPEN => {
+                // The one shared file of time zone data, the same frame for every asker.
+                let badge = crate::TABLE.lock().procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| p.badge);
+                match badge.map(|badge| crate::app_frame(link::ZONES_FILE, None, badge)) {
+                    None => error(ESRCH),
+                    // (Not installed: said to the program, not on the console at every start.)
+                    Some(Err(_)) => error(ENOENT),
+                    Some(Ok((frame, offset, len))) => {
+                        minted = Some(frame);
+                        ipc::Message::new(0).word(offset as u64).word(len as u64).cap(frame)
+                    }
+                }
+            }
             link::LIB_EXEC => {
                 let (id, first, pages, at) = (words[0], words[1], words[2], words[3]);
                 let process = crate::TABLE.lock().procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| p.cap);

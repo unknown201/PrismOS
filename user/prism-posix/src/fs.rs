@@ -39,6 +39,16 @@ pub(crate) fn store() -> Store {
     Store(slots::ARG6)
 }
 
+/// Everything written to the store so far is durable when this returns: casd's answer
+/// to an fsync of no one file. `sync`, `syncfs` and the fsync of a folder.
+/// A program without a store has written nothing that could be lost.
+fn sync_all() -> Result<i64, i64> {
+    if !matches!(prism_rt::cap::identify(slots::ARG6), Ok((prism_abi::ObjectKind::Endpoint, _))) {
+        return Ok(0);
+    }
+    store().fsync(0).map(|_| 0).map_err(errno)
+}
+
 /// Bytes of an open file from `offset`, as many as there are up to `out.len()`.
 pub(crate) fn read_at(handle: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
     let st = store();
@@ -881,6 +891,16 @@ impl Files {
     }
 
     /// The store handle of a regular file open for reading, for `mmap`.
+    /// The bytes of an open file of a read-only archive (`/app`, the time zone data):
+    /// mapped readable for the life of the process.
+    pub(crate) fn archived(&self, fd: i64) -> Option<&'static [u8]> {
+        match &self.get(fd).ok()?.lock().kind {
+            // SAFETY: `app.rs` mapped the archive readable and never unmaps it.
+            Kind::App { at, len, .. } => Some(unsafe { core::slice::from_raw_parts(*at as *const u8, *len as usize) }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn mappable(&self, fd: i64) -> Result<u64, i64> {
         let desc = self.get(fd)?;
         let d = desc.lock();
@@ -1428,8 +1448,25 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
             nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
                 Kind::File { handle, .. } => store().fsync(*handle).map(|_| 0).map_err(errno),
+                // A folder of the store: every create, removal and rename in it so far is
+                // durable when this returns (the store's durability is whole: `sync_all`).
+                // A folder of the program's own archive is never written.
+                Kind::Dir { path, .. } if crate::app::lookup(path).is_none() => sync_all(),
                 Kind::Dir { .. } | Kind::Null => Ok(0),
                 _ => Err(EINVAL),
+            },
+            nr::SYNC => sync_all(),
+            nr::SYNCFS => {
+                f.get(a[0])?;
+                sync_all()
+            }
+            // posix_fadvise: advice about how a file will be read. Nothing here reads
+            // ahead or keeps pages on such advice, and Linux too may ignore every kind:
+            // a known kind for a file is accepted and changes nothing.
+            nr::FADVISE64 => match &f.get(a[0])?.lock().kind {
+                _ if !(0..=5).contains(&a[3]) || a[1] < 0 || a[2] < 0 => Err(EINVAL),
+                Kind::Net(_) | Kind::Console => Err(ESPIPE),
+                _ => Ok(0),
             },
             nr::FTRUNCATE => match &f.get(a[0])?.lock().kind {
                 Kind::File { handle, id, .. } => {

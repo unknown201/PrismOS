@@ -37,4 +37,18 @@ step('sleep', 0.04 < time.monotonic() - t < 0.5, True)
 step('recursion', (lambda f: f(f, 500))(lambda f, n: 0 if n == 0 else 1 + f(f, n - 1)), 500)
 step('date', datetime.date(2026, 12, 19).isoformat(), '2026-12-19')
 step('argv', sys.argv[0].endswith('hello.py'), True)
+# Time zones by name, when the system's data is installed (the `tzdata` package).
+if os.path.exists('/usr/share/zoneinfo/UTC'):
+    import zoneinfo
+    noon = datetime.datetime(2026, 7, 1, 12, tzinfo=datetime.timezone.utc)
+    step('zoneinfo', [noon.astimezone(zoneinfo.ZoneInfo(z)).strftime('%H:%M %Z') for z in ('Australia/Sydney', 'Europe/Berlin', 'America/Los_Angeles')],
+         ['22:00 AEST', '14:00 CEST', '05:00 PDT'])
+    step('zone names', len(zoneinfo.available_timezones()) > 400, True)
+    os.environ['TZ'] = 'Asia/Tokyo'
+    time.tzset()
+    # (Not time.strftime('%Z'): musl prints a zone name only from its own table, and CPython hands it a copy.)
+    local = time.localtime(1782907200)
+    step('TZ', (local.tm_hour, local.tm_zone, local.tm_gmtoff), (21, 'JST', 32400))
+else:
+    print('python-check: note: no time zone data installed, zones not checked', flush=True)
 print('python-check:', 'OK' if all(ok) else 'FAILED', flush=True)

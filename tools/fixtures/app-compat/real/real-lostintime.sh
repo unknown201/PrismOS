@@ -6,7 +6,8 @@ get http://127.0.0.1:80/latest.json /tmp/latest 20 || fail "nginx did not answer
 [ "$(size /tmp/latest)" = "$(size /www/latest.json)" ] || fail "latest.json came back with another size"
 get http://127.0.0.1:80/docs/ /tmp/docs || fail "/docs/"
 [ "$(size /tmp/docs)" = "$(size /www/docs/index.html)" ] || fail "/docs/ is not its index.html"
-z=$($B find /www/builds -name '*.zip' | $B head -n 1)
+# (The smallest build: /tmp is 64 MiB.)
+z=$($B ls -Sr /www/builds/*.zip | $B head -n 1)
 get "http://127.0.0.1:80/builds/${z##*/}" /tmp/zip || fail "a build was not served"
 [ "$(size /tmp/zip)" = "$(size "$z")" ] || fail "a build came back with another size"
 $B wget -q -O /tmp/none http://127.0.0.1:80/nothing-here 2>/dev/null && fail "an unknown path was served"

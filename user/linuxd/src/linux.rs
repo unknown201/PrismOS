@@ -183,6 +183,7 @@ pub const SYS_MREMAP: u64 = 25;
 pub const SYS_MSYNC: u64 = 26;
 pub const SYS_SYNC: u64 = 162;
 pub const SYS_SYNCFS: u64 = 306;
+pub const SYS_FADVISE64: u64 = 221;
 pub const SYS_SYNC_FILE_RANGE: u64 = 277;
 /// O_SYNC is O_DSYNC with one more bit: both make each write durable before it returns.
 pub const O_DSYNC: u32 = 0o10000;

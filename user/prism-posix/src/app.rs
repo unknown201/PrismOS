@@ -127,12 +127,21 @@ impl Index {
 /// The program's archive, asked of procd and mapped the first time a path under `/app` is
 /// named. None: its manifest carries none.
 fn index() -> Option<&'static Index> {
-    *INDEX.lock().get_or_insert_with(|| {
+    archive(&INDEX, link::APP_OPEN)
+}
+
+/// The time zone data (`link::ZONES_OPEN`), the same way. None: not installed.
+fn zones() -> Option<&'static Index> {
+    archive(&ZONES, link::ZONES_OPEN)
+}
+
+fn archive(kept: &spin::Mutex<Option<Option<&'static Index>>>, request: u64) -> Option<&'static Index> {
+    *kept.lock().get_or_insert_with(|| {
         (|| {
             if !crate::proc::linked() {
                 return None;
             }
-            let r = crate::proc::ask(ipc::Message::new(link::APP_OPEN)).ok()?;
+            let r = crate::proc::ask(ipc::Message::new(request)).ok()?;
             let (offset, len) = (r.word(0), r.word(1));
             let frame = *r.caps().first()?;
             let pages = (offset + len).div_ceil(prism_abi::PAGE_SIZE).max(1);
@@ -149,25 +158,36 @@ fn index() -> Option<&'static Index> {
 
 /// (Asked once; a forked child asks again: the archive is mapped in its parent, not in it.)
 static INDEX: spin::Mutex<Option<Option<&'static Index>>> = spin::Mutex::new(None);
+static ZONES: spin::Mutex<Option<Option<&'static Index>>> = spin::Mutex::new(None);
 
 /// In a forked child (`fork.rs`).
 pub(crate) fn after_fork() {
     // SAFETY: the one thread of a new process; a lock its copy shows held is nobody's.
-    unsafe { INDEX.force_unlock() };
+    unsafe {
+        INDEX.force_unlock();
+        ZONES.force_unlock();
+    }
     *INDEX.lock() = None;
+    *ZONES.lock() = None;
 }
 
-/// The part of `path` inside the archive, if the path is `/app` or under it.
-fn inside(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix(ROOT)?;
-    if rest.is_empty() { Some("") } else { rest.strip_prefix('/').map(|r| r.trim_end_matches('/')) }
+/// The part of `path` inside an archive and that archive's index, if the path is `/app`
+/// or the time zone folder, or under one of them, and the archive is there.
+fn inside(path: &str) -> Option<(&str, &'static Index)> {
+    let under = |root: &str| {
+        let rest = path.strip_prefix(root)?;
+        if rest.is_empty() { Some("") } else { rest.strip_prefix('/').map(|r| r.trim_end_matches('/')) }
+    };
+    if let Some(rest) = under(ROOT) {
+        return Some((rest, index()?));
+    }
+    Some((under(link::ZONES_ROOT)?, zones()?))
 }
 
 /// None: the path is not under `/app`, or the program has no archive (the store answers).
 /// Some(None): under `/app` and not there.
 pub(crate) fn lookup(path: &str) -> Option<Option<Found>> {
-    let rest = inside(path)?;
-    let index = index()?;
+    let (rest, index) = inside(path)?;
     if index.dirs.contains_key(rest) {
         return Some(Some(Found { dir: true, at: 0, len: 0, ino: 0x4150_5000_0000_0001, modified_ms: 0, mode: 0o555 }));
     }
@@ -176,7 +196,7 @@ pub(crate) fn lookup(path: &str) -> Option<Option<Found>> {
 
 /// A folder's entries, with "." and ".." first, as `getdents` wants them.
 pub(crate) fn list(path: &str) -> Option<Vec<ListEntry>> {
-    let (rest, index) = (inside(path)?, index()?);
+    let (rest, index) = inside(path)?;
     let entries = index.dirs.get(rest)?;
     let mut out: Vec<ListEntry> = [".", ".."].iter().map(|n| ListEntry { folder: true, id: 1, size: 0, name: String::from(*n) }).collect();
     for (name, folder) in entries {

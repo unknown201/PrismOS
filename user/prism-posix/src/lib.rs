@@ -127,6 +127,11 @@ pub mod nr {
     pub const PIPE: i64 = 22;
     pub const SCHED_YIELD: i64 = 24;
     pub const MADVISE: i64 = 28;
+    pub const MREMAP: i64 = 25;
+    pub const PRCTL: i64 = 157;
+    pub const SYNC: i64 = 162;
+    pub const FADVISE64: i64 = 221;
+    pub const SYNCFS: i64 = 306;
     pub const NANOSLEEP: i64 = 35;
     pub const GETPID: i64 = 39;
     pub const DUP: i64 = 32;
@@ -799,7 +804,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::FCNTL if lock::is_lock_command(b) => lock::fcntl(a, b, c),
         nr::UMASK => Ok(fs::umask(a)),
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
-        | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::FALLOCATE | nr::GETCWD
+        | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::SYNC | nr::SYNCFS | nr::FADVISE64 | nr::FTRUNCATE | nr::FALLOCATE | nr::GETCWD
         | nr::CHDIR | nr::FCHDIR | nr::TRUNCATE | nr::LINKAT | nr::FACCESSAT2 | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
         | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK
         | nr::READLINK | nr::READLINKAT | nr::SYMLINK | nr::SYMLINKAT | nr::INOTIFY_ADD_WATCH | nr::INOTIFY_RM_WATCH | nr::SENDFILE | nr::COPY_FILE_RANGE | nr::FCHMODAT2 | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
@@ -821,6 +826,12 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::MSYNC => with(|st| st.mm.sync(a as u64, b as u64, c as u32)),
         nr::MPROTECT => with(|st| st.mm.protect(a as u64, b as u64, c as u32)),
         nr::MADVISE => with(|st| st.mm.advise(a as u64, b as u64, c as u32)),
+        nr::MREMAP => with(|st| {
+            let r = st.mm.remap(a as u64, b as u64, c as u64, d as u32);
+            st.let_go();
+            r
+        }),
+        nr::PRCTL => thread::prctl(a, b),
         // No program break: musl's malloc takes its memory with mmap when brk fails.
         nr::BRK => Err(ENOMEM),
         nr::RT_SIGACTION => signal::sigaction(a, b, c),
@@ -975,6 +986,7 @@ pub(crate) fn end(wait_status: u64) -> ! {
 /// a NULL-terminated array of pointers to them.
 pub fn argv(name: &str) -> (i32, *const *const u8) {
     use alloc::vec::Vec;
+    thread::program_name(name);
     let info = prism_abi::ProgramInfo::current();
     let mut strings: Vec<Vec<u8>> = Vec::new();
     // A spawned program: what its parent passed, argv[0] included.

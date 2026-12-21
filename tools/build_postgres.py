@@ -530,7 +530,11 @@ def build():
         for o in objs:
             backend += b.add(d, [o], DL if o == 'dfmgr.o' else (), rename=rename)
     tz = makevars(SRC / 'src/timezone/Makefile')
-    backend += b.add('src/timezone', [o for o in tz['OBJS'].split() if o in ('localtime.o', 'pgtz.o', 'strftime.o')])
+    # Zones are read from the system's time zone data (the `tzdata` package: tools/build_tzdata.py),
+    # as --with-system-tzdata does: this build installs no zone files of its own.
+    (GEN / 'prism_tz.h').write_text('#define SYSTEMTZDIR "/usr/share/zoneinfo"\n')
+    systz = ['-include', GEN / 'prism_tz.h']
+    backend += b.add('src/timezone', [o for o in tz['OBJS'].split() if o in ('localtime.o', 'pgtz.o', 'strftime.o')], systz)
     # The modules.
     modules = {}
     v = makevars(SRC / 'src/pl/plpgsql/src/Makefile')
@@ -551,11 +555,13 @@ def build():
     v = makevars(SRC / 'src/fe_utils/Makefile')
     feutils = b.add('src/fe_utils', v['OBJS'].split(), [*fe, libpq_dir, '-DFD_SETSIZE=1024'])
     programs = {}
-    for name, d, extra, also in (('initdb', 'src/bin/initdb', [f'-I{SRC / "src/timezone"}'], ('src/timezone',)),
+    for name, d, extra, also in (('initdb', 'src/bin/initdb', [f'-I{SRC / "src/timezone"}', *systz], ('src/timezone',)),
                                  ('pg_ctl', 'src/bin/pg_ctl', [], ()), ('psql', 'src/bin/psql', [], ()),
                                  ('pgbench', 'src/bin/pgbench', ['-DFD_SETSIZE=1024'], ())):
         v = makevars(SRC / d / 'Makefile')
         programs[name] = b.add(d, v['OBJS'].split(), [*fe, libpq_dir, *extra], also=also)
+    # The time zone compiler, for tools/build_tzdata.py (run on PrismOS: `run tz-build`).
+    programs['zic'] = b.add('src/timezone', ['zic.o'], fe)
     b.run()
     table = module_table(modules)
     extra = b.add('.', ['prism_modules.o'], also=())  # found in GEN
@@ -597,6 +603,8 @@ def share(modules):
     for p in sorted((s / 'timezone/tznames').iterdir()):
         if p.is_file() and p.suffix in ('', '.txt') and p.name not in ('Makefile', 'README'):
             put(f'{sh}/timezonesets/{p.name}', p)
+    # The time zone data as text, for zic (`run tz-build`).
+    put('tz/tzdata.zi', s / 'timezone/data/tzdata.zi')
     for p in sorted((s / 'backend/tsearch/dicts').iterdir()):
         if p.is_file() and p.suffix != '.build' and p.name != 'Makefile':
             put(f'{sh}/tsearch_data/{p.name}', p)
@@ -632,6 +640,21 @@ def stage(modules):
         (programs / f'bin-{name}.manifest.toml').write_text(
             f'# `{name}` started by a program (/bin/{name}): its caller\'s app folder and rights.\n'
             f'[program]\nname = "bin-{name}"\n\n[[component]]\nname = "bin-{name}"\nbinary = "{name}"\n{RIGHTS}', newline='\n')
+    # zic as /bin/zic, and the program that runs it and hands the zones to the build PC.
+    manifest = WORK / 'zic.manifest.toml'
+    manifest.write_text('# PostgreSQL\'s time zone compiler (tools/build_postgres.py), for `run tz-build`.\n'
+                        f'[program]\nname = "zic"\nmemory = "256M"\n\n[[component]]\nname = "zic"\nbinary = "zic"\napp = "postgres-app.tar"\n{RIGHTS}', newline='\n')
+    must('cargo', 'xtask', 'sdk-add', BIN / 'zic', manifest, what='sdk-add')
+    (programs / 'bin-zic.manifest.toml').write_text(
+        '# `zic` started by a program (/bin/zic): its caller\'s app folder and rights.\n'
+        f'[program]\nname = "bin-zic"\n\n[[component]]\nname = "bin-zic"\nbinary = "zic"\n{RIGHTS}', newline='\n')
+    must(CC, '-static', '-O2', '-Wall', '-o', BIN / 'tz-build', ROOT / 'ports/tzdata/tz-build.c', what='tz-build')
+    manifest = WORK / 'tz-build.manifest.toml'
+    manifest.write_text('# `run tz-build`: the time zone data compiled by zic and printed for tools/build_tzdata.py.\n'
+                        '[program]\nname = "tz-build"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "256M"\n\n'
+                        '[[component]]\nname = "tz-build"\nbinary = "tz-build"\napp = "postgres-app.tar"\n'
+                        'services = ["store", "spawn"]\n', newline='\n')
+    must('cargo', 'xtask', 'sdk-add', BIN / 'tz-build', manifest, what='sdk-add')
     # The check: a program that hands over to the shell with ports/postgres/check/pg-check.sh.
     must(CC, '-static', '-O2', '-o', BIN / 'pg-check', ROOT / 'ports/postgres/check/pg-check.c', what='pg-check')
     manifest = WORK / 'pg-check.manifest.toml'

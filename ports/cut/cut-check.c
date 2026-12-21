@@ -6,6 +6,13 @@
  *   B i   file r-i written and fsynced under a temporary name, renamed to r-i, fsync of
  *         the file again (PostgreSQL's durable_rename without the folder's fsync)
  *   C i   r-(i-1) removed, fsync of the folder
+ * `run cut-folder` (the same program with the argument `folder`) asks only the folder:
+ *   D i   file d-i created, empty; fsync of the folder
+ *   E i   d-i renamed to e-i, fsync of the folder
+ * Nothing else makes a creation or a rename durable in time (no file is written,
+ * fsynced or removed, the writer never rests for long, and the store commits by itself
+ * only every few seconds), so D and E hold after a cut only if the folder's fsync is
+ * real. (A removal is durable when unlink returns, with all before it: C above.)
  * The test kills QEMU at some moment. On the next start the program finds its folder,
  * says what is there ("have ..."), and the test holds that against what was said:
  * every record up to the last A, the file of the last B (or a later one), and no file
@@ -69,18 +76,38 @@ static int verify(void)
 	struct dirent *e;
 	printf("cut: have files");
 	while (d && (e = readdir(d))) {
-		if (e->d_name[0] != 'r' || e->d_name[1] != '-') continue;
+		if (!strchr("rde", e->d_name[0]) || e->d_name[1] != '-') continue;
 		uint64_t i = strtoull(e->d_name + 2, NULL, 10);
 		int f = open(e->d_name, O_RDONLY), ok = f >= 0 && read(f, r, REC) == REC && good(r, i);
 		if (f >= 0) close(f);
-		printf(" %llu:%s", (unsigned long long)i, ok ? "good" : "bad");
+		/* (A d- or e- file's bytes were never fsynced: only that it is there is asked.) */
+		if (e->d_name[0] == 'r') printf(" %llu:%s", (unsigned long long)i, ok ? "good" : "bad");
+		else printf(" %c%llu", e->d_name[0], (unsigned long long)i);
 	}
 	printf(" .\ncut: verify done\n");
 	fflush(stdout);
 	return 0;
 }
 
-int main(void)
+static void folders(int folder)
+{
+
+	for (uint64_t i = 1;; i++) {
+		char d[64], e[64];
+		snprintf(d, sizeof d, "d-%llu", (unsigned long long)i);
+		snprintf(e, sizeof e, "e-%llu", (unsigned long long)i);
+		/* (Empty, and closed at once: the close of a written file is a durability point.) */
+		int f = open(d, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (f < 0 || close(f) || fsync(folder)) die("create");
+		printf("cut: D %llu\n", (unsigned long long)i);
+		if (rename(d, e) || fsync(folder)) die("rename");
+		printf("cut: E %llu\n", (unsigned long long)i);
+		/* (A few hundred turns a second at the most, with or without a real fsync.) */
+		usleep(3000);
+	}
+}
+
+int main(int argc, char **argv)
 {
 	char dir[512];
 	unsigned char r[REC];
@@ -93,6 +120,7 @@ int main(void)
 	if (mkdir(dir, 0755) || chdir(dir)) die("mkdir");
 	int log = open("log.dat", O_WRONLY | O_CREAT | O_APPEND, 0644), folder = open(".", O_RDONLY | O_DIRECTORY);
 	if (log < 0 || folder < 0) die("open");
+	if (argc > 1 && !strcmp(argv[1], "folder")) folders(folder);
 	for (uint64_t i = 1;; i++) {
 		char tmp[64], name[64], old[64];
 		fill(r, i);

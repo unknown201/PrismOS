@@ -3,6 +3,7 @@
     python tools/test_power_cut.py build                 # the writer program, staged; then:
     cargo xtask build && cargo xtask probe-boot --service redis
     python tools/test_power_cut.py files --settle --cuts 20   # records with fsync, rename then fsync, removal then folder fsync
+    python tools/test_power_cut.py folder --cuts 20      # creation, rename and removal with the folder's fsync alone
     python tools/test_power_cut.py postgres --cuts 20    # rows committed in PostgreSQL (tools/build_postgres.py first)
 
 A cut is: the machine runs on a disk of its own, a program writes and says each thing on
@@ -25,6 +26,14 @@ here.
     C i   r-(i-1) removed, fsync of the folder
 After the cut: all records 1..A are there and good; r-B is there and good, or a later
 one is; no r-j with j < C is there.
+
+`folder` (`run cut-folder`, the same program) asks only the folder's fsync:
+    D i   file d-i created, fsync of the folder
+    E i   d-i renamed to e-i, fsync of the folder
+After the cut: every file up to e-E is there, d-D if it was said after that, and no d-
+file of before E. (In the store a removal is durable when it returns, and the close of a
+written file too, so this writer does neither: a creation or a rename holds here only by
+the folder's fsync.)
 
 `postgres` (`run pg-cut`): rows inserted one by one, each said when its commit returned.
 After the cut PostgreSQL starts, recovers, and has every row up to the last one said,
@@ -70,6 +79,11 @@ def build():
                         '[program]\nname = "cut-check"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "64M"\n\n'
                         '[[component]]\nname = "cut-check"\nbinary = "cut-check"\nservices = ["store"]\n', newline='\n')
     subprocess.run(['cargo', 'xtask', 'sdk-add', str(binary), str(manifest)], check=True, cwd=ROOT)
+    # The same program asking only the folder (`run cut-folder`).
+    (OUT / 'sdk-programs/cut-folder.manifest.toml').write_text(
+        '# `run cut-folder`: creates, renames and removes with only the fsync of the folder, for tools/test_power_cut.py.\n'
+        '[program]\nname = "cut-folder"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "64M"\n\n'
+        '[[component]]\nname = "cut-folder"\nbinary = "cut-check"\nargs = "folder"\nservices = ["store"]\n', newline='\n')
     print('test_power_cut: cut-check staged; now `cargo xtask build` and `cargo xtask probe-boot --service redis`')
 
 
@@ -193,6 +207,7 @@ def cut_power(disk, log, rng, drop):
     return len(es), len(tail), len(dropped)
 
 
+FOLDER = {'run': 'run cut-folder', 'ack': rb'cut: ([DE]) (\d+)', 'done': rb'cut: verify done', 'fail': rb'cut: FAIL[^\r\n]*'}
 FILES = {'run': 'run cut-check', 'ack': rb'cut: ([ABC]) (\d+)', 'done': rb'cut: verify done', 'fail': rb'cut: FAIL[^\r\n]*'}
 POSTGRES = {'run': 'run pg-cut', 'ack': rb'pg-cut: (committed) (\d+)', 'done': rb'pg-cut: verify done', 'fail': rb'pg-c[a-z]*: FAIL[^\r\n]*'}
 
@@ -216,6 +231,26 @@ def judge_files(said, text):
     if any(i < c for i in have):
         problems.append(f'the removal of r-{c - 1} was said durable; there: {sorted(have)}')
     return problems, f'{a[1]} records, files {sorted(have)}'
+
+
+def judge_folder(said, text):
+    line = re.search(r'cut: have files([^\r\n]*)', text)
+    if not line:
+        return ['the program did not say what it has'], 'nothing said'
+    have = {(kind, int(i)) for kind, i in re.findall(r' ([de])(\d+)', line[1])}
+    d, e = said.get('D', 0), said.get('E', 0)
+    problems = []
+    # Every file renamed is there under its new name; the file of a later creation said
+    # under either name.
+    missing = [j for j in range(1, e + 1) if ('e', j) not in have]
+    if missing:
+        problems.append(f'the renames up to e-{e} were said durable; not there: {len(missing)} of them, e-{missing[0]} to e-{missing[-1]}')
+    if d > e and not any(i == d for _, i in have):
+        problems.append(f'the creation of d-{d} was said durable')
+    if any(k == 'd' and i <= e for k, i in have):
+        problems.append(f'the rename to e-{e} was said durable and a d- file of before it is there')
+    names = sorted(i for _, i in have)
+    return problems, f'{len(have)} files, {names[0] if names else 0} to {names[-1] if names else 0}'
 
 
 def judge_postgres(said, text):
@@ -292,7 +327,7 @@ def one_cut(n, what, judge, rng, wait, keep, drop):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('what', choices=['build', 'files', 'postgres'])
+    parser.add_argument('what', choices=['build', 'files', 'folder', 'postgres'])
     parser.add_argument('--settle', action='store_true', help='make the settled disk anew (after a new image or test volume)')
     parser.add_argument('--cuts', type=int, default=20)
     parser.add_argument('--seed', type=int, default=1)
@@ -310,7 +345,7 @@ def main():
         # (A run that was stopped half way left the working disk as it was.)
         shutil.copyfile(BASE, DISK)
         DIRTY.unlink(missing_ok=True)
-    what, judge, wait = (FILES, judge_files, 60) if options.what == 'files' else (POSTGRES, judge_postgres, 240)
+    what, judge, wait = {'files': (FILES, judge_files, 60), 'folder': (FOLDER, judge_folder, 60), 'postgres': (POSTGRES, judge_postgres, 240)}[options.what]
     passed = 0
     for n in range(options.first, options.first + options.cuts):
         rng = random.Random(options.seed * 1000 + n)

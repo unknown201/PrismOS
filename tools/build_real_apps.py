@@ -41,7 +41,7 @@ def tree(files, folder, prefix, keep=lambda rel: True):
 
 
 def script(files, name):
-    files['init.sh'] = (FIX / 'common.sh').read_bytes() + (FIX / f'{name}.sh').read_bytes()
+    files['init.sh'] = f'NAME={name}\n'.encode() + (FIX / 'common.sh').read_bytes() + (FIX / f'{name}.sh').read_bytes()
     files['etc/hosts'] = b'127.0.0.1 localhost\n'
     files['data/.keep'] = b''
 
@@ -100,10 +100,8 @@ def real_bricktag():
 def real_lostintime():
     files = {}
     script(files, 'real-lostintime')
-    site = REAL / 'lostintime/var/www/lostintime'
-    # The docs, latest.json and the smallest of the five builds (23 MiB of 352).
-    smallest = min((site / 'builds').glob('*.zip'), key=lambda p: p.stat().st_size)
-    tree(files, 'lostintime/var/www/lostintime', 'www/', keep=lambda rel: not rel.startswith('builds/') or rel == 'builds/' + smallest.name)
+    # The whole site: the docs, latest.json and the five builds (352 MiB).
+    tree(files, 'lostintime/var/www/lostintime', 'www/')
     nginx(files, FIX / 'lostintime-nginx.conf')
     base.write('real-lostintime', None, files)
 

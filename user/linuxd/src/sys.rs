@@ -305,6 +305,16 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             FdKind::Remote(ino, _) => remote::fsync(ino).map(|_| 0),
             _ => Ok(0),
         })),
+        // posix_fadvise: advice about how a file will be read. Nothing here reads ahead
+        // or keeps pages on such advice, and Linux too may ignore every kind: a known
+        // kind for an open file is accepted and changes nothing. A pipe is ESPIPE, an
+        // unknown kind or a negative length EINVAL. (redis asks for POSIX_FADV_DONTNEED
+        // after a save and logged "Unable to reclaim page cache" at ENOSYS.)
+        SYS_FADVISE64 => ret(t.fd(a[0]).map(|f| f.kind.clone()).and_then(|kind| match kind {
+            _ if a[3] > 5 || (a[1] as i64) < 0 || (a[2] as i64) < 0 => Err(EINVAL),
+            FdKind::Pipe(..) => Err(ESPIPE),
+            _ => Ok(0),
+        })),
         SYS_CHOWN | SYS_FCHOWN => ret(Ok(0)),
         SYS_FLOCK => flock(t, a[0], a[1]),
         SYS_TRUNCATE | SYS_FTRUNCATE => ret(truncate(t, nr == SYS_FTRUNCATE, a[0], a[1])),
