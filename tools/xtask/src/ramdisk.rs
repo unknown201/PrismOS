@@ -308,4 +308,19 @@ mod tests {
             }
         }
     }
+
+    /// The workloads packed from copies of real data are trial entries: publish leaves a
+    /// trial entry out, pkgd asks a repository for `repo` entries only, and boot media
+    /// carry `linux` entries only.
+    #[test]
+    fn workloads_on_copied_data_are_never_published() {
+        for e in fs::read_dir(root().join("linux")).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("real-") {
+                assert!(packages::is_trial(&n), "linux/{n} is not a trial entry");
+                let p = packages::of_linux(&n).unwrap();
+                assert!(!p.repo.contains(&n.as_str()) && !p.linux.contains(&n.as_str()), "linux/{n} is also a repository or boot entry");
+            }
+        }
+    }
 }

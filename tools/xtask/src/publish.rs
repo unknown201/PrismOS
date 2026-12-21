@@ -96,6 +96,11 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
             if !manifest.is_file() {
                 continue;
             }
+            // A trial workload's root archive holds copies of real data: never published.
+            if prism_install::packages::is_trial(&name) {
+                eprintln!("xtask: {name}: a trial workload on copied data, never published");
+                continue;
+            }
             if !bin.is_file() {
                 eprintln!("xtask: {name}: no binary in out/linux (run `cargo xtask linux`), skipping");
                 continue;

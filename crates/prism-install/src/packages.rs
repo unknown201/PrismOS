@@ -32,6 +32,12 @@ pub struct Package {
     /// `linux/<name>` folders that are libraries other programs link (no manifest of their
     /// own): placed here, never required.
     pub libs: &'static [&'static str],
+    /// `linux/<name>` trial workloads whose root archive is packed on a build PC from
+    /// copies of real data (`tools/build_real_apps.py`). Placed here so that the tree and
+    /// this table agree, and for nothing else: `cargo xtask publish` leaves them out
+    /// whatever lies in `out/` (`is_trial`), and pkgd never asks a repository for them.
+    /// They reach a test image by `cargo xtask probe-boot --service <name>` only.
+    pub trial: &'static [&'static str],
     /// Ramdisk folders this package owns (`fw/`, `cuda/`).
     pub dirs: &'static [&'static str],
     /// Files assembled outside `cargo xtask build` and added by `probe-boot` (the Frigate
@@ -40,7 +46,7 @@ pub struct Package {
 }
 
 const fn pkg(name: &'static str, deps: &'static [&'static str]) -> Package {
-    Package { name, deps, programs: &[], c_programs: &[], manifests: &[], linux: &[], repo: &[], libs: &[], dirs: &[], runtime: &[] }
+    Package { name, deps, programs: &[], c_programs: &[], manifests: &[], linux: &[], repo: &[], trial: &[], libs: &[], dirs: &[], runtime: &[] }
 }
 
 /// What every node has: boot, set up or join a cluster, manage the machine. Besides these
@@ -79,9 +85,9 @@ pub const PACKAGES: &[Package] = &[
     Package { repo: &["skycopy"], ..pkg("skycopy", &["linux", "shares"]) },
     // The app-compatibility trials (docs/app-compat-status.md): servers copied from their
     // Proxmox guests and the Node.js and bun runtime probes (tools/build_app_compat.py).
-    Package { repo: &["ose", "bricktag", "cloudreve", "node-probe", "bun-probe", "node-serve", "node-files-linux", "bun-serve", "cloudreve-loop",
-            // The same apps on copies of their real data (tools/build_real_apps.py).
-            "real-redis", "real-ose", "real-cloudreve", "real-bricktag", "real-lostintime"], ..pkg("app-compat", &["linux"]) },
+    Package { repo: &["ose", "bricktag", "cloudreve", "node-probe", "bun-probe", "node-serve", "node-files-linux", "bun-serve", "cloudreve-loop"],
+        // The same apps on copies of their real data: never published, never installed.
+        trial: &["real-redis", "real-ose", "real-cloudreve", "real-bricktag", "real-lostintime"], ..pkg("app-compat", &["linux"]) },
     Package {
         repo: &["frigate"],
         linux: &[
@@ -179,7 +185,13 @@ pub fn of_manifest(name: &str) -> Option<&'static Package> {
 
 /// The package a `linux/<name>` program belongs to.
 pub fn of_linux(name: &str) -> Option<&'static Package> {
-    all().find(|p| p.linux.contains(&name) || p.repo.contains(&name) || p.libs.contains(&name))
+    all().find(|p| p.linux.contains(&name) || p.repo.contains(&name) || p.trial.contains(&name) || p.libs.contains(&name))
+}
+
+/// A `linux/<name>` trial workload on copies of real data (`Package::trial`): never a
+/// repository package.
+pub fn is_trial(name: &str) -> bool {
+    all().any(|p| p.trial.contains(&name))
 }
 
 /// The optional services init wires (minimal-base proposal 2.1) that a package brings.
