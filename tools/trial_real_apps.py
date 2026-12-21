@@ -38,6 +38,7 @@ import struct
 import subprocess
 import sys
 import threading
+import urllib.parse
 import time
 from pathlib import Path
 
@@ -416,7 +417,7 @@ def session_lostintime(port):
         # The guest's site file serves latest.json, /builds/ and /docs/, and nothing else.
         public = rel == 'latest.json' or rel.startswith(('builds/', 'docs/'))
         c = http.client.HTTPConnection('127.0.0.1', port, timeout=600)
-        c.request('GET', '/' + '/'.join(http.client.urllib.parse.quote(part) for part in rel.split('/')))
+        c.request('GET', '/' + '/'.join(urllib.parse.quote(part) for part in rel.split('/')))
         r = c.getresponse()
         digest, n = hashlib.sha256(), 0
         while True:
@@ -538,7 +539,7 @@ def loads(ports, mix, cloudreve_calls, cloudreve_files, stop):
             fetch_same(ports['real-lostintime'], '/builds/' + small_build[0], small_build[1], small_build[2])
             return 'build archives fetched'
         rel, size, digest = rng.choice(docs)
-        fetch_same(ports['real-lostintime'], '/' + '/'.join(http.client.urllib.parse.quote(x) for x in rel.split('/')), size, digest)
+        fetch_same(ports['real-lostintime'], '/' + '/'.join(urllib.parse.quote(x) for x in rel.split('/')), size, digest)
     out.append(Load('real-lostintime, a file of the site 4 times a second (compared with the copy)', 0.25, lostintime_step, stop))
 
     web = next((REAL / 'bricktag/opt/bricktag/releases').iterdir()) / 'web'

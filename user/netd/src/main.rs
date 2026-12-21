@@ -329,8 +329,21 @@ fn maker(msg: &ipc::Reply, word: usize) -> u64 {
     if msg.len() > word { msg.word(word) } else { 0 }
 }
 
+/// A build with PRISM_NET_HOLD_TRACE=1 says every change of who holds a TCP connection
+/// (tools/loop_sock_check.py: a connection that should have outlived a killed process).
+const HOLD_TRACE: bool = matches!(option_env!("PRISM_NET_HOLD_TRACE"), Some(v) if v.as_bytes()[0] == b'1');
+
+macro_rules! hold_trace {
+    ($($arg:tt)*) => {
+        if HOLD_TRACE {
+            dprintln!($($arg)*);
+        }
+    };
+}
+
 /// Close connection `h` of a network: its program is done with it.
 fn close_tcp(net: &mut Net, h: usize, unread: bool) {
+    hold_trace!("netd: hold: tcp {h} closes (unread at the caller: {unread})");
     let Net { tcp, sockets, dirty, .. } = net;
     if let Some(c) = tcp.get_mut(h).and_then(|c| c.take()) {
         // The next poll looks at it: it is freed once it is closed.
@@ -2456,6 +2469,16 @@ fn serve(ep: CapSlot) -> ! {
             net::UDP_CLOSE => {
                 let h = msg.word(0) as usize;
                 let mut st = STACK.lock();
+                // What it sent and the stack has not put on the wire yet goes out first: a
+                // send only queues the datagram, and a socket removed with it queued lost
+                // it (a program that sent and closed, or sent and ended, at once).
+                let queued = {
+                    let Stack { node, vifs, .. } = &mut *st;
+                    net_of(node, vifs, my_net).is_some_and(|n| n.udp.get(h).and_then(|c| c.as_ref()).is_some_and(|c| n.sockets.get::<udp::Socket>(c.handle).send_queue() > 0))
+                };
+                if queued {
+                    let _ = poll_once(&mut st);
+                }
                 let Stack { node, vifs, .. } = &mut *st;
                 // (data[1]: the closing process, for a socket several hold.)
                 let pid = maker(&msg, 1);
@@ -2680,7 +2703,11 @@ fn serve(ep: CapSlot) -> ! {
                 // (data[2]: the closing process, for a connection several hold.)
                 let pid = if msg.len() >= 3 { msg.word(2) } else { 0 };
                 if let Some(net) = net_of(node, vifs, my_net)
-                    && !net.tcp.get_mut(h).and_then(|c| c.as_mut()).is_some_and(|c| c.release(pid))
+                    && !net.tcp.get_mut(h).and_then(|c| c.as_mut()).is_some_and(|c| {
+                        let stays = c.release(pid);
+                        hold_trace!("netd: hold: tcp {h} closed by {pid}: holders {:?}, first {} (closed {}), stays {stays}", c.holders, c.first_holder, c.first_closed);
+                        stays
+                    })
                 {
                     close_tcp(net, h, unread);
                 }
@@ -2708,15 +2735,30 @@ fn serve(ep: CapSlot) -> ! {
                                 c.first_holder = first;
                             }
                             c.holders.push(holder);
+                            hold_trace!("netd: hold: tcp {h} held by {holder} too (said first: {first}): holders {:?}, first {} (closed {})", c.holders, c.first_holder, c.first_closed);
                             ipc::Message::new(0)
                         }
-                        None => ipc::Message::new(1),
+                        None => {
+                            hold_trace!("netd: hold: tcp {h} could not be held by {holder} (said first: {first}): not there, or closing");
+                            ipc::Message::new(1)
+                        }
                     }
                 }
             }
             net::HOLDER_GONE if substrate => {
                 let pid = msg.word(0);
+                hold_trace!("netd: hold: process {pid} is gone");
                 let mut st = STACK.lock();
+                // (As at a close: the datagrams it queued go out before its sockets do.)
+                let queued = {
+                    let Stack { node, vifs, .. } = &mut *st;
+                    node.iter().chain(vifs.iter().map(|v| &v.net)).any(|n| {
+                        n.udp.iter().flatten().any(|c| (c.holders.contains(&pid) || c.maker == pid) && n.sockets.get::<udp::Socket>(c.handle).send_queue() > 0)
+                    })
+                };
+                if queued && pid != 0 {
+                    let _ = poll_once(&mut st);
+                }
                 let Stack { node, vifs, .. } = &mut *st;
                 // (No process is 0: that is "not said".)
                 for net in node.iter_mut().chain(vifs.iter_mut().map(|v| &mut v.net)).filter(|_| pid != 0) {
@@ -2724,7 +2766,11 @@ fn serve(ep: CapSlot) -> ! {
                         let Some(c) = net.tcp[h].as_mut().filter(|c| !c.closing) else { continue };
                         // (What it had not read is lost with it: a reset, as for a process
                         // that dies on Linux with unread data.)
-                        if c.gone(pid) == Some(false) {
+                        let left = c.gone(pid);
+                        if left.is_some() {
+                            hold_trace!("netd: hold: tcp {h} was held by the gone {pid}: holders {:?}, first {} (closed {}), stays {left:?}", c.holders, c.first_holder, c.first_closed);
+                        }
+                        if left == Some(false) {
                             close_tcp(net, h, true);
                         }
                     }
@@ -2852,6 +2898,7 @@ fn serve(ep: CapSlot) -> ! {
                     c.last = (false, false, true);
                     // (data[1]: the accepting process; the connection is its own.)
                     c.first_holder = maker(&msg, 1);
+                    hold_trace!("netd: hold: tcp {ready} accepted on :{port} by {}", c.first_holder);
                     let s = sockets.get::<tcp::Socket>(c.handle);
                     let (rip, rport) = match s.remote_endpoint() {
                         Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => (u32::from_be_bytes(a.octets()), port),

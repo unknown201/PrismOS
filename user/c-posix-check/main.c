@@ -1445,10 +1445,36 @@ static void sockets(void)
 	pid_t mid = start("sockmid", "", l, p[1]);
 	close(p[1]);
 	client = start("sockc", ip, -1, -1);
-	ok = ok && read(p[0], &g, 1) == 1 && g == 'G' && kill(mid, SIGKILL) == 0;
-	waitpid(mid, &status, 0);
-	rc = finish(client);
+	/* No call of this step waits for ever, and a failure says everything it knows. */
+	long began = ms_now();
+	struct pollfd said = { .fd = p[0], .events = POLLIN };
+	errno = 0;
+	int ready = ok ? poll(&said, 1, 20000) : -1, e_poll = errno;
+	errno = 0;
+	ssize_t got_g = ready > 0 ? read(p[0], &g, 1) : -2;
+	int e_read = errno;
+	long at_g = ms_now() - began;
+	errno = 0;
+	int killed = mid > 0 ? kill(mid, SIGKILL) : -2, e_kill = errno, st_mid = 0, st_client = 0;
+	pid_t w_mid = -2, w_client = -2;
+	for (int i = 0; i < 100 && mid > 0 && (w_mid = waitpid(mid, &st_mid, WNOHANG)) == 0; i++) usleep(100000);
+	long at_mid = ms_now() - began;
+	for (int i = 0; i < 200 && client > 0 && (w_client = waitpid(client, &st_client, WNOHANG)) == 0; i++) usleep(100000);
+	long at_client = ms_now() - began;
+	rc = w_client == client && WIFEXITED(st_client) ? WEXITSTATUS(st_client) : -1;
+	ok = ok && got_g == 1 && g == 'G' && killed == 0;
 	step("a connection outlives the killed process that accepted it, held by that one's child", ok && rc == 'y', "client %d", rc);
+	if (!(ok && rc == 'y')) {
+		/* The client's exit: 100 + errno of connect, 11 write, 13 a wrong or no answer,
+		 * 14 no end after the answer; -1 with wait 0: it never ended (killed now). */
+		printf("c-posix-check: diag  outlives: me %d, mid %d, client %d; mid's word: poll %d (errno %d), read %zd (errno %d), byte %d, after %ld ms; "
+		       "kill %d (errno %d); mid: wait %d, status %#x, at %ld ms; client: wait %d, status %#x (exited %d code %d, signal %d), at %ld ms\n",
+			(int)getpid(), (int)mid, (int)client, ready, e_poll, got_g, e_read, g, at_g, killed, e_kill, (int)w_mid, st_mid, at_mid,
+			(int)w_client, st_client, WIFEXITED(st_client), WIFEXITED(st_client) ? WEXITSTATUS(st_client) : -1, WIFSIGNALED(st_client) ? WTERMSIG(st_client) : 0, at_client);
+		fflush(stdout);
+		if (w_client == 0) { kill(client, SIGKILL); waitpid(client, &st_client, 0); }
+		if (w_mid == 0) waitpid(mid, &st_mid, 0);
+	}
 	close(p[0]);
 
 	/* The listener is still this process's: one more round. */
