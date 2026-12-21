@@ -194,6 +194,18 @@ pub(crate) fn lookup(path: &str) -> Option<Option<Found>> {
     Some(index.files.get(rest).map(|f| Found { dir: false, at: f.at, len: f.len, ino: f.ino, modified_ms: f.modified_ms, mode: f.mode }))
 }
 
+/// An archive file by its number, for a child that was handed a descriptor of it
+/// (`proc.rs`): in the time zone archive (`zone`) or the program's own.
+pub(crate) fn by_number(ino: u64, zone: bool) -> Option<Found> {
+    let index = if zone { zones()? } else { index()? };
+    index.files.values().find(|f| f.ino == ino).map(|f| Found { dir: false, at: f.at, len: f.len, ino: f.ino, modified_ms: f.modified_ms, mode: f.mode })
+}
+
+/// Whether the archive file mapped at `at` is one of the time zone archive.
+pub(crate) fn is_zone(at: u64, ino: u64) -> bool {
+    !index().is_some_and(|i| i.files.values().any(|f| f.ino == ino && f.at == at))
+}
+
 /// A folder's entries, with "." and ".." first, as `getdents` wants them.
 pub(crate) fn list(path: &str) -> Option<Vec<ListEntry>> {
     let (rest, index) = inside(path)?;

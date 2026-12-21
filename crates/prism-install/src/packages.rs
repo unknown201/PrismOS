@@ -106,6 +106,11 @@ pub const PACKAGES: &[Package] = &[
     // The time zone data native programs read under /usr/share/zoneinfo: one file,
     // `zoneinfo.tar` (tools/build_tzdata.py), built outside `cargo xtask build`.
     Package { repo: &["tzdata"], ..pkg("tzdata", &[]) },
+    // nginx built with the SDK as a native program (tools/build_nginx.py: rewrite on PCRE2,
+    // gzip, SSL, master and workers; `run nginx-native`, and `bin-nginx` for a program
+    // that starts `nginx` itself), built outside `cargo xtask build`. The Linux-layer
+    // `nginx` package above stays what it is.
+    Package { repo: &["nginx-native"], ..pkg("nginx-native", &[]) },
     // vim and git join this when they are built (Section 5).
     pkg("linux-tools", &["linux", "busybox"]),
     Package {
