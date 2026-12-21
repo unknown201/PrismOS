@@ -188,7 +188,9 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
     if let Ok((free, total)) = prism_rt::mem::pool_info() {
         // Cached: the shared program images (linuxd's image cache, given back when memory is
         // short), as Linux counts its page cache.
-        let cached_kb = crate::vfs::image_cache().1 * 4;
+        // A root file system read from the store keeps each file it has read in frames of
+        // its own, which the programs map: page cache as well.
+        let cached_kb = (crate::vfs::image_cache().1 + crate::bytes::stored_kept().1) * 4;
         vfs.put_file("/proc/meminfo", alloc::format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nBuffers:\t0 kB\nCached:\t{} kB\nShmem:\t{} kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", total * 4, free * 4, free * 4, cached_kb, crate::mm::SHARED_BYTES.load(core::sync::atomic::Ordering::Relaxed) >> 10).as_bytes());
     }
     vfs.put_file("/proc/filesystems", b"nodev\ttmpfs\nnodev\tproc\nnodev\tcasfs\n");

@@ -657,10 +657,10 @@ def main():
                     lease = re.findall(rb'netd: ' + site.encode() + rb': dhcp lease 10\.0\.2\.(\d+)/', t.all)
                     assert lease and b'start worker process' in t.all[at:], f'{site} did not start: ' + clean(t.all[at:])[-600:]
                     ports[behind] = forwarded([a for a, _ in APPS].index(behind), int(lease[-1]) - 17)
-                    say(f'{site}: the native nginx in front of {behind}, started in {time.monotonic() - begin:.0f} s (the game server at {backend})' if behind == 'real-bricktag'
+                    say(f'{site}: the native nginx in front of {behind}, started in {time.monotonic() - begin:.0f} s (the game server through {backend}:80, the Linux-layer nginx beside it: the server listens on its own loopback only)' if behind == 'real-bricktag'
                         else f'{site}: the native nginx with the whole site in its archive, started in {time.monotonic() - begin:.0f} s')
                 conf = tarfile.open(h.OUT / 'sdk-programs/site-bricktag-app.tar').extractfile('conf/site').read().decode()
-                assert f'http://{backend}:9090' in conf, f'site-bricktag was built for another address than {backend}: python tools/build_nginx.py sites {backend}'
+                assert f'http://{backend}:80' in conf, f'site-bricktag was built for another address than {backend}: python tools/build_nginx.py sites {backend}'
 
             def sample(label):
                 """The console's `ps` and `top`, kept whole."""

@@ -2178,7 +2178,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 dprintln!("linuxd: slowest open in 30 s: {} ms, {open_path} ({open_r})", open_us / 1000);
             }
             let (images, image_pages) = vfs::image_cache();
-            dprintln!("linuxd: program images: {images} cached, {} MiB", image_pages / 256);
+            let (stored, stored_pages) = bytes::stored_kept();
+            dprintln!("linuxd: program images: {images} cached, {} MiB; files of stored root file systems held: {stored}, {} MiB", image_pages / 256, stored_pages / 256);
             // What the programs hold, each frame counted once (a task busy right now is
             // left out and said so).
             {

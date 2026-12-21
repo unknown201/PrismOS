@@ -372,8 +372,10 @@ def sites(backend):
     """`python tools/build_nginx.py sites [ADDRESS]`: the two guests' sites behind the
     native nginx, for the trial (tools/trial_real_apps.py --native-nginx). Each is the
     guest's own site file with its root folder set to the archive's /app/www, and for
-    bricktag the game server's address (another workload: the Linux binary, real-bricktag)
-    in place of 127.0.0.1. Workloads site-lostintime and site-bricktag; their archives
+    bricktag the address of the workload with the game server (the Linux binary,
+    real-bricktag) in place of 127.0.0.1:9090. The server listens on its own loopback
+    only, so it is reached through that workload's port 80, where the Linux-layer nginx
+    passes /ws, /api/status and /healthz on to it. Workloads site-lostintime and site-bricktag; their archives
     hold the guests' files and stay under out/."""
     real = Path(os.environ.get('APP_COMPAT_INPUTS', ROOT.parent / 'app-compat-inputs')) / 'real'
     release = next((real / 'bricktag/opt/bricktag/releases').iterdir())
@@ -385,7 +387,7 @@ def sites(backend):
         text, changed = [], 0
         for line in site.read_text(encoding='utf-8').splitlines():
             new = re.sub(r'^(\s*root\s+)/[^;]*;', r'\1/app/www;', line)
-            if address: new = new.replace('http://127.0.0.1:9090', f'http://{address}:9090')
+            if address: new = new.replace('http://127.0.0.1:9090', f'http://{address}:80')
             changed += new != line
             text.append(new)
         files = conf_files()
