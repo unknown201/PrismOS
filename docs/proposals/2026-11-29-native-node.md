@@ -1227,6 +1227,10 @@ repository.
 | Node.js 26.3.0 headers (bun's pin) | https://nodejs.org/dist/v26.3.0/node-v26.3.0-headers.tar.gz | 9,957,179 bytes | fca113c5d5add8bfb1aa31129a24acb8d49aa69ab3c22a2cc569aec88960526d | the release's `SHASUMS256.txt.asc`, signature good: Antoine du Hamel, key 5BE8 A3F6 C8A5 C01D 106C 0AD8 20B1 A390 B168 D356 (one of Node's listed release keys, held from the Node download) |
 | CPython 3.15.3 (the latest stable on 2026-12-19) | https://www.python.org/ftp/python/3.15.3/Python-3.15.3.tar.xz | 26,246,652 bytes | 56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8 | the SHA-256 python.org publishes for the file (its downloads API, `sha256_sum`). The Sigstore bundle beside it was not checked: no Sigstore tool on the PC |
 | The 133 crates of bun's `Cargo.lock` (fetched 2026-12-19) | crates.io (https://index.crates.io and its download host), by `cargo fetch --locked --target x86_64-unknown-linux-musl` with the pinned nightly's cargo, into `out\dl\bun-crates\cargo-home` | 12,689,270 bytes of `.crate` files (97 MiB with the index and the unpacked sources) | per crate, in bun's `Cargo.lock` | cargo checks each `.crate` against the SHA-256 its lock file entry gives before unpacking; `--locked` refuses any change to the lock file |
+| WinFlexBison 2.5.26 (bison 3.8.2, flex 2.6.4; fetched 2026-12-20) | https://github.com/lexxmark/winflexbison/releases/download/v2.5.26/win_flex_bison-2.5.26.zip | 1,146,331 bytes | d6b348e63ef2a1101298ace92f70db4ce917af9ac85afd4e822bea9aa7f9e18a | the SHA-256 digest GitHub lists for the release file (its releases API, tag v2.5.26); the project publishes no signature or checksum file of its own. Unpacked to `out\tools\winflexbison`; `win_bison.exe` and `win_flex.exe` run only inside PostgreSQL's build |
+| Alpine 3.23 `libstdc++-dev` 15.2.0-r2, x86_64 (fetched 2026-12-20) | https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/libstdc++-dev-15.2.0-r2.apk | 4,144,993 bytes | dee79044d2efdc6229896971fc86fd481c554eb0c3cd3ad337bf3d6356c08b49 | Alpine's signature: the branch's `APKINDEX.tar.gz` (523,686 bytes, SHA-256 24fae273…6ce9b8 as fetched) verifies with openssl against Alpine's key `alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub` (from https://alpinelinux.org/keys/, SHA-256 207e4696…df733f, the same file name the index's signature names), the index's checksum for the package matches the package's control part, and the control part's `datahash` matches its data part (`out/bun-work/apkverify.py`) |
+| Alpine 3.23 `libstdc++` 15.2.0-r2, x86_64 (fetched 2026-12-20) | https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/libstdc++-15.2.0-r2.apk | 961,296 bytes | d4be2967a06d78b499f5e136323f4ebe51ad367b381933b3369539499c4f5752 | as the row above |
+| Oven's ninja `bun-ninja-5ecd8831` for Windows x64, second copy (2026-12-20) | https://github.com/oven-sh/ninja/releases/download/bun-ninja-5ecd8831/bun-ninja-windows-x64.zip, fetched by bun's configure into `out\bun-work\cache` (`--cacheDir`) | `ninja.exe` 626,176 bytes | `ninja.exe`: 0f1b496c8fb9d2c99ba3ebb2de58ead49786f3e585c190e512a6fedaac5320f3 (the copy of 2026-12-19 in the user profile has the same) | bun's `scripts/build/ninja-release.ts` checks the archive against the SHA-256 pinned in bun's source before unpacking |
 
 Where bun's source stands: its release commit carries an SSH signature whose key is not
 among the keys its author publishes on GitHub, and the release's signed checksums cover
@@ -4480,6 +4484,141 @@ were added afterwards and are checked by `run c-held-check`: `waitid` (a child t
 ended; no WNOWAIT, no pidfd), `truncate`, `fchdir`, `times` (the process's own time;
 its children's read 0), `linkat`, `faccessat2` (AT_EACCESS; not the link itself).
 The suite was not run again after them.
+
+## PostgreSQL 19.0, natively (2026-12-20, branch `native-apps`)
+
+No kernel change: the kernel table is as it was. Nothing goes through linuxd. procd's
+link gained two meanings of existing requests (below). Source row and WinFlexBison's row
+are in the table of fetched sources.
+
+### How it is built
+
+PostgreSQL's own build is `configure` and `make` (or meson); none of them runs on the
+build PC. `tools/build_postgres.py` does their work with the SDK's compiler, as
+`tools/build_python.py` does for CPython:
+
+- **`pg_config.h`**: 252 settings, 118 defined, 64 of them by compile and link probes;
+  the rest are fixed answers with their reasons (`FIXED` in the script).
+- **Object lists** are read out of the Makefiles (`OBJS`, `SUBDIRS`, their `ifeq`
+  blocks). Nothing of a Makefile is executed. 1,105 objects.
+- **Generated sources** are made as the Makefiles make them: PostgreSQL's own Perl
+  scripts (the perl of Git for Windows, already on the PC) and bison and flex
+  (WinFlexBison, which runs only here).
+- **Loadable modules.** A PrismOS program is static. What a default installation loads
+  at run time (`plpgsql`, `dict_snowball` and the 24 encoding conversions) is linked into
+  `postgres`; the loader (`dfmgr.c`) is compiled with `dlopen`, `dlsym`, `dlclose` and
+  `dlerror` named to four functions of a generated table (`prism_modules.c`, made from
+  `nm`'s list of each module's symbols) that answers for those modules and refuses any
+  other. The `.so` files in `/app/lib/postgresql` are empty place holders, because the
+  loader looks at a file before it opens it. No other extension can be loaded.
+- **Programs**: `postgres` (31 MiB, not stripped), `initdb`, `pg_ctl`, `psql`,
+  `pgbench`, each also as `bin-NAME` (what a shell or another of them starts, with its
+  caller's rights), and `postgres-app.tar` (share and lib, at `/app`).
+- **Built without** SSL, ICU, zlib, lz4, zstd, libxml, readline, NLS and io_uring.
+  Semaphores are unnamed POSIX ones in the shared area; the interlock segment is System V;
+  the wait set is epoll with the self-pipe (no `signalfd`).
+
+Two edits of PostgreSQL's source, as copies under `out/postgres-work/gen` (`PATCHES` in
+the script, each with its reason):
+
+- `miscinit.c`: the data folder's mode is not asked for, as on Windows. The store keeps
+  no mode for a folder (every folder reads 0755); who may open it is decided by the
+  principal it belongs to, and no other principal reaches a service's home.
+- `pqcomm.c`: no `chmod` of the Unix socket's name. A name is not a file here; it is
+  known among the linked processes of one principal and to no one else.
+
+Where the folder mode question (with Josh) is answered with a stored mode, the first
+edit goes.
+
+### What PostgreSQL needed that was not there
+
+Added to the C library and procd in this work, each with a step in `c-fork-check`
+where one is named:
+
+| What | Why PostgreSQL needs it | Done |
+|---|---|---|
+| Execute permission of `/bin/NAME` | `initdb` and `pg_ctl` look for `postgres` beside themselves and check `access(X_OK)` and the mode; a program in the store is a file of mode 0644 | `access` and `stat` give the execute bits to `/bin/NAME` when a program of that name can be started (`fs.rs`) |
+| `/etc/passwd`, `/etc/group` | `getpwuid` for the user's name and home | made up, one line each (`user`, uid and gid 1000, the service's home, `/bin/sh`), beside `resolv.conf` and `hosts` |
+| `mkdir -p` to a folder in the home | `initdb` makes every folder of the path; the ones above the home are not the service's to make | `mkdir` of a folder above the home answers EEXIST, and `stat` shows it as a folder (0555) |
+| A forked child's epoll instance | The postmaster's children inherit its wait set. Each child's copy was registered at netd for every inherited socket at once, so a child that never waited on it took its turn among the listener's watchers: the postmaster was told of a connection up to 1.9 s late | The copy is registered when the child first uses the instance (`net.rs` `settle`). Step: "a listener in an epoll instance, with four forked children that closed their copies…" (longest wait 1,919 ms before, 5 to 23 ms after) |
+| A named listener's readiness is exact | The postmaster calls a blocking `accept` for each report of its wait set. A named listener was reported ready from one accepted connection until an `accept` found nothing (a hint, right for servers that accept until EAGAIN), so the postmaster sat in `accept` and saw nothing else, a TCP connection included | `Listener::pending` asks procd whether a connection waits (`link::UNIX_ACCEPT` with a second word of 1: asked only, nothing taken). Step: "a named listener in an epoll instance is reported once for each connection and not again after the accept" |
+| `shm_nattch` is exact | A starting postmaster reads from the interlock segment's attach count whether processes of a killed one still live, and refuses to start if they seem to. The count was kept in the segment's first page by `shmat` and `shmdt` alone, so a process that was killed while attached stayed counted | procd counts attachments by process (`link::SEG_TAKE` with a second word: 1 attaches, 2 detaches; the reply's second word is the count); a forked child is counted as its parent, and a process's count goes when it ends or becomes another program. Step: "System V: shm_nattch counts this process, a forked child, the child killed, a second attachment and none" |
+
+Left out by the configuration, where PostgreSQL has another way: `preadv` and `pwritev`
+(its own loop over `pread` and `pwrite`), `posix_fadvise`, `sync_file_range`, `syncfs`,
+`ppoll`, `signalfd` (the self-pipe), `prctl`, `personality`, `setproctitle`.
+
+Seen at run time and not done:
+
+- `mremap` (call 25) answers ENOSYS, said once on the console for each process that asks.
+  musl's `realloc` then allocates and copies. Not added.
+- No time zone data: `zic` is not built or run, so only UTC and offsets work (the log
+  says so once at start).
+- `initdb` runs the command `locale -a`, which is not there: a warning, and the cluster
+  is made with the locale it was given (C).
+- busybox's `sh` keeps its script on descriptor 10, which a forked child cannot be
+  handed: the C library says so at each fork of the shell. Harmless (the child does not
+  read the script), noisy.
+- `munmap` of memory that `shmat` gave is not taken off procd's count (`shmdt` is).
+- A System V segment whose key was removed stays until the workload's tree ends, as
+  before: one page and its head for each start after a kill.
+
+Not tried: parallel query (dynamic shared memory), replication, `pg_dump` and the other
+client programs, extensions, more than one database cluster in a workload, a data folder
+larger than the check's.
+
+### What `fsync` on the store guarantees (read in the code, not tested by a power cut)
+
+- `fsync` and `fdatasync` of a file are one request to the store (`store::FSYNC`,
+  `Pool::fsync` in `crates/prism-casfs/src/pool.rs`), which is `Pool::durable`: everything
+  written to the pool so far, by anyone, is on the device when it answers: this file's
+  bytes, its name, and every other change before it (other files, renames, removals).
+  It goes through the intent log when what is pending fits (4 MiB), which writes the
+  log's blocks and flushes the device (`IntentLog::persist` ends in `dev.flush()`), and
+  otherwise through a commit (tree pages, bitmap, then the other superblock, so a crash
+  leaves the previous generation whole).
+- So an `fsync` here is at least what PostgreSQL asks of one, and more: it cannot be
+  cheaper than a flush of the whole pool's pending changes.
+- `fsync` of a folder answers 0 without a request. A new name or a rename is durable
+  with the next `fsync` of any file (PostgreSQL's `durable_rename` does one on the file
+  right after the rename), a replace of an existing name at once (the store's own rule),
+  and anything else at the next commit: 250 ms after the last change, or 5 s at most. A
+  removal followed only by the folder's `fsync` (`durable_unlink`) can therefore come
+  back after a power cut inside that time.
+- Closing a written file is a durability point too (`Pool::close`).
+- `O_DSYNC` and `wal_sync_method = open_datasync` were not looked at; the default on this
+  build is `fdatasync`.
+- What was run: `kill -9` of the postmaster and of a backend (the process dies, the
+  store does not). What was not run: stopping QEMU hard between a commit and a restart.
+  That is the test that would show the guarantee, and it is the next thing to add.
+
+### Results (each run once in QEMU, ports 5900, WHPX)
+
+| Check | Result |
+|---|---|
+| `run pg-check` (`ports/postgres/check/pg-check.sh`, one boot) | `pg-check: OK`: initdb; start; `psql` over the Unix socket (`PostgreSQL 19.0 on x86_64-prismos`) and over TCP 127.0.0.1:5432; a table of 1,000 rows, plpgsql, text search with the snowball dictionary, a conversion to LATIN1; `pgbench -i -s 1` and `pgbench -c 4 -j 2 -T 10`: 5,052 transactions, none failed, 506 a second, 7.9 ms average (2 CPUs, WHPX, a debug build of the system); `kill -9` of a backend: the postmaster ends the others, recovers and answers again within the first second; `kill -9` of the postmaster: `pg_ctl start` again, automatic recovery, the row committed just before the kill is there; `pg_ctl stop -m fast` |
+| `run c-fork-check` with the three new steps | fork OK |
+| `cargo test -p xtask --no-fail-fast` | all pass |
+| `tools/regress_native.sh` | every part rc=0 |
+| `tools/regress_linux.sh` | 11 of 13 parts pass; `stress` and `node-bun` fail as before |
+
+pgbench's rate is a number from one short run on a debug build, for the order of
+magnitude only; nothing was compared against it.
+
+## bun's native build: where it stands (2026-12-20)
+
+- bun's own configure (`scripts/build.ts --configure-only`, profile release, os linux,
+  abi musl, cache and build folders inside the worktree) passes: 23 dependencies, 228
+  generated sources, 1,192 objects. Nothing is compiled yet.
+- nasm is not fetched: nasm.us publishes no hash or signature for its releases, so the
+  download rule cannot be met. The one user is libjpeg-turbo's SIMD; the scratch copy of
+  bun's build description leaves that out when there is no nasm (plain C is used).
+- The generate step needs `bun install` of 155 npm packages named in bun's three lock
+  files (43, 1 and 111; registry.npmjs.org, each with a SHA-512 in the lock file,
+  `esbuild.exe` among them). Not approved yet, asked; nothing was installed.
+- The configure picked the PC's installed bun 1.3.3 for those rules; before any build it
+  has to be pointed at the approved bun 1.4.5 under `out\dl`.
+- Alpine's libstdc++ packages are fetched and verified, not unpacked.
 
 ## Where the work stands (2026-11-30, third session)
 

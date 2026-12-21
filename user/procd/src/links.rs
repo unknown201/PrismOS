@@ -230,6 +230,10 @@ struct Segment {
     /// A semaphore set (`link::SEG_SEM`): where its page is mapped here, for as long
     /// as the segment lives (0: not a set).
     set: u64,
+    /// The processes that have it attached (`link::SEG_TAKE` with 1), once for each
+    /// time: `shmctl(IPC_STAT)`'s `shm_nattch`, which tells a starting PostgreSQL
+    /// whether processes of a killed one still live.
+    attached: Vec<u64>,
 }
 
 struct Links {
@@ -317,6 +321,10 @@ impl Links {
     /// in its group and session, and its tree's first process if `old` was.
     fn take_place(&mut self, old: u64, new: u64) {
         self.sem_undo(old, Some(new));
+        // (What `old` had attached went with its memory.)
+        for s in self.segments.iter_mut() {
+            s.attached.retain(|p| *p != old);
+        }
         let Some(o) = self.procs.iter_mut().find(|p| p.pid == old) else { return };
         let first = o.root == 0;
         let (parent, shown, pgid, sid, detached, signals) = (o.parent, o.id(), o.pgid, o.sid, o.detached, core::mem::take(&mut o.signals));
@@ -581,6 +589,9 @@ pub fn gone(pid: u64, net: bool) {
     let Some(at) = l.procs.iter().position(|p| p.pid == pid) else { return };
     l.procs[at].running = false;
     l.sem_undo(pid, None);
+    for s in l.segments.iter_mut() {
+        s.attached.retain(|p| *p != pid);
+    }
     let _ = cap::delete(core::mem::take(&mut l.procs[at].ntf));
     let parent = l.procs[at].parent;
     // A tree ends with its first process: whatever it started, and what those started, is
@@ -905,7 +916,15 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         let pipes: Vec<(u64, u64)> = (0..n).map(|i| msg.word(1 + i)).map(|w| (w & 0xffff_ffff, w >> 32)).collect();
                         let mem = Fork { snap: *snap, arena: rest.first().copied(), entry: msg.word(1 + n), stack: msg.word(2 + n), arg: msg.word(3 + n) };
                         match fork(caller, pipes, *block, Some(*console), mem) {
-                            Ok(pid) => ipc::Message::new(0).word(pid),
+                            Ok(pid) => {
+                                // The child has what its parent had attached. (Before
+                                // the reply, and before any request of the child's.)
+                                for s in LINKS.lock().segments.iter_mut() {
+                                    let n = s.attached.iter().filter(|p| **p == caller).count();
+                                    s.attached.extend(core::iter::repeat_n(pid, n));
+                                }
+                                ipc::Message::new(0).word(pid)
+                            }
                             Err((errno, why)) => {
                                 dprintln!("procd: {caller} could not fork: {why}");
                                 error(errno)
@@ -935,7 +954,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                             // (Mapped once, here: a plain shared page of a workload is never
                             // mapped in procd.)
                             let set = if flags & link::SEG_SEM != 0 && pages == 1 { mem::map_anywhere(kept, Rights::RW, 0, 1).unwrap_or(0) } else { 0 };
-                            l.segments.push(Segment { id, tree, key, cap: kept, pages, set });
+                            l.segments.push(Segment { id, tree, key, cap: kept, pages, set, attached: Vec::new() });
                             ipc::Message::new(0).word(id).word(pages).word(1)
                         }
                         Err(_) => error(ENOMEM),
@@ -944,14 +963,27 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 }
             }
             link::SEG_TAKE => {
-                let l = LINKS.lock();
+                let mut l = LINKS.lock();
                 let tree = l.tree_of(caller);
-                match l.segments.iter().find(|s| tree != 0 && s.tree == tree && s.id == words[0]).map(|s| (s.pages, cap::copy(0, s.cap, 0, Rights::ALL))) {
-                    Some((pages, Ok(copy))) => {
-                        minted = Some(copy);
-                        ipc::Message::new(0).word(pages).cap(copy)
+                let how = if given >= 2 { words[1] } else { 0 };
+                match l.segments.iter_mut().find(|s| tree != 0 && s.tree == tree && s.id == words[0]) {
+                    // The caller detached it.
+                    Some(s) if how == 2 => {
+                        if let Some(at) = s.attached.iter().position(|p| *p == caller) {
+                            s.attached.swap_remove(at);
+                        }
+                        ipc::Message::new(0).word(s.pages).word(s.attached.len() as u64)
                     }
-                    Some(_) => error(ENOMEM),
+                    Some(s) => match cap::copy(0, s.cap, 0, Rights::ALL) {
+                        Ok(copy) => {
+                            if how == 1 {
+                                s.attached.push(caller);
+                            }
+                            minted = Some(copy);
+                            ipc::Message::new(0).word(s.pages).word(s.attached.len() as u64).cap(copy)
+                        }
+                        Err(_) => error(ENOMEM),
+                    },
                     None => error(EINVAL),
                 }
             }
@@ -1377,6 +1409,15 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         }
                         ipc::Message::new(0)
                     }
+                }
+            }
+            // (A second word of 1: only asked. 0 if a connection waits, and it stays.)
+            link::UNIX_ACCEPT if given >= 2 && words[1] == 1 => {
+                let l = LINKS.lock();
+                match l.listeners.iter().find(|x| x.id == words[0] && x.holders.contains(&caller)) {
+                    Some(x) if !x.waiting.is_empty() => ipc::Message::new(0),
+                    Some(_) => ipc::Message::new(2),
+                    None => error(EINVAL),
                 }
             }
             link::UNIX_ACCEPT => {

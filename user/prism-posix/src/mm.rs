@@ -280,7 +280,9 @@ impl Map {
 
     /// Shared memory is unmapped here (`munmap`, `shmdt`); the others that have it keep it.
     pub(crate) fn detach(&mut self, start: u64) -> R {
-        let object = self.detach_keep(start)?;
+        // (`munmap` of what `shmat` gave is not taken off procd's count of attachments:
+        // `shmdt` is the call for it.)
+        let (object, _) = self.detach_keep(start)?;
         let _ = cap::delete(object);
         Ok(0)
     }
@@ -295,7 +297,7 @@ impl Map {
     }
 
     /// As `detach`, and the object is the caller's to delete.
-    pub(crate) fn detach_keep(&mut self, start: u64) -> Result<CapSlot, i64> {
+    pub(crate) fn detach_keep(&mut self, start: u64) -> Result<(CapSlot, u64), i64> {
         let seg = self.segs.remove(&start).ok_or(EINVAL)?;
         if self.regions.remove(&start).is_some_and(|(_, prot)| prot != 0) {
             let _ = mem::unmap_from(0, start, (seg.end - start) / PAGE);
@@ -306,7 +308,7 @@ impl Map {
             CROSS_COUNT.fetch_sub(1, Ordering::AcqRel);
         }
         self.cursor = self.cursor.min(start);
-        Ok(seg.object)
+        Ok((seg.object, seg.id))
     }
 
     fn object(&mut self) -> Result<CapSlot, i64> {

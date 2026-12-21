@@ -163,6 +163,10 @@ struct Inner {
     polling: bool,
     /// Where the next wait starts looking in `active`.
     cursor: i64,
+    /// In a forked child: what the parent's instance watched, not yet watched here
+    /// (descriptor, events, data, and what the descriptor was at the fork). Made items
+    /// by this process's first `epoll_ctl` or `epoll_wait` on the instance (`settle`).
+    inherited: Vec<(i64, u32, u64, Arc<Mutex<Desc>>)>,
 }
 
 pub struct Epoll {
@@ -906,6 +910,7 @@ impl Epoll {
                 set: None,
                 polling: false,
                 cursor: 0,
+                inherited: Vec::new(),
             }),
             turn: AtomicU32::new(0),
         }
@@ -964,6 +969,12 @@ pub(crate) fn again(old: &Sock) -> Option<Sock> {
 /// In a forked child: the instance `new` watches what its parent's instance `old`
 /// watched, of the descriptors the child has (`files`), with the same events and data.
 /// A copy from here on: the two do not see each other's `epoll_ctl`.
+///
+/// Not at once: when the child first uses the instance (`settle`). A child that never
+/// waits on it must not stand among the waiters of its parent's sockets: netd wakes one
+/// of a listener's watchers for a connection, and a server whose children close their
+/// copies and leave the accepting to it (PostgreSQL's postmaster) would wait for its
+/// turn, as would one whose children have not closed them yet.
 pub(crate) fn epoll_refill(new: &Arc<Mutex<Desc>>, old: &Arc<Mutex<Desc>>, files: &crate::fs::Files) {
     // SAFETY: `old` is a copy of the parent's memory that nothing else here uses; a lock
     // it shows held was held by a thread of the parent.
@@ -972,11 +983,30 @@ pub(crate) fn epoll_refill(new: &Arc<Mutex<Desc>>, old: &Arc<Mutex<Desc>>, files
     let (ep, was) = (ep.clone(), was.clone());
     // SAFETY: as above.
     unsafe { was.inner.force_unlock() };
-    let items: Vec<(i64, u32, u64)> = was.inner.lock().items.iter().map(|(fd, i)| (*fd, i.events, i.data)).collect();
+    // (The parent's own list of what it had not settled yet is the child's too.)
+    let mut items: Vec<(i64, u32, u64)> = was.inner.lock().items.iter().map(|(fd, i)| (*fd, i.events, i.data)).collect();
+    items.extend(was.inner.lock().inherited.iter().map(|(fd, events, data, _)| (*fd, *events, *data)));
+    let mut g = ep.inner.lock();
     for (fd, events, data) in items {
         let Ok(desc) = files.get(fd) else { continue };
-        if attach(&ep, fd, &desc, events, data).is_ok() {
-            desc.lock().epoll = Some(Arc::downgrade(&ep));
+        g.inherited.push((fd, events, data, desc));
+    }
+}
+
+/// The first use of an instance in a forked child: what it inherited becomes its items,
+/// for the descriptors that are still what they were at the fork.
+fn settle(ep: &Arc<Epoll>) {
+    let inherited = {
+        let mut g = ep.inner.lock();
+        if g.inherited.is_empty() {
+            return;
+        }
+        core::mem::take(&mut g.inherited)
+    };
+    for (fd, events, data, was) in inherited {
+        let Ok(desc) = with(|st| st.files.get(fd)) else { continue };
+        if Arc::ptr_eq(&desc, &was) && !ep.inner.lock().items.contains_key(&fd) && attach(ep, fd, &desc, events, data).is_ok() {
+            desc.lock().epoll = Some(Arc::downgrade(ep));
         }
     }
 }
@@ -1041,6 +1071,7 @@ fn rebind(desc: &Arc<Mutex<Desc>>) {
 }
 
 fn epoll_ctl(ep: &Arc<Epoll>, op: i64, fd: i64, event: i64) -> R {
+    settle(ep);
     let desc = with(|st| st.files.get(fd))?;
     let (events, data) = if op == 2 {
         (0, 0)
@@ -1217,6 +1248,7 @@ fn epoll_wait(ep: &Arc<Epoll>, out: i64, max: i64, timeout_ms: i64) -> R {
         return Err(EINVAL);
     }
     let max = max as usize;
+    settle(ep);
     let deadline = (timeout_ms > 0).then(|| sys::uptime_us() + timeout_ms as u64 * 1000);
     loop {
         let seen = ep.turn.load(Ordering::Acquire);

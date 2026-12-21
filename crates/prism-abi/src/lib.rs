@@ -815,6 +815,7 @@ pub mod link {
     /// The next connection of listener data[0]: reply data[0] = the pipe the caller
     /// reads from (the connecting side's writing pipe), data[1] = the one it writes to,
     /// cap[0] and cap[1] = their frames. Label 2: none waits.
+    /// With data[1] = 1 it is only asked: label 0 if one waits (it stays), 2 if none.
     pub const UNIX_ACCEPT: u64 = 18;
     /// The listener data[0] is closed: its name is free, connections nobody accepted end.
     pub const UNIX_CLOSE: u64 = 19;
@@ -891,7 +892,11 @@ pub mod link {
     /// there; the caller's is not kept). Refused with ENOENT (no such key and not
     /// `SEG_CREATE`), EEXIST, EINVAL, ENOSPC (`SEG_MAX` segments in the tree).
     pub const SEG_MAKE: u64 = 29;
-    /// data[0] = a segment's id. Reply: data[0] = its pages, the object.
+    /// data[0] = a segment's id. Reply: data[0] = its pages, data[1] = how many times
+    /// processes have it attached, the object. data[1] = 1: the caller attaches it
+    /// (`shmat`): counted for the caller until it says 2, ends or becomes another program,
+    /// and for a forked child of it as for itself. data[1] = 2: the caller detached it
+    /// once (`shmdt`); no object in the reply.
     pub const SEG_TAKE: u64 = 30;
     /// data[0] = a segment's id: its key is free again (`IPC_RMID`). Processes that have
     /// it keep it, and a forked child of one still gets it.

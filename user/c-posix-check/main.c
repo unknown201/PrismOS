@@ -89,6 +89,9 @@ static void *fork_thread(void *arg)
 static volatile sig_atomic_t fork_got;
 static void fork_usr(int sig) { fork_got = sig; }
 
+static long ms_now(void);
+static int finish(pid_t pid);
+
 static void forks(void)
 {
 	/* Memory: the child has the parent's as it was, and each side's writes are its own. */
@@ -206,6 +209,107 @@ static void forks(void)
 	close(l);
 	step("a server forks two workers that accept on its listening socket and count in shared memory", listening && bad == 0 && served[0] == 4 && served[1] == 4 && ended == 2 && count != MAP_FAILED && *count == 8, "listening %d, served %d and %d, %d failed, %d workers ended well, shared count %d", listening, served[0], served[1], bad, ended, count != MAP_FAILED ? *count : -1);
 
+	/* A server that keeps its listening socket to itself (PostgreSQL's postmaster): the
+	 * listener is in an epoll instance before the children are forked; each child closes
+	 * its copies of both and stays. The parent alone must be told of every connection. */
+	{
+		int pl = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in pa = { .sin_family = AF_INET, .sin_port = htons(PORT + 21) };
+		pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		int on = bind(pl, (struct sockaddr *)&pa, sizeof pa) == 0 && listen(pl, 16) == 0;
+		int ep = epoll_create1(EPOLL_CLOEXEC);
+		struct epoll_event ev = { .events = EPOLLIN, .data.fd = pl };
+		on = on && ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, pl, &ev) == 0;
+		int stay[2] = { -1, -1 };
+		on = on && pipe(stay) == 0;
+		pid_t kids[4] = {0};
+		for (int i = 0; on && i < 4; i++) {
+			kids[i] = fork();
+			if (kids[i] == 0) {
+				char b;
+				close(ep);
+				close(pl);
+				close(stay[1]);
+				read(stay[0], &b, 1);	/* until the parent is done */
+				_exit(0);
+			}
+		}
+		int told = 0, longest = 0;
+		for (int n = 0; on && n < 6; n++) {
+			if (n == 3) {
+				/* From the fourth on, as the postmaster does it: a new instance, made
+				 * after the children closed their copies of the listener. */
+				usleep(50000);
+				close(ep);
+				ep = epoll_create1(EPOLL_CLOEXEC);
+				on = ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, pl, &ev) == 0;
+			}
+			pid_t c = fork();
+			if (c == 0) {
+				int s = socket(AF_INET, SOCK_STREAM, 0);
+				char b = 0;
+				_exit(connect(s, (struct sockaddr *)&pa, sizeof pa) == 0 && read(s, &b, 1) == 1 && b == 'P' ? 0 : 1);
+			}
+			long t0 = ms_now();
+			struct epoll_event got;
+			int k = epoll_wait(ep, &got, 1, 5000);
+			int took = (int)(ms_now() - t0);
+			if (took > longest) longest = took;
+			int a = k == 1 ? accept(pl, NULL, NULL) : -1;
+			if (a >= 0) {
+				write(a, "P", 1);
+				close(a);
+			} else {
+				kill(c, SIGKILL);
+			}
+			told += a >= 0 && finish(c) == 0;
+			if (a < 0) waitpid(c, NULL, 0);
+		}
+		close(stay[1]);
+		for (int i = 0; i < 4; i++)
+			if (kids[i] > 0) waitpid(kids[i], NULL, 0);
+		close(stay[0]);
+		close(ep);
+		close(pl);
+		step("a listener in an epoll instance, with four forked children that closed their copies: the parent is told of each of six connections, the last three in an instance made after the children closed theirs", on && told == 6 && longest < 900, "listening %d, told %d of 6, longest wait %d ms", on, told, longest);
+	}
+
+	/* Level-triggered and exact, for a named listener too: after the one waiting
+	 * connection is accepted the instance reports nothing, so a server that calls a
+	 * blocking accept for each report (PostgreSQL's postmaster) is not left sitting in
+	 * one. Twice, the second with a forked child holding its copy meanwhile. */
+	{
+		struct sockaddr_un sa = { .sun_family = AF_UNIX, .sun_path = "/tmp/c-fork-exact.sock" };
+		int ul = socket(AF_UNIX, SOCK_STREAM, 0);
+		int on = ul >= 0 && bind(ul, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(ul, 8) == 0;
+		int ep = epoll_create1(0);
+		struct epoll_event ev = { .events = EPOLLIN, .data.fd = ul }, got;
+		on = on && epoll_ctl(ep, EPOLL_CTL_ADD, ul, &ev) == 0;
+		int before = on ? epoll_wait(ep, &got, 1, 0) : -1, told = 0, after = 0, taken = 0;
+		for (int n = 0; on && n < 2; n++) {
+			pid_t c = fork();
+			if (c == 0) {
+				close(ep);
+				close(ul);
+				int s = socket(AF_UNIX, SOCK_STREAM, 0);
+				char b;
+				if (connect(s, (struct sockaddr *)&sa, sizeof sa) != 0) _exit(1);
+				(void)!read(s, &b, 1);
+				_exit(0);
+			}
+			if (epoll_wait(ep, &got, 1, 3000) == 1 && got.data.fd == ul) told++;
+			int s = accept(ul, NULL, NULL);
+			taken += s >= 0;
+			after += epoll_wait(ep, &got, 1, 100);
+			if (s >= 0) close(s);
+			waitpid(c, NULL, 0);
+			after += epoll_wait(ep, &got, 1, 0);
+		}
+		close(ep);
+		close(ul);
+		step("a named listener in an epoll instance is reported once for each connection and not again after the accept", on && before == 0 && told == 2 && taken == 2 && after == 0, "listening %d, before %d, told %d of 2, accepted %d, reports after the accepts %d", on, before, told, taken, after);
+	}
+
 	/* A killed parent: twenty children each hold one end of a socket pair and one of a
 	 * pipe whose other ends only the parent has. When the parent is killed outright
 	 * every child must read end-of-file on both at once, and a write to the parent
@@ -306,6 +410,33 @@ static void forks(void)
 	struct shmid_ds ds;
 	int stat = shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_segsz == 8192;
 	long total = sv != (void *)-1 ? sv[0] : -1;
+	/* shm_nattch is exact: this process's one attachment; one more in a forked child
+	 * (which did nothing to get it); one again when that child was killed outright;
+	 * none after shmdt. PostgreSQL reads from it at its start whether processes of a
+	 * killed postmaster still live, and refuses to start if they seem to. */
+	{
+		int one = stat && ds.shm_nattch == 1, hold[2], two = 0, back = 0, none = 0;
+		char b;
+		if (pipe(hold)) hold[0] = hold[1] = -1;
+		pid_t k = fork();
+		if (k == 0) {
+			(void)!write(hold[1], "k", 1);
+			pause();
+			_exit(0);
+		}
+		if (k > 0 && read(hold[0], &b, 1) == 1) two = shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2;
+		if (k > 0) {
+			kill(k, SIGKILL);
+			waitpid(k, NULL, 0);
+		}
+		back = shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1;
+		close(hold[0]);
+		close(hold[1]);
+		long *more = shmat(shm, NULL, 0);
+		int twice = more != (void *)-1 && shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2 && shmdt(more) == 0;
+		none = shmdt(sv) == 0 && shmctl(shm, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0;
+		step("System V: shm_nattch counts this process, a forked child, the child killed, a second attachment and none", one && two && back && twice && none, "one %d, with a forked child %d, after its kill %d, attached twice %d, after shmdt %d", one, two, back, twice, none);
+	}
 	int gone = shmctl(shm, IPC_RMID, NULL) == 0 && shmget(0x5eed, 0, 0) == -1 && errno == ENOENT && semctl(sem, 0, IPC_RMID) == 0;
 	step("System V: a segment and a semaphore by key, shared with a forked child; 4000 increments under the semaphore; removed", shm >= 0 && again == -1 && eexist == EEXIST && sem >= 0 && empty && set1 && swaited && total == 4000 && stat && gone, "shmget %d, semget %d, child status %#x, total %ld, stat %d, removed %d", shm, sem, sst, total, stat, gone);
 

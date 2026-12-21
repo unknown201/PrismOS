@@ -134,9 +134,28 @@ impl Listener {
         Ok(0)
     }
 
-    /// Might `accept` find a connection?
+    /// Would `accept` find a connection now? Exact, as far as one process can know of a
+    /// listener that others accept from too: a program may call a blocking `accept` for
+    /// each report of `poll` or epoll (PostgreSQL's postmaster does), and a report with
+    /// nothing behind it would leave it there. So a hint is checked with procd (one call,
+    /// `link::UNIX_ACCEPT` with a second word of 1: only asked, nothing taken), and is
+    /// gone when procd has nothing.
     pub fn pending(&self) -> bool {
-        !self.queue.lock().is_empty() || self.hint.load(Ordering::Acquire)
+        if !self.queue.lock().is_empty() {
+            return true;
+        }
+        let Some(id) = self.id else { return false };
+        if !self.hint.load(Ordering::Acquire) {
+            return false;
+        }
+        // Cleared before asking, as `accept` does: a connection that arrives after the
+        // answer sets it again.
+        self.hint.store(false, Ordering::Release);
+        let waits = proc::ask(ipc::Message::new(link::UNIX_ACCEPT).word(id).word(1)).is_ok_and(|r| r.label() == 0);
+        if waits {
+            self.hint.store(true, Ordering::Release);
+        }
+        waits
     }
 
     /// The next connection; `limit_us`: how long a blocking call waits (0: for ever).

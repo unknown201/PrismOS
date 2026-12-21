@@ -376,7 +376,20 @@ fn in_a_folder(path: &str) -> Result<(), i64> {
 fn mkdir(path: &str) -> R {
     let path = real(path, false)?;
     in_a_folder(&path)?;
-    store().mkdir(&path).map(|_| 0).map_err(errno)
+    match store().mkdir(&path) {
+        Ok(_) => Ok(0),
+        // (`mkdir -p` and its kin walk down from the root.)
+        Err(_) if above_home(&path) => Err(crate::EEXIST),
+        Err(e) => Err(errno(e)),
+    }
+}
+
+/// Is `path` a folder above the service's home? A service's principal may see its home
+/// (`/var/NAME`) and nothing of the folders above it. They are there all the same, as
+/// folders that can be entered and not changed: a program that makes its folders from
+/// the root down (`mkdir -p`, PostgreSQL's `initdb`) finds each of them.
+fn above_home(path: &str) -> bool {
+    service_tmp().is_some_and(|h| h.len() > path.len() && h.starts_with(path) && h.as_bytes()[path.len()] == b'/')
 }
 
 /// `path` (absolute, normalised) with the links in it followed: those among its folders
@@ -711,10 +724,16 @@ impl Files {
                         Kind::Lib { id, at, len, pos: 0, frame }
                     }
                     // What a C library's resolver reads, when the store holds (or shows) no such
-                    // files: the DNS server the program's network was told, and localhost.
-                    Err(_) if !writing && matches!(path, "/etc/resolv.conf" | "/etc/hosts") => {
+                    // files: the DNS server the program's network was told, and localhost. And
+                    // what `getpwuid` and `getgrgid` read: the one user and group every program
+                    // is (ids 1000), named `user`, at home in the service's home folder.
+                    Err(_) if !writing && matches!(path, "/etc/resolv.conf" | "/etc/hosts" | "/etc/passwd" | "/etc/group") => {
                         let data = if path == "/etc/hosts" {
                             Vec::from(&b"127.0.0.1 localhost\n"[..])
+                        } else if path == "/etc/passwd" {
+                            alloc::format!("user:x:1000:1000::{}:/bin/sh\n", service_tmp().unwrap_or("/")).into_bytes()
+                        } else if path == "/etc/group" {
+                            Vec::from(&b"user:x:1000:\n"[..])
                         } else {
                             let server = crate::net::dns_server().ok_or(ENOENT)?.to_be_bytes();
                             alloc::format!("nameserver {}.{}.{}.{}\n", server[0], server[1], server[2], server[3]).into_bytes()
@@ -1176,12 +1195,14 @@ fn access(path: &str, want: i64) -> R {
     let mode = match resolve(path) {
         Ok(r) => match r.entry {
             Entry::Folder(_) => 0o755,
+            // (A principal that sees the node's own files sees a program's file here.)
+            Entry::Node(_) if program_at(path).is_some_and(crate::proc::program_exists) => 0o755,
             Entry::Node(_) if r.mode != 0 => r.mode & 0o777,
             Entry::Node(_) => 0o644,
         },
         Err(_) if library_length(path).is_some() => 0o555,
         Err(_) if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") => 0o620,
-        Err(_) if path == "/dev" => 0o555,
+        Err(_) if path == "/dev" || above_home(path) => 0o555,
         Err(_) if program_at(path).is_some_and(crate::proc::program_exists) => 0o555,
         Err(e) => return Err(errno(e)),
     };
@@ -1214,6 +1235,7 @@ fn stat_path(path: &str, at: i64, follow: bool) -> R {
             return match library_length(path) {
                 Some((id, len)) => put_stat(at, 0x4c49_4200_0000_0000 | id, S_IFREG | 0o555, len, 0),
                 None if path == "/dev" => put_stat(at, 2, S_IFDIR | 0o555, 0, 0),
+                None if above_home(path) => put_stat(at, 0x484f_4d45_0000_0000 | path.len() as u64, S_IFDIR | 0o555, 0, 0),
                 None => match program_at(path) {
                     // (The number: the name's bytes folded, under a prefix of its own.)
                     Some(name) if crate::proc::program_exists(name) => put_stat(at, 0x5052_4f47_0000_0000 | name.bytes().fold(5381u64, |h, b| (h * 33 + b as u64) & 0xffff_ffff), S_IFREG | 0o555, 0, 0),
@@ -1224,6 +1246,10 @@ fn stat_path(path: &str, at: i64, follow: bool) -> R {
     };
     match r.entry {
         Entry::Folder(id) => put_stat(at, id.max(1), S_IFDIR | 0o755, 0, r.modified),
+        // A program this one may start can be run, whatever the file's own mode says
+        // (a principal that sees the node's own files sees the program's file here; a
+        // shell and `access(X_OK)` must agree with what starting it will do).
+        Entry::Node(id) if program_at(path).is_some_and(crate::proc::program_exists) => put_stat(at, id, file_mode(&r) | 0o111, r.size, r.modified),
         Entry::Node(id) => put_stat(at, id, file_mode(&r), r.size, r.modified),
     }
 }

@@ -5,9 +5,10 @@
 //! a key names it within the tree only, so no other workload can reach it, whatever key
 //! it asks for. It goes when the tree's last process has ended (there is no segment that
 //! outlives its workload). `shmctl` knows `IPC_RMID` and `IPC_STAT`; the facts `IPC_STAT`
-//! gives are kept in the object's first page, which no attachment maps. (A process that
-//! ends with a segment attached, and a forked child that inherits one, are not counted
-//! in `shm_nattch`.)
+//! gives are kept in the object's first page, which no attachment maps; `shm_nattch` is
+//! procd's count (`link::SEG_TAKE`), which is exact for processes that fork and that end
+//! in any way: a starting PostgreSQL reads from it whether processes of a killed
+//! postmaster still live. (A segment whose key was removed stays until the tree ends.)
 //!
 //! A semaphore set is such a segment too, one page: a lock, a count of changes, and the
 //! values. `semop` does all of its operations or none, under the lock, and sleeps on the
@@ -97,8 +98,18 @@ fn perm(out: &mut [u8], mode: u32) {
 }
 
 fn take(id: i64) -> Result<(CapSlot, u64), i64> {
-    let r = ask(ipc::Message::new(link::SEG_TAKE).word(id as u64))?;
-    r.caps().first().map(|c| (*c, r.word(0))).ok_or(EINVAL)
+    take_as(id, 0).map(|(object, pages, _)| (object, pages))
+}
+
+/// The segment's object, its pages and how often it is attached. `how` 1: the caller
+/// attaches it and procd counts that (`detached` takes it back).
+fn take_as(id: i64, how: u64) -> Result<(CapSlot, u64, u64), i64> {
+    let r = ask(ipc::Message::new(link::SEG_TAKE).word(id as u64).word(how))?;
+    r.caps().first().map(|c| (*c, r.word(0), r.word(1))).ok_or(EINVAL)
+}
+
+fn detached(id: u64) {
+    let _ = ask(ipc::Message::new(link::SEG_TAKE).word(id).word(2));
 }
 
 pub fn shmget(key: i64, size: i64, flags: i64) -> R {
@@ -123,13 +134,15 @@ pub fn shmat(id: i64, addr: i64, flags: i64) -> R {
     if addr != 0 {
         return Err(EINVAL);
     }
-    let (object, pages) = take(id)?;
+    let (object, pages, _) = take_as(id, 1)?;
     if pages < 2 {
+        detached(id as u64);
         let _ = cap::delete(object);
         return Err(EINVAL);
     }
     let prot = if flags & SHM_RDONLY != 0 { PROT_READ } else { PROT_READ | PROT_WRITE };
     let at = with(|st| st.mm.attach(None, object, id as u64, 1, pages - 1, prot)).inspect_err(|_| {
+        detached(id as u64);
         let _ = cap::delete(object);
     })?;
     let _ = head(object, |h| {
@@ -141,7 +154,8 @@ pub fn shmat(id: i64, addr: i64, flags: i64) -> R {
 }
 
 pub fn shmdt(addr: i64) -> R {
-    let object = with(|st| st.mm.detach_keep(addr as u64))?;
+    let (object, id) = with(|st| st.mm.detach_keep(addr as u64))?;
+    detached(id);
     let _ = head(object, |h| {
         h.attachments = h.attachments.saturating_sub(1);
         h.last = crate::proc::pid() as u32;
@@ -155,14 +169,14 @@ pub fn shmctl(id: i64, cmd: i64, buf: i64) -> R {
     match cmd & 0xff {
         IPC_RMID => ask(ipc::Message::new(link::SEG_DROP).word(id as u64)).map(|_| 0),
         IPC_STAT => {
-            let (object, _) = take(id)?;
+            let (object, _, attached) = take_as(id, 0)?;
             // SAFETY: the C library's `struct shmid_ds` (112 bytes).
             let out = unsafe { bytes_mut(buf, 112) };
             let r = out.and_then(|out| {
                 head(object, |h| {
                     out.fill(0);
                     perm(out, h.mode);
-                    for (at, v) in [(48, h.bytes), (56, h.attached), (64, h.detached), (72, h.made), (80, h.maker as u64 | (h.last as u64) << 32), (88, h.attachments as u64)] {
+                    for (at, v) in [(48, h.bytes), (56, h.attached), (64, h.detached), (72, h.made), (80, h.maker as u64 | (h.last as u64) << 32), (88, attached)] {
                         out[at..at + 8].copy_from_slice(&v.to_le_bytes());
                     }
                 })
