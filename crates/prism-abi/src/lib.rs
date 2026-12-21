@@ -1126,6 +1126,7 @@ pub mod net {
     /// Request: data[0] = handle, data[1] = most bytes wanted (absent or 0: MAX_BYTES).
     /// Reply label 0: data[0] = state (0 open, 1 finished: no more data will arrive), bytes
     /// from data[1] (taken from the socket: ask for no more than you can keep).
+    /// data[2] != 0: a look only, the bytes stay in the socket (MSG_PEEK).
     pub const TCP_RECV: u64 = 12;
     /// Request: data[0] = handle; data[1] != 0: the caller took bytes its program never read
     /// (the connection is reset, as with unread bytes in netd's own buffer).

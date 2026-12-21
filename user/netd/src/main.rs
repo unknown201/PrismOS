@@ -2584,7 +2584,13 @@ fn serve(ep: CapSlot) -> ! {
                 // least half full (a wake-up per read cost the native libc's servers a
                 // signal, a thread on another CPU and its turn at the stack's lock, which
                 // the send that follows a request's read then waited for).
+                // data[2] != 0: a look only (MSG_PEEK); the bytes stay for the next receive.
+                let peek = msg.len() >= 3 && msg.word(2) != 0;
                 let got = with_conn_recv(my_net, h, |s| {
+                    if peek {
+                        let n = if s.can_recv() { s.peek_slice(&mut scratch[..want]).unwrap_or(0) } else { 0 };
+                        return ((n, n == 0 && peer_finished(s), false), 0);
+                    }
                     let update = s.recv_queue() * 2 >= s.recv_capacity();
                     let n = if s.can_recv() { s.recv_slice(&mut scratch[..want]).unwrap_or(0) } else { 0 };
                     ((n, n == 0 && peer_finished(s), update), n)

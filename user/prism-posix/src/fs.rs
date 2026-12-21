@@ -1306,7 +1306,7 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::PWRITE64 => f.write(a[0], bytes(a[1], a[2])?, Some(u64::try_from(a[3]).map_err(|_| EINVAL)?)),
             // `sendfile(out, in, offset, count)`: from a file into a file, copied here in
             // pieces (there is nothing in the store that would move the bytes itself). Into
-            // a socket or a pipe it is EINVAL, which tells the caller to read and write.
+            // a socket or a pipe: `send_file` in lib.rs, outside this layer's lock.
             nr::SENDFILE => {
                 if !matches!(f.get(a[0])?.lock().kind, Kind::File { .. } | Kind::Null) || !matches!(f.get(a[1])?.lock().kind, Kind::File { .. } | Kind::App { .. }) {
                     return Err(EINVAL);
