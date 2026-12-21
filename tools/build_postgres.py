@@ -640,6 +640,12 @@ def stage(modules):
                         'network = "dhcp"\n\n[[component]]\nname = "pg-check"\nbinary = "pg-check"\napp = "postgres-app.tar"\n'
                         f'{RIGHTS}', newline='\n')
     must('cargo', 'xtask', 'sdk-add', BIN / 'pg-check', manifest, what='sdk-add')
+    # The same program for the power-cut test (tools/test_power_cut.py): the script's `cut` stage.
+    (OUT / 'sdk-programs/pg-cut.manifest.toml').write_text(
+        '# `run pg-cut`: rows committed one by one until QEMU is killed; then what recovery finds (pg-check.sh, stage cut).\n'
+        '[program]\nname = "pg-cut"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "2048M"\n'
+        'network = "dhcp"\n\n[[component]]\nname = "pg-cut"\nbinary = "pg-check"\nargs = "cut"\napp = "postgres-app.tar"\n'
+        f'{RIGHTS}', newline='\n')
     print(f'build_postgres: staged postgres, initdb, pg_ctl, psql, pgbench and postgres-app.tar ({len(files)} files)')
 
 

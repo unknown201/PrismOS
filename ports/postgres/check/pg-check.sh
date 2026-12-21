@@ -12,6 +12,30 @@ fail() { echo "pg-check: FAIL $*"; [ -f $LOG ] && tail -n 30 $LOG; exit 1; }
 ok() { echo "pg-check: $* OK"; }
 sql() { psql -h /tmp -X -A -t -c "$1"; }
 
+# `run pg-check cut` (tools/test_power_cut.py): rows are committed one by one and each is
+# said when its commit has returned; QEMU is killed at some moment; the next start of
+# this stage finds the cluster, lets PostgreSQL recover, and says what is there.
+if [ "$stage" = cut ]; then
+	if [ -f $H/cut-started ]; then
+		pg_ctl -D $PGDATA -l $LOG -w -t 120 start || fail "start after the cut"
+		echo "pg-cut: have max $(sql "select coalesce(max(id), 0) from cut") count $(sql "select count(*) from cut") recoveries $(grep -c "automatic recovery in progress" $LOG)"
+		pg_ctl -D $PGDATA -w -t 60 -m fast stop >/dev/null
+		echo "pg-cut: verify done"
+		exit 0
+	fi
+	rm -rf $PGDATA $LOG
+	initdb -D $PGDATA -U postgres -A trust --locale=C --encoding=UTF8 >/dev/null || fail initdb
+	pg_ctl -D $PGDATA -l $LOG -w -t 60 start >/dev/null || fail "pg_ctl start"
+	sql "create table cut(id int primary key, note text)" >/dev/null || fail "create table"
+	: > $H/cut-started
+	i=0
+	while :; do
+		i=$((i + 1))
+		sql "insert into cut values ($i, repeat('x', 200))" >/dev/null || fail "insert $i"
+		echo "pg-cut: committed $i"
+	done
+fi
+
 if [ "$stage" = all ] || [ "$stage" = init ]; then
 	rm -rf $PGDATA $LOG
 	initdb -D $PGDATA -U postgres -A trust --locale=C --encoding=UTF8 || fail initdb
