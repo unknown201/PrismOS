@@ -330,6 +330,14 @@ impl Access {
         }
     }
 
+    /// Is `pid` a process procd named (`store::HOLDER`) for the caller's principal? What
+    /// a program says about who holds a handle is taken only then: a handle held by 0 or
+    /// by a process that is nobody's is counted in no workload and released by no
+    /// process's end (review 4, M3). The machine's own services are not named.
+    pub fn is_process_of(&self, pid: u64, c: Caller) -> bool {
+        c.class == Class::Machine || self.procs.get(&pid).is_some_and(|&(_, owner)| owner == c.principal)
+    }
+
     /// `holder`: the process that opened it, if it said (`store::OPEN`).
     pub fn opened(&mut self, handle: u64, c: Caller, holder: u64) {
         self.handles.insert(handle, c.principal);
