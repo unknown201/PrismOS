@@ -170,7 +170,7 @@ fn image_segments(base: *const u8, f: &mut impl FnMut(u64, u64)) {
 /// Copy this process's private memory outside the mapped regions into a new object: its
 /// table first (`link::FORK`), then the pages. A page of zeros is not written (the
 /// object's pages read zero until written, and cost nothing until then).
-fn snapshot() -> Result<CapSlot, i64> {
+fn snapshot() -> Result<(CapSlot, CapSlot), i64> {
     let mut ranges = [(0u64, 0u64); RANGES];
     let mut n = 0;
     let mut full = false;
@@ -224,8 +224,29 @@ fn snapshot() -> Result<CapSlot, i64> {
                 page += pages;
             }
         }
+        // The table once more, in a frame: what procd reads. (A frame's memory is there
+        // from its making; the object's comes as it is touched and is its maker's to
+        // give back, and procd reads nothing of a client's that can be withheld.)
+        let copy = mem::alloc_frames(table).ok().and_then(|frames| match mem::map_anywhere(frames, Rights::RW, 0, table) {
+            Ok(to) => {
+                // SAFETY: `table` pages mapped at each place, written above at `at`.
+                unsafe { core::ptr::copy_nonoverlapping(at as *const u8, to as *mut u8, (table * PAGE_SIZE) as usize) };
+                let _ = mem::unmap_from(0, to, table);
+                Some(frames)
+            }
+            Err(_) => {
+                let _ = cap::delete(frames);
+                None
+            }
+        });
         let _ = mem::unmap_from(0, at, total);
-        Ok(object)
+        match copy {
+            Some(frames) => Ok((object, frames)),
+            None => {
+                let _ = cap::delete(object);
+                Err(ENOMEM)
+            }
+        }
     })();
     drop(still);
     made
@@ -247,7 +268,7 @@ extern "C" fn parent(fork: u64) -> i64 {
         crate::with(|st| st.mm.keep_segs())?;
         let arena = crate::with(|st| st.mm.arena());
         fork.arena = arena.is_some();
-        let snap = match snapshot() {
+        let (snap, table) = match snapshot() {
             Ok(s) => s,
             Err(e) => {
                 let _ = cap::delete(block);
@@ -260,6 +281,7 @@ extern "C" fn parent(fork: u64) -> i64 {
             Some(Err(_)) => {
                 let _ = cap::delete(block);
                 let _ = cap::delete(snap);
+                let _ = cap::delete(table);
                 return Err(ENOMEM);
             }
             None => None,
@@ -270,13 +292,14 @@ extern "C" fn parent(fork: u64) -> i64 {
         for (id, ends) in &handed {
             m = m.word(id | ends << 32);
         }
-        m = m.word(child as *const () as usize as u64).word(top).word(fork as *mut Fork as u64).cap(block).cap(slots::ARG0).cap(snap);
+        m = m.word(child as *const () as usize as u64).word(top).word(fork as *mut Fork as u64).cap(block).cap(slots::ARG0).cap(snap).cap(table);
         if let Some(c) = clone {
             m = m.cap(c);
         }
         let r = crate::proc::ask(m);
         let _ = cap::delete(block);
         let _ = cap::delete(snap);
+        let _ = cap::delete(table);
         if let Some(c) = clone {
             let _ = cap::delete(c);
         }
