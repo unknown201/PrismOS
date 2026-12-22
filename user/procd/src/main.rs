@@ -58,6 +58,14 @@ const SHAREFS: CapSlot = slots::FIRST_FREE + 3;
 /// Services closed by default (authd): without them a program cannot do its job.
 const MACHINE_SERVICES: [&str; 7] = ["gpu", "gpu-buffer", "gpu-detect", "svc", "ramdisk", "endpoint", "login"];
 
+/// Whether making memory executable (`jit`) and writable and executable at once
+/// (`jit-wx`) are asked of the policy like the services below (`policy allow use
+/// service:jit-wx to ...`). Off: the owner's decision, since every program that
+/// compiles as it runs (Node's ten manifests) then needs a policy line for whoever
+/// runs it (review 4, M12).
+const GATE_JIT: bool = false;
+const GATED_JIT: [&str; 2] = ["jit", "jit-wx"];
+
 /// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
 const GATED: [&str; 15] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login", "share"];
 
@@ -280,6 +288,11 @@ fn under_process_limit(badge: u64) -> Result<(), String> {
 /// services to grant (`principal=` added, refused ones left out, required ones refusing
 /// the run; `manifest::grant_services` has the rules, including optional services).
 fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, String> {
+    // (A child's rights are worked out from its parent's, in `links::child_services`:
+    // this is a program started on its own.)
+    if services.iter().any(|s| s == manifest::AS_CALLER) {
+        return Err(alloc::format!("not started: {program} runs for the program that starts it (`rights = \"caller\"`), not on its own"));
+    }
     let out: Vec<String> = services.iter().filter(|s| !s.starts_with("principal=")).cloned().collect();
     if badge == 0 {
         // The machine may use everything: an optional service is simply there.
@@ -292,7 +305,8 @@ fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, S
         Ok(r) => Ok(r.label() == 0),
         Err(e) => Err(alloc::format!("{e:?}")),
     };
-    let mut out = manifest::grant_services_asked(&out, &GATED, &MACHINE_SERVICES, ask).map_err(|r| match r {
+    let gated: Vec<&str> = GATED.iter().copied().chain(GATED_JIT.iter().copied().filter(|_| GATE_JIT)).collect();
+    let mut out = manifest::grant_services_asked(&out, &gated, &MACHINE_SERVICES, ask).map_err(|r| match r {
         manifest::Refused::Needs(s) => alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"),
         manifest::Refused::Unanswered(s, why) => alloc::format!("not started: authd did not answer about the {s} service ({why}); try again"),
     })?;
