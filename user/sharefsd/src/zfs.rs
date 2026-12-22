@@ -181,6 +181,10 @@ impl Disks for BlkDisks {
 pub struct Mount {
     /// The target it was asked for by (`zfs/<pool>[:<dataset>]`).
     pub target: String,
+    /// Its pool's GUID, and whether it was asked for writable (it may have come out
+    /// read-only all the same): what a takeover of the pool goes by (`take_over`).
+    pub guid: u64,
+    pub asked_rw: bool,
     disks: BlkDisks,
     fs: Fs,
     /// The pool held open for writing, with the dataset's handle in it, and the bytes
@@ -267,7 +271,7 @@ fn errno(e: Error) -> u64 {
 
 impl Mount {
     /// Find the pool `target` names among the machine's foreign disks and open its dataset.
-    pub fn open(target: &str, writable: bool, node: &str, takeover: &mut Vec<u64>) -> R<Mount> {
+    pub fn open(target: &str, writable: bool, node: &str, takeover: &mut Vec<Seen>) -> R<Mount> {
         let spec = target.strip_prefix("zfs/").ok_or(22u64)?;
         let (pool_name, dataset) = spec.split_once(':').unwrap_or((spec, ""));
         let dataset = dataset.replace(':', "/");
@@ -320,19 +324,24 @@ impl Mount {
             dprintln!("sharefsd: zfs: pool {pool_name:?} is held as host {:?} (id {:08x})", host.name, host.id);
             let guid = pool.labels.first().map_or(0, |l| l.pool_guid);
             let opened = match Writer::open_by(&mut disks, host.clone()) {
-                // In use by another host, which the machine's owner says is gone (`zfs-
-                // takeover`, taken once): what that host promised durable is replayed
-                // from its intent logs, and the pool is this machine's.
-                Err(Error::Unsupported(why)) if why.contains("is not exported") && takeover.contains(&guid) => {
-                    takeover.retain(|g| *g != guid);
-                    let from = pool.labels.first().map(|l| l.hostname.clone()).unwrap_or_default();
-                    dprintln!("sharefsd: zfs: pool {pool_name:?} ({guid:#x}) was left in use by host {from:?}: it is taken over, on the owner's word");
-                    Writer::open_crashed_by(&mut disks, host).and_then(|mut writer| {
-                        let replayed = writer.replay_logs(&mut disks, now())?;
-                        writer.commit(&mut disks, now().0)?;
-                        dprintln!("sharefsd: zfs: pool {pool_name:?}: {replayed} intent log record(s) replayed; the pool is this machine's");
-                        Ok(writer)
-                    })
+                // In use by another host, which the machine's owner says is gone (the
+                // word a hypervisor gave at start, kept for this mount: `Seen`): taken
+                // if it is as the owner saw it and nobody writes it (`take`). The word is
+                // used up whatever comes of it.
+                Err(Error::Unsupported(why)) if why.contains("is not exported") && takeover.iter().any(|s| s.guid == guid) => {
+                    let seen = takeover.swap_remove(takeover.iter().position(|s| s.guid == guid).unwrap());
+                    if prism_rt::sys::uptime_ms() > seen.until_ms {
+                        dprintln!("sharefsd: zfs: pool {pool_name:?} ({guid:#x}): the word to take it over is too old: not used");
+                        Err(Error::Unsupported(why))
+                    } else {
+                        match take(&mut disks, &seen, host) {
+                            Ok(writer) => Ok(writer),
+                            Err(e) => {
+                                dprintln!("sharefsd: zfs: pool {pool_name:?} ({guid:#x}) is not taken over: it {e}");
+                                Err(Error::Unsupported(why))
+                            }
+                        }
+                    }
                 }
                 r => r,
             };
@@ -360,7 +369,13 @@ impl Mount {
         // Total, available and free bytes as OpenZFS's own statfs gives them: free less the
         // slop it never hands out (a thirty-second of the pool, 128 MiB to 128 GiB).
         let space = space_words(pool.space(&mut disks).map_err(errno)?);
-        Ok(Mount { target: String::from(target), disks, fs, rw, written: 0, answered: 0, dirty_since: 0, space, released: false, folders: BTreeMap::new(), stats: BTreeMap::new() })
+        Ok(Mount { target: String::from(target), guid: pool.guid, asked_rw: writable, disks, fs, rw, written: 0, answered: 0, dirty_since: 0, space, released: false, folders: BTreeMap::new(), stats: BTreeMap::new() })
+    }
+
+    /// A mount that is replaced by a new one of the same target (`take_over`): its
+    /// transfer frame is given back. (Read-only: there is nothing to commit.)
+    pub fn close(self) {
+        self.disks.free();
     }
 
     /// Commit and hand the pool back (its labels say "exported"): before the machine
@@ -581,4 +596,168 @@ impl Mount {
         out[..data.len()].copy_from_slice(&data);
         Ok(data.len())
     }
+}
+
+// --- Taking a pool over (docs/proposals/2026-12-22-zfs-takeover.md) ---------------------
+
+/// What the machine's owner saw of a pool when he said it may be taken from the host that
+/// left it in use (`share::TAKEOVER`): its GUID, the host name in its labels and its
+/// newest transaction group. `until_ms`: a word kept for the pool's next mount is used by
+/// then (uptime) or not at all.
+#[derive(Clone)]
+pub struct Seen {
+    pub guid: u64,
+    pub txg: u64,
+    pub host: String,
+    pub until_ms: u64,
+}
+
+/// How long a pool must stay as it is before it is taken: OpenZFS writes an uberblock
+/// every five seconds while anything changes (every second with multihost on).
+const QUIET_MS: u64 = 6000;
+
+impl BlkDisks {
+    fn free(self) {
+        let _ = mem::unmap_from(0, self.va, FRAME_PAGES);
+        let _ = prism_rt::cap::delete(self.frame);
+    }
+
+    /// What was read is forgotten: the next read is from the disks.
+    fn forget(&mut self) {
+        self.cache.clear();
+        self.cached = 0;
+    }
+}
+
+fn wait(ms: u64) {
+    if let Ok(ntf) = ipc::notification_create() {
+        let _ = ipc::timer_set(ntf, ms, 1);
+        let _ = ipc::wait(ntf);
+        let _ = prism_rt::cap::delete(ntf);
+    }
+}
+
+/// The whole pools among the machine's foreign disks: (name, GUID, their disks).
+fn found() -> R<Vec<(String, u64, BlkDisks)>> {
+    let (frame, va) = mem::alloc_mapped(FRAME_PAGES).map_err(|_| 12u64)?;
+    let mut named: Vec<(String, u64, (u64, u64, u64, u64))> = Vec::new();
+    let mut label = alloc::vec![0u8; LABEL_BYTES];
+    let mut index = 0;
+    while let Ok(r) = ipc::Message::new(blk::FOREIGN_INFO).word(index).call(BLK) {
+        if r.label() != 0 {
+            break;
+        }
+        let bytes = r.word(0) * 512;
+        if let Ok(l) = read_foreign(frame, va, index, 0, &mut label).and_then(|_| Label::parse_checked(&label, 0)) {
+            named.push((l.pool, l.pool_guid, (l.vdev_id, index, l.vdev_children, bytes)));
+        }
+        index += 1;
+    }
+    let _ = mem::unmap_from(0, va, FRAME_PAGES);
+    let _ = prism_rt::cap::delete(frame);
+    let mut guids: Vec<u64> = named.iter().map(|n| n.1).collect();
+    guids.sort();
+    guids.dedup();
+    let mut out = Vec::new();
+    for g in guids {
+        let mut members: Vec<(u64, u64, u64, u64)> = named.iter().filter(|n| n.1 == g).map(|n| n.2).collect();
+        members.sort();
+        // (As `Mount::open`: every top-level vdev there, once.)
+        if !(members.first().is_some_and(|m| m.2 != 0 && members.len() as u64 == m.2) && members.iter().enumerate().all(|(i, m)| m.0 == i as u64)) {
+            continue;
+        }
+        let name = named.iter().find(|n| n.1 == g).map(|n| n.0.clone()).unwrap_or_default();
+        let (frame, va) = mem::alloc_mapped(FRAME_PAGES).map_err(|_| 12u64)?;
+        out.push((name, g, BlkDisks { vdevs: members.iter().map(|m| m.1).collect(), sizes: members.iter().map(|m| m.3).collect(), frame, va, cache: BTreeMap::new(), cached: 0 }));
+    }
+    Ok(out)
+}
+
+/// The ZFS pools on the machine's disks, a line each: name, GUID (hex), the host name in
+/// its labels, its newest transaction group, when that was written (seconds since 1970)
+/// and `exported`, `ours` (in use by this machine) or `in-use` (by the host named), tab
+/// separated. For the page an admin takes a pool over from.
+pub fn pools(node: &str) -> String {
+    let ours = prism_zfs::txg::Host::of_node(node);
+    let mut out = String::new();
+    for (name, guid, mut disks) in found().unwrap_or_default() {
+        match Pool::open(&mut disks) {
+            Ok(pool) => {
+                let (host, state) = pool.labels.first().map(|l| (l.hostname.clone(), l.state)).unwrap_or_default();
+                let state = if state == prism_zfs::label::STATE_EXPORTED {
+                    "exported"
+                } else if !node.is_empty() && host == ours.name {
+                    "ours"
+                } else {
+                    "in-use"
+                };
+                let host: String = host.chars().filter(|c| !c.is_control()).collect();
+                let name: String = name.chars().filter(|c| !c.is_control()).collect();
+                out.push_str(&alloc::format!("{name}\t{guid:#x}\t{host}\t{}\t{}\t{state}\n", pool.txg, pool.uberblock.timestamp));
+            }
+            Err(e) => dprintln!("sharefsd: zfs: pool {name:?} ({guid:#x}) cannot be read: {e:?}"),
+        }
+        disks.free();
+    }
+    out
+}
+
+/// Take the pool on `disks` from the host that left it in use, if it is as the owner saw
+/// it (`seen`) and nobody writes it: what that host promised durable is replayed from its
+/// intent logs, and the pool is held open in this machine's name. Otherwise why not (a
+/// sentence that follows "it").
+fn take(disks: &mut BlkDisks, seen: &Seen, host: prism_zfs::txg::Host) -> Result<Writer, String> {
+    disks.forget();
+    let pool = Pool::open(&mut *disks).map_err(|e| alloc::format!("cannot be read ({e:?})"))?;
+    let label = pool.labels.first().ok_or_else(|| String::from("has no label"))?;
+    if pool.guid != seen.guid {
+        return Err(String::from("is another pool"));
+    }
+    if pool.labels.iter().all(|l| l.state == prism_zfs::label::STATE_EXPORTED) {
+        return Err(String::from("is exported: there is nothing to take, it is mounted for writing as it is"));
+    }
+    if !host.name.is_empty() && pool.labels.iter().all(|l| l.hostname == host.name) {
+        return Err(String::from("is this machine's already"));
+    }
+    if pool.labels.iter().any(|l| l.hostname != seen.host) || pool.txg != seen.txg {
+        return Err(alloc::format!(
+            "is not as it was seen (then: host {:?}, transaction group {}; now: host {:?}, transaction group {}): look at it again",
+            seen.host, seen.txg, label.hostname, pool.txg
+        ));
+    }
+    let before = (pool.uberblock.txg, pool.uberblock.timestamp);
+    wait(QUIET_MS);
+    disks.forget();
+    let again = Pool::open(&mut *disks).map_err(|e| alloc::format!("cannot be read a second time ({e:?})"))?;
+    if (again.uberblock.txg, again.uberblock.timestamp) != before || again.labels.iter().any(|l| l.hostname != seen.host) {
+        return Err(alloc::format!("is being written: its newest transaction group went from {} to {} in {} s; another host has it", before.0, again.uberblock.txg, QUIET_MS / 1000));
+    }
+    disks.forget();
+    dprintln!("sharefsd: zfs: pool {:?} ({:#x}) was left in use by host {:?} at transaction group {}: it is taken over, on the owner's word", pool.name, pool.guid, seen.host, seen.txg);
+    let mut writer = Writer::open_crashed_by(&mut *disks, host).map_err(|e| alloc::format!("cannot be opened for writing ({e:?})"))?;
+    let replayed = writer.replay_logs(&mut *disks, now()).map_err(|e| alloc::format!("has intent logs that cannot be replayed ({e:?})"))?;
+    writer.commit(&mut *disks, now().0).map_err(|e| alloc::format!("could not be committed ({e:?})"))?;
+    dprintln!("sharefsd: zfs: pool {:?}: {replayed} intent log record(s) replayed; the pool is this machine's", pool.name);
+    Ok(writer)
+}
+
+/// `take` for a pool by its GUID, now (an admin's request): found among the machine's
+/// disks, taken, and handed back whole (its labels say "exported"), so that it is mounted
+/// for writing as any pool this machine may write. Its name, or why not.
+pub fn take_over(seen: &Seen, node: &str) -> Result<String, String> {
+    if node.is_empty() {
+        return Err(String::from("this machine has no name yet to hold a pool in"));
+    }
+    let mut pools = found().map_err(|e| alloc::format!("the disks cannot be read (error {e})"))?;
+    let at = pools.iter().position(|p| p.1 == seen.guid);
+    let mine = at.map(|at| pools.swap_remove(at));
+    for (_, _, d) in pools {
+        d.free();
+    }
+    let (name, _, mut disks) = mine.ok_or_else(|| String::from("no whole pool with that GUID is on this machine's disks"))?;
+    let result = take(&mut disks, seen, prism_zfs::txg::Host::of_node(node)).map_err(|e| alloc::format!("pool {name:?} is not taken over: it {e}")).and_then(|writer| {
+        writer.export(&mut disks, now().0).map_err(|e| alloc::format!("pool {name:?} was taken over but could not be handed back for mounting ({e:?}): restart the machine"))
+    });
+    disks.free();
+    result.map(|_| name)
 }

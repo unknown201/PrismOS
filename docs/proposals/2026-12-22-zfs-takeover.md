@@ -101,11 +101,13 @@ The word is for one attempt, and it is never written to a disk.
 The share service answers one request at a time: while it watches the pool (check 4) the
 other shares wait six seconds, and so does the web interface. It is an admin's rare act.
 
-The coordinator's brief says "refuses a pool currently mounted by this node". Taken to the
-letter that leaves no way to use the button: a pool is mounted read-only as soon as a
-workload asks for its share, and the share service has no unmount. It is read here as
-check 5. Say if the stricter reading is meant: the button would then only work before
-anything used the pool, and the page would have to say so.
+"Refuses a pool currently mounted by this node" means check 5: mounted for writing here,
+or with files open (confirmed on 2026-12-22). A pool mounted read-only here because
+another host left it in use is exactly the case the button is for: the share service has
+no unmount, and such a pool is mounted read-only as soon as a workload asks for its
+share. The Storage page shows that state in a column of its own (*Mounted here*: not
+mounted, read-only (another host left it in use), writable) beside the host in the
+labels, and the confirm step repeats it.
 
 ### The stored word
 

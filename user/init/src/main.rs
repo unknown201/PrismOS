@@ -792,34 +792,59 @@ extern "C" fn host_install_thread(_: u64) -> ! {
     prism_rt::sys::thread_exit()
 }
 
-/// The owner's word that a ZFS pool may be taken from a host that left it in use (the
-/// machine's setting `zfs-takeover`: pool GUIDs as in `zfs-writable`). Nothing on the
-/// disks can tell whether that host is gone, and a pool written from two systems is
-/// lost: the word counts once. It is told to the share service at this start and
-/// removed from the host record, so that no later start takes a pool again by it.
+/// A hypervisor's word that a ZFS pool may be taken from a host that left it in use (QEMU
+/// `-fw_cfg name=opt/prism/zfs-takeover`, for the test machines): `<guid>@<host>/<txg>`,
+/// the pool with the host name in its labels and its newest transaction group as whoever
+/// wrote the word saw them. It is told to the share service at this start, which keeps it
+/// in memory for the pool's next mount and takes the pool only if it is still so and
+/// nobody writes it (docs/proposals/2026-12-22-zfs-takeover.md). The same word in the
+/// host record on the boot partition is not taken (`host::weakens`): a file there does
+/// not vouch that a host is gone. On a machine an admin says it in the web interface.
 fn send_zfs_takeover(share_ep: CapSlot) {
     let Some(text) = host::setting("zfs-takeover") else { return };
-    let mut told = 0;
-    for guid in text.split(|b| matches!(*b, b'\n' | b',' | b' ')).filter_map(|l| core::str::from_utf8(l).ok()).map(str::trim).filter(|l| !l.is_empty()) {
-        let Some(guid) = guid.strip_prefix("0x").map_or_else(|| guid.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok()) else {
-            dprintln!("init: zfs-takeover: {guid:?} is not a pool GUID");
+    for word in text.split(|b| matches!(*b, b'\n' | b',' | b' ')).filter_map(|l| core::str::from_utf8(l).ok()).map(str::trim).filter(|l| !l.is_empty()) {
+        let number = |t: &str| t.strip_prefix("0x").map_or_else(|| t.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok());
+        let parsed = word.split_once('@').and_then(|(guid, rest)| {
+            let (host, txg) = rest.rsplit_once('/')?;
+            Some((number(guid)?, host, number(txg)?)).filter(|(_, host, _)| !host.is_empty())
+        });
+        let Some((guid, seen_host, txg)) = parsed else {
+            dprintln!("init: zfs-takeover: {word:?} is not <pool guid>@<host name in its labels>/<its newest transaction group>: not used");
             continue;
         };
-        if matches!(ipc::Message::new(prism_abi::share::TAKEOVER).word(guid).call(share_ep), Ok(r) if r.label() == 0) {
-            dprintln!("init: zfs-takeover: on the owner's word, pool {guid:#x} may be taken from a host that left it in use, once");
-            told += 1;
+        match ipc::Message::new(prism_abi::share::TAKEOVER).word(guid).word(txg).word(prism_abi::share::TAKEOVER_AT_MOUNT).bytes(seen_host.as_bytes()).call(share_ep) {
+            Ok(r) if r.label() == 0 => dprintln!("init: zfs-takeover: on the hypervisor's word, pool {guid:#x} may be taken from host {seen_host:?} at its next mount, once, if it is still at transaction group {txg} and nobody writes it"),
+            _ => dprintln!("init: zfs-takeover: the share service did not take the word for pool {guid:#x}"),
         }
     }
-    if told == 0 {
-        return;
-    }
-    if fw_cfg_file("opt/prism/zfs-takeover").is_some() {
-        dprintln!("init: zfs-takeover comes from the hypervisor: it is said again at every start until it is taken away there");
-    }
-    match host::request("set zfs-takeover") {
-        Ok(_) => dprintln!("init: zfs-takeover is used: removed from the host record"),
-        Err(e) => dprintln!("init: zfs-takeover could not be removed from the host record ({e}): remove it (`svc host set zfs-takeover`)"),
-    }
+}
+
+/// An admin's word, from the web interface, that the host which left a ZFS pool in use is
+/// gone (`svc::ZFS_TAKEOVER`): passed to the share service, which takes the pool at once
+/// or says why not. `who` is the badge of the capability the request came by; that it may
+/// `admin` was asked of authd before this (and noted there). What the labels said and
+/// what came of it goes to the audit trail here. (ok, a sentence).
+fn zfs_takeover(who: u64, guid: u64, txg: u64, seen_host: &str) -> (bool, String) {
+    let share_ep = *SHARE.lock();
+    let printable = !seen_host.is_empty() && seen_host.len() <= 255 && seen_host.bytes().all(|b| (0x21..0x7F).contains(&b));
+    let (ok, said) = if !printable {
+        (false, String::from("the host name in a pool's labels is one printable word"))
+    } else if share_ep == 0 {
+        (false, String::from("the share service is not running"))
+    } else {
+        match ipc::Message::new(prism_abi::share::TAKEOVER).word(guid).word(txg).word(prism_abi::share::TAKEOVER_NOW).bytes(seen_host.as_bytes()).call(share_ep) {
+            Ok(r) => {
+                let mut b = [0u8; 600];
+                let n = r.bytes_at(0, &mut b);
+                (r.label() == 0, String::from_utf8_lossy(&b[..n]).into_owned())
+            }
+            Err(e) => (false, alloc::format!("the share service did not answer: {e:?}")),
+        }
+    };
+    dprintln!("init: zfs takeover of pool {guid:#x} (seen: host {seen_host:?}, transaction group {txg}): {said}");
+    let host: String = seen_host.chars().filter(|c| c.is_ascii_graphic()).take(64).collect();
+    prism_rt::auth::note(*AUTHD.lock(), who, ok, "admin", &alloc::format!("zfs takeover pool {guid:#x} host {host} txg {txg}: {}", if ok { "taken over" } else { "refused" }));
+    (ok, said)
 }
 
 /// Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), or
@@ -969,7 +994,12 @@ fn serve(ep: CapSlot) -> ! {
         // The request's label and START's name (HOST's text) are read before anything else: asking authd
         // below reuses this thread's IPC buffer, which holds the request.
         let label = msg.label();
-        let start_name = if label == svc::START || label == svc::HOST {
+        // (ZFS_TAKEOVER's words and host name likewise.)
+        let (word0, word1) = (msg.word(0), msg.word(1));
+        let start_name = if label == svc::ZFS_TAKEOVER {
+            let n = msg.bytes_at(2, &mut scratch);
+            String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim())
+        } else if label == svc::START || label == svc::HOST {
             let n = msg.bytes_at(0, &mut scratch);
             String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim())
         } else {
@@ -986,8 +1016,15 @@ fn serve(ep: CapSlot) -> ! {
                 svc::POWEROFF => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc poweroff").is_ok(),
                 svc::HOST => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc host").is_ok(),
                 svc::START => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc start").is_ok(),
+                // An admin's, from the web interface: who is the capability's badge.
+                svc::ZFS_POOLS => prism_rt::auth::require(*AUTHD.lock(), caller, "admin", "zfs pools").is_ok(),
+                svc::ZFS_TAKEOVER => prism_rt::auth::require(*AUTHD.lock(), caller, "admin", &alloc::format!("zfs takeover pool {word0:#x}")).is_ok(),
                 _ => false,
             };
+            if !ok && matches!(label, svc::ZFS_POOLS | svc::ZFS_TAKEOVER) {
+                msg = ipc::Message::new(1).bytes(b"not allowed: a ZFS pool is listed and taken over by an admin").reply_recv(ep).expect("reply_recv");
+                continue;
+            }
             if !ok {
                 msg = ipc::Message::new(1).bytes(b"not allowed: system config can only be changed at the console").reply_recv(ep).expect("reply_recv");
                 continue;
@@ -1070,6 +1107,21 @@ fn serve(ep: CapSlot) -> ! {
                 // was left unset, so whatever was in the register chose: review 3, L1).
                 let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::POWER as u64, 0);
                 ipc::Message::new(1).bytes(b"reboot failed")
+            }
+            svc::ZFS_TAKEOVER => {
+                let (ok, said) = zfs_takeover(caller, word0, word1, &start_name);
+                ipc::Message::new(if ok { 0 } else { 1 }).bytes(said.as_bytes())
+            }
+            svc::ZFS_POOLS => {
+                let share_ep = *SHARE.lock();
+                let mut b = [0u8; prism_abi::IPC_DATA_BYTES];
+                match ipc::Message::new(prism_abi::share::POOLS).call(share_ep) {
+                    Ok(r) if share_ep != 0 && r.label() == 0 => {
+                        let n = r.bytes_at(0, &mut b);
+                        ipc::Message::new(0).bytes(&b[..n])
+                    }
+                    _ => ipc::Message::new(1).bytes(b"the share service did not list the pools"),
+                }
             }
             svc::HOST => {
                 match host::request(&start_name) {

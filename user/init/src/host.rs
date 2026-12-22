@@ -72,6 +72,10 @@ pub fn setting(name: &str) -> Option<Vec<u8>> {
         return Some(v);
     }
     let (_, value) = record().into_iter().find(|l| l.0 == name)?;
+    if name == "zfs-takeover" && host::weakens(name, &value) {
+        prism_rt::dprintln!("init: the host record's zfs-takeover = {value} is ignored: a pool is taken over by an admin in the web interface (Storage, Take over), who sees what its labels say; remove the line with: svc host set zfs-takeover");
+        return None;
+    }
     if host::weakens(name, &value) {
         prism_rt::dprintln!("init: the host record's {name} = {value} turns a security default off: ignored (only the hypervisor's opt/prism/{name} is taken for that)");
         return None;
@@ -123,6 +127,7 @@ pub fn request(text: &str) -> Result<String, String> {
                 let (value, source) = match (from_host, recorded) {
                     (Some(v), Some(r)) => (v, alloc::format!("the hypervisor; the host record's {r:?} is not used")),
                     (Some(v), None) => (v, String::from("the hypervisor")),
+                    (None, Some(r)) if name == "zfs-takeover" && host::weakens(name, &r) => (String::from("-"), alloc::format!("the host record's {r:?} is ignored: a pool is taken over in the web interface (Storage)")),
                     (None, Some(r)) if host::weakens(name, &r) => (String::from("-"), alloc::format!("the host record's {r:?} is ignored: it turns a security default off")),
                     (None, Some(r)) => (r, String::from("the host record")),
                     (None, None) => (String::from("-"), String::from("not set")),
@@ -144,6 +149,9 @@ pub fn request(text: &str) -> Result<String, String> {
             let value = words.collect::<Vec<_>>().join(" ");
             if name == "unlock" && !matches!(value.as_str(), "" | "tpm" | "person") {
                 return Err(String::from("unlock is tpm (the machine unlocks itself, the default) or person (someone unlocks it at every start)"));
+            }
+            if name == "zfs-takeover" && !value.is_empty() {
+                return Err(String::from("zfs-takeover is not kept in the host record: a pool is taken over by an admin in the web interface (Storage, Take over), once, for the pool as its labels then say. Without a value this removes an old line"));
             }
             if !value.bytes().all(|b| (0x20..0x7F).contains(&b)) {
                 return Err(String::from("a value is printable ASCII on one line"));

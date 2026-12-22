@@ -1488,6 +1488,15 @@ pub mod svc {
     pub const REBOOT: u64 = 3;
     /// Turn this node off (ACPI S5). No reply; label 1 when the machine cannot be turned off.
     pub const POWEROFF: u64 = 7;
+    /// The ZFS pools on the machine's disks (the share service's `share::POOLS` text),
+    /// for an admin: disk labels name other machines.
+    pub const ZFS_POOLS: u64 = 9;
+    /// An admin's word that the host which left a ZFS pool in use is gone: data[0] = the
+    /// pool's GUID, data[1] = its newest transaction group, data[2..] = the host name in
+    /// its labels, the last two as the admin's page showed them. Who asks is the
+    /// capability's badge. Reply 0 and a sentence, or 1 and why not; either way an audit
+    /// note (docs/proposals/2026-12-22-zfs-takeover.md).
+    pub const ZFS_TAKEOVER: u64 = 10;
     /// The machine's own settings ([`crate::host`]): bytes = `show`, or `set <name> <value>`
     /// (an empty value removes the line). Only the console's. Reply label 0 bytes = text;
     /// label 1 bytes = why not.
@@ -2439,12 +2448,24 @@ pub mod share {
     /// From the share service's own timer thread (badge 0), every second: ZFS mounts
     /// whose oldest uncommitted change is older than the commit interval commit.
     pub const TICK: u64 = 21;
-    /// From init (badge 0), on the owner's word (the machine's setting `zfs-takeover`):
-    /// data[0] = the GUID of a ZFS pool that may be taken, once, from a host that left it
-    /// in use (not exported) when it is next mounted for writing: its intent logs are
-    /// replayed and it is this machine's from then on. Nothing on the disks can tell
-    /// whether that host still has the pool: the owner says it has not. Reply 0.
+    /// From init (badge 0), on the owner's word that a host which left a ZFS pool in use
+    /// (not exported) is gone (docs/proposals/2026-12-22-zfs-takeover.md): data[0] = the
+    /// pool's GUID, data[1] = its newest transaction group and data[3..] = the host name in
+    /// its labels, both as the owner saw them; data[2] = `TAKEOVER_NOW` (an admin's
+    /// request: taken at once, or refused) or `TAKEOVER_AT_MOUNT` (a hypervisor's word at
+    /// start: kept in memory for the pool's next mount, and not for long). The pool is
+    /// taken only if it is still as it was seen and its newest transaction group does not
+    /// move while the share service looks: its intent logs are replayed and it is this
+    /// machine's. Nothing on the disks can tell whether an idle host still has the pool:
+    /// the owner says it has not. Reply 0 and a sentence, or 1 and why not.
     pub const TAKEOVER: u64 = 22;
+    pub const TAKEOVER_NOW: u64 = 0;
+    pub const TAKEOVER_AT_MOUNT: u64 = 1;
+    /// From init (badge 0): the ZFS pools on the machine's disks, text, a line each: name,
+    /// GUID (hex), the host name in its labels, its newest transaction group, when that
+    /// was written (seconds since 1970), `exported`, `ours` or `in-use`, and how this machine
+    /// has it mounted (`-`, `read-only` or `writable`), tab separated.
+    pub const POOLS: u64 = 23;
     /// CONNECT to a declared share: bytes "@<record name>" (needs a GRANT for the caller).
     pub const DECLARED: char = '@';
 
@@ -2628,7 +2649,7 @@ pub mod host {
     pub const NAMES: [(&str, &str); 8] = [
         ("unlock", "tpm (the default): the machine unlocks its store itself through its TPM; person: someone unlocks it at every start"),
         ("zfs-writable", "the ZFS pools and datasets this machine may write (none: all read-only)"),
-        ("zfs-takeover", "a ZFS pool to take, once, from a host that left it in use and is gone (the owner vouches that it is)"),
+        ("zfs-takeover", "from a hypervisor only, <guid>@<host>/<txg>: a ZFS pool to take, once, from a host that left it in use and is gone. On a machine: the web interface, Storage"),
         ("linux-instance", "0: one node-wide linuxd (the fallback)"),
         ("linux-declared", "0: every Linux program gets both store and shares (the fallback)"),
         ("shares-legacy", "1: share:// mounts without a declared share (the fallback)"),
@@ -2648,9 +2669,11 @@ pub mod host {
         ("detectd-store-scoped", "0"),
     ];
 
-    /// Whether `name = value` turns a security default off ([`WEAKENING`]).
+    /// Whether `name = value` turns a security default off ([`WEAKENING`]), or is the
+    /// word to take a ZFS pool over: a file on the boot partition does not vouch that
+    /// another host is gone (review 4, M4).
     pub fn weakens(name: &str, value: &str) -> bool {
-        WEAKENING.iter().any(|(n, v)| *n == name && value.trim() == *v)
+        WEAKENING.iter().any(|(n, v)| *n == name && value.trim() == *v) || (name == "zfs-takeover" && !value.trim().is_empty())
     }
 }
 
@@ -2740,6 +2763,16 @@ pub mod media {
 #[cfg(test)]
 mod tests {
     use super::media::{self, Kind};
+
+    #[test]
+    fn a_takeover_word_in_the_host_record_is_never_taken() {
+        // (Review 4, M4: a file on the boot partition does not vouch that a host is gone.)
+        assert!(crate::host::weakens("zfs-takeover", "2153550290297335901"));
+        assert!(crate::host::weakens("zfs-takeover", " 0x1de3 "));
+        assert!(crate::host::weakens("zfs-takeover", "1@host/5"));
+        assert!(!crate::host::weakens("zfs-takeover", " "));
+        assert!(!crate::host::weakens("zfs-writable", "2153550290297335901"));
+    }
 
     #[test]
     fn blk_ranges_do_not_wrap() {

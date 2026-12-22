@@ -49,6 +49,8 @@ const TIMEOUT_MS: u64 = 20_000;
 /// After a share's connection fails, requests fail at once (with the same errno) for this
 /// long instead of each waiting out another TIMEOUT_MS; the next one after it tries again.
 const RETRY_MS: u64 = 3_000;
+/// How long a hypervisor's word to take a ZFS pool over is kept for that pool's mount.
+const TAKEOVER_KEPT_MS: u64 = 30 * 60_000;
 /// After the server refuses this node (no or wrong credentials), for this long: retrying
 /// sooner cannot change it (the host's credentials come once, at boot).
 const REFUSED_RETRY_MS: u64 = 30_000;
@@ -509,9 +511,10 @@ struct Service {
     /// This node's name, as procd said it with a grant (empty until then): the name ZFS
     /// pools are held in.
     node: String,
-    /// Pools (GUIDs) that may be taken from a host that left them in use, each once: the
-    /// owner's word, from init (`share::TAKEOVER`).
-    takeover: Vec<u64>,
+    /// Pools that may be taken from a host that left them in use, each at its next
+    /// mount and not later than `Seen::until_ms`: a hypervisor's word at start, from init
+    /// (`share::TAKEOVER` with `TAKEOVER_AT_MOUNT`). Never written anywhere.
+    takeover: Vec<zfs::Seen>,
 }
 
 /// `server/share user password` lines (`user` may be `DOMAIN\user`; the password is the
@@ -635,6 +638,35 @@ impl Service {
             self.trees[tree].down = (sys::uptime_ms() + RETRY_MS, *e);
         }
         r
+    }
+
+    /// An admin's word that the host which left a pool in use is gone (`share::TAKEOVER`,
+    /// now): not a pool this machine writes, not one with files open through this
+    /// service; then `zfs::take_over`'s checks. Its mounts here (read-only: the pool was
+    /// another host's) are opened again, the first that was asked for writable as such.
+    fn take_over(&mut self, seen: &zfs::Seen) -> Result<String, String> {
+        if self.zfs.iter().any(|m| m.guid == seen.guid && m.writable()) {
+            return Err(alloc::format!("pool {:#x} is not taken over: it is mounted for writing here, it is this machine's", seen.guid));
+        }
+        if self.zopens.iter().flatten().any(|o| self.zfs.get(o.mount).is_some_and(|m| m.guid == seen.guid)) {
+            return Err(alloc::format!("pool {:#x} is not taken over: files of it are open here; stop the programs that use its share and ask again", seen.guid));
+        }
+        let name = zfs::take_over(seen, &self.node)?;
+        let mut writer_given = false;
+        for at in 0..self.zfs.len() {
+            if self.zfs[at].guid != seen.guid {
+                continue;
+            }
+            let (target, want) = (self.zfs[at].target.clone(), self.zfs[at].asked_rw && !writer_given);
+            match zfs::Mount::open(&target, want, &self.node, &mut Vec::new()) {
+                Ok(m) => {
+                    writer_given |= m.writable();
+                    core::mem::replace(&mut self.zfs[at], m).close();
+                }
+                Err(e) => dprintln!("sharefsd: zfs: {target}: could not be mounted again after the takeover (error {e}): it stays as it was until the next start"),
+            }
+        }
+        Ok(alloc::format!("pool {name:?} ({:#x}) is taken over from host {:?}: it is this machine's", seen.guid, seen.host))
     }
 
     /// `[user[:password]@]server[:port]/share`, for `badge`: the id of its view.
@@ -1314,10 +1346,39 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
             Ok(ipc::Message::new(0))
         }
         share::TAKEOVER if badge == 0 => {
-            if !svc.takeover.contains(&w(0)) && svc.takeover.len() < 16 {
-                svc.takeover.push(w(0));
+            let host = text(msg, 3)?;
+            if host.is_empty() || msg.len() < 4 {
+                return Ok(ipc::Message::new(1).bytes(b"a takeover names the pool's GUID, its transaction group and the host in its labels"));
             }
-            Ok(ipc::Message::new(0))
+            let seen = zfs::Seen { guid: w(0), txg: w(1), host, until_ms: sys::uptime_ms() + TAKEOVER_KEPT_MS };
+            if w(2) == share::TAKEOVER_AT_MOUNT {
+                svc.takeover.retain(|s| s.guid != seen.guid);
+                if svc.takeover.len() < 16 {
+                    svc.takeover.push(seen);
+                }
+                return Ok(ipc::Message::new(0).bytes(b"kept for the pool's next mount"));
+            }
+            Ok(match svc.take_over(&seen) {
+                Ok(said) => ipc::Message::new(0).bytes(said.as_bytes()),
+                Err(why) => {
+                    dprintln!("sharefsd: zfs: {why}");
+                    ipc::Message::new(1).bytes(why.as_bytes())
+                }
+            })
+        }
+        share::POOLS if badge == 0 => {
+            // (And how this machine has each mounted: `-`, `read-only` or `writable`.)
+            let mut lines = String::new();
+            for line in zfs::pools(&svc.node).lines() {
+                let guid = line.split('\t').nth(1).and_then(|g| u64::from_str_radix(g.trim_start_matches("0x"), 16).ok());
+                let mut mine = svc.zfs.iter().filter(|m| Some(m.guid) == guid);
+                let here = if mine.clone().any(|m| m.writable()) { "writable" } else if mine.next().is_some() { "read-only" } else { "-" };
+                lines.push_str(&alloc::format!("{line}\t{here}\n"));
+            }
+            while lines.len() > share::MAX_BYTES {
+                lines.truncate(lines.trim_end().rfind('\n').map_or(0, |at| at + 1));
+            }
+            Ok(ipc::Message::new(0).bytes(lines.as_bytes()))
         }
         share::QUIESCE if badge == 0 => {
             let mut handed = 0;

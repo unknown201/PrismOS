@@ -319,6 +319,19 @@ fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::Stri
         out.push_str(what);
         out.push_str(" EBADF; ");
     }
+    // What init alone asks (the takeover of a ZFS pool and the list of pools: review 4,
+    // M4) is refused to a workload, whatever it puts in the request.
+    for (what, r) in [
+        ("TAKEOVER", share_call(ipc::Message::new(share::TAKEOVER).word(1).word(1).word(share::TAKEOVER_NOW).bytes(b"host"))),
+        ("TAKEOVER for the next mount", share_call(ipc::Message::new(share::TAKEOVER).word(1).word(1).word(share::TAKEOVER_AT_MOUNT).bytes(b"host"))),
+        ("POOLS", share_call(ipc::Message::new(share::POOLS))),
+    ] {
+        if r.is_ok() {
+            return Err(alloc::format!("{what}: answered to a workload ({r:?})"));
+        }
+        out.push_str(what);
+        out.push_str(" refused; ");
+    }
     // Its own view of the same share works.
     let own = share_call(ipc::Message::new(share::CONNECT).bytes(spec.as_bytes())).map_err(|e| alloc::format!("own CONNECT: errno {e}"))?[0];
     share_call(ipc::Message::new(share::STAT).word(own).bytes(b"")).map_err(|e| alloc::format!("own STAT: errno {e}"))?;

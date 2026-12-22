@@ -63,6 +63,7 @@ def main(mode):
     how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write', 'metal': 'as on the metal', 'swap': 'a pool disk swapped for another',
            'takeover': 'a pool left in use by a host that is gone'}[mode]
     extra = []
+    word = []
     disks = [OUT / 'zfs-mount-rw0.img', OUT / 'zfs-mount-rw1.img']
     for n, disk in enumerate(disks):
         shutil.copyfile(VM / f'base{n}.img', disk)
@@ -76,6 +77,13 @@ def main(mode):
                           # (Mode takeover: the host that wrote this never handed the pool back.)
                           *(['then', 'leave-open'] if mode == 'takeover' else [])], capture_output=True, text=True)
     assert put.returncode == 0, put.stdout + put.stderr
+    if mode == 'takeover':
+        # The word that the host is gone, as the test machines get it: from the
+        # hypervisor, for the pool as its labels say it is (host "prismos": the writer
+        # above; its newest transaction group). On a machine an admin says it in the web
+        # interface (tools/test_zfs_takeover.py); the host record no longer holds it.
+        left = re.search(r'at txg (\d+)', reader(disks, 'datasets').stdout)[1]
+        word = ['-fw_cfg', f'name=opt/prism/zfs-takeover,string={guid}@prismos/{left}']
     varsfile = OUT / 'ovmf-vars-zfsmountrw.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
     args = [str(QEMU), '-machine', 'q35', '-m', '2048', '-smp', '2', *(['-accel', 'whpx'] if ACCEL == 'whpx' and not metal else ['-cpu', 'Nehalem']),
@@ -84,7 +92,7 @@ def main(mode):
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none',
-            '-device', 'qemu-xhci,id=xhci']
+            '-device', 'qemu-xhci,id=xhci', *word]
     if metal:
         # No virtio device, and no word from a hypervisor about the pool. (The key of
         # PrismOS's own store still comes from outside here: the machine unlocking itself
@@ -193,24 +201,16 @@ def main(mode):
                 print('zfs-mount-rw (as on the metal): the owner named the pool at the console; restarting', flush=True)
             boot = booted()
             if mode == 'takeover':
-                # The pool is in use by another host (the labels say so; nothing says the
-                # host is gone): listed for writing or not, it is mounted read-only.
-                said = declare(rw=False)
-                assert 'is not exported' in said and 'taken over' not in said, said[-2500:]
-                refused = run('cp /pool/code/text.log /pool/code/not-ours.log', ok=False)
-                assert 'Read-only' in refused, refused
-                # The owner says the host is gone: at the next start the pool is taken,
-                # and the word is used up.
-                written = shell(f'svc host set zfs-takeover {guid}')
-                assert 'in the host record' in written, written[-600:]
-                serial.sendall(b'svc reboot' + bytes([13]))
-                boot = booted()
-                assert 'may be taken from a host that left it in use, once' in boot and 'zfs-takeover is used: removed from the host record' in boot, boot[-2500:]
+                # The pool is in use by another host (the labels say so). The hypervisor
+                # says that host is gone, for the pool as it is: taken at its first mount,
+                # after the share service watched it stay quiet. (That it is read-only
+                # without the word, and every refusal: tools/test_zfs_takeover.py.)
+                assert 'on the hypervisor\'s word' in boot, boot[-2500:]
+                refused = shell(f'svc host set zfs-takeover {guid}')
+                assert 'is not kept in the host record' in refused, refused[-600:]
                 said = declare()
                 assert 'it is taken over, on the owner\'s word' in said and 'the pool is this machine\'s' in said, said[-2500:]
-                shown = shell('svc host show')
-                assert re.search(r'zfs-takeover = -', shown), shown[-1500:]
-                print('zfs-mount-rw (a pool left in use by a host that is gone): mounted read-only until the owner says the host is gone; then taken over, once', flush=True)
+                print('zfs-mount-rw (a pool left in use by a host that is gone): taken over at its first mount on the hypervisor\'s word, once', flush=True)
             else:
                 declare()
             original = {p: checksum(p) for p in ['code/text.log', 'photos/2024/random.bin', 'many/file-with-a-long-enough-name-5.txt']}
