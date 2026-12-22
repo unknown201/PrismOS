@@ -550,6 +550,7 @@ fn ro_frames() -> Result<alloc::string::String, alloc::string::String> {
     let (frame, va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("frame: {e:?}"))?;
     let view = || mem::frame_sub(frame, 0, 1, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("view: {e:?}"));
     let mut out = alloc::string::String::new();
+    out.push_str(&lazy_frames()?);
     // The store.
     let s = prism_store::Store(slots::ARG6);
     let id = s.create(&["ro-frames"], None, false).map_err(|e| alloc::format!("create: {}", e.msg))?;
@@ -606,6 +607,47 @@ fn ro_frames() -> Result<alloc::string::String, alloc::string::String> {
     }
     let _ = netd(ipc::Message::new(net::UDP_CLOSE).word(u));
     Ok(out)
+}
+
+// Review 4, H4 (part of `--ro-frames`): memory that is filled when first touched is its
+// maker's to withhold, and procd read such memory of a client's: with the client's budget
+// spent, the read found no memory and ended procd's thread, with its tables held. Here a
+// budget of a few pages is spent, and an untouched object charged to it is given to procd
+// as a pipe's frame and as a semaphore set's page: each is refused, and procd answers on.
+fn lazy_frames() -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::link;
+    let e = |what: &str, x: prism_abi::Error| alloc::format!("{what}: {x:?}");
+    let pool = mem::pool_split(slots::MEMORY_POOL, 8).map_err(|x| e("pool split", x))?;
+    let pipe = mem::anon_create(pool, link::PIPE_PAGES).map_err(|x| e("anon", x))?;
+    let set = mem::anon_create(pool, 1).map_err(|x| e("anon", x))?;
+    // (Kept: the budget stays spent while procd is asked.)
+    let mut spent = alloc::vec::Vec::new();
+    while let Ok(f) = mem::alloc_frames_from(pool, 1, 1) {
+        spent.push(f);
+        if spent.len() > 64 {
+            return Err(alloc::string::String::from("a budget of 8 pages gave more than 64"));
+        }
+    }
+    let ask = |m: ipc::Message| m.call(slots::LINK).map(|r| r.label()).map_err(|x| alloc::format!("procd did not answer: {x:?}"));
+    if ask(ipc::Message::new(link::PIPE_SHARE).word(link::END_READ | link::END_WRITE).cap(pipe))? == 0 {
+        return Err(alloc::string::String::from("procd took memory that is not there yet for a pipe"));
+    }
+    if ask(ipc::Message::new(link::SEG_MAKE).word(0).word(1).word(link::SEG_CREATE | link::SEG_SEM).cap(set))? == 0 {
+        return Err(alloc::string::String::from("procd took a semaphore set's page there is no memory for"));
+    }
+    if ask(ipc::Message::new(link::WHOAMI))? != 0 {
+        return Err(alloc::string::String::from("procd after the refusals"));
+    }
+    for f in spent {
+        let _ = cap::delete(f);
+    }
+    // With memory in the budget again the same request makes the set: it was the memory.
+    let set = mem::anon_create(pool, 1).map_err(|x| e("anon", x))?;
+    match ask(ipc::Message::new(link::SEG_MAKE).word(0).word(1).word(link::SEG_CREATE | link::SEG_SEM).cap(set))? {
+        0 => {}
+        n => return Err(alloc::format!("procd refused a semaphore set there is memory for: {n}")),
+    }
+    Ok(alloc::string::String::from("procd: memory not there yet refused for a pipe and for a semaphore set; "))
 }
 
 // Review 3, H4 step 1 (`--devmem-probe`, tools/test_devmem_scope.py): started by init with

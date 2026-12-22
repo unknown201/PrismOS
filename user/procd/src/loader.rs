@@ -60,6 +60,12 @@ impl Snapshot {
         let bad = || String::from("fork: the snapshot's table is not one");
         let words = |pages: u64| -> Result<Vec<u64>, String> {
             let at = mem::map_anywhere(cap, Rights::READ, 0, pages).map_err(|e| alloc::format!("fork: the snapshot cannot be read: {e:?}"))?;
+            // The parent made it and its memory comes as it is touched: taken now, with
+            // an error if there is none (a read of such a page ends the reading thread).
+            if let Err(e) = mem::touch(0, at, pages * PAGE_SIZE, false) {
+                let _ = mem::unmap_from(0, at, pages);
+                return Err(alloc::format!("fork: the snapshot's table has no memory behind it: {e:?}"));
+            }
             // SAFETY: `pages` pages just mapped readable.
             let v = unsafe { core::slice::from_raw_parts(at as *const u64, (pages * PAGE_SIZE / 8) as usize) }.to_vec();
             let _ = mem::unmap_from(0, at, pages);
