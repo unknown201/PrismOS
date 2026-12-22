@@ -639,7 +639,7 @@ def stage(modules):
         # with its caller's app folder and rights (as the shell tools and bin-python).
         (programs / f'bin-{name}.manifest.toml').write_text(
             f'# `{name}` started by a program (/bin/{name}): its caller\'s app folder and rights.\n'
-            f'[program]\nname = "bin-{name}"\n\n[[component]]\nname = "bin-{name}"\nbinary = "{name}"\n{RIGHTS}', newline='\n')
+            f'[program]\nname = "bin-{name}"\nrights = "caller"\n\n[[component]]\nname = "bin-{name}"\nbinary = "{name}"\n', newline='\n')
     # zic as /bin/zic, and the program that runs it and hands the zones to the build PC.
     manifest = WORK / 'zic.manifest.toml'
     manifest.write_text('# PostgreSQL\'s time zone compiler (tools/build_postgres.py), for `run tz-build`.\n'
@@ -647,7 +647,7 @@ def stage(modules):
     must('cargo', 'xtask', 'sdk-add', BIN / 'zic', manifest, what='sdk-add')
     (programs / 'bin-zic.manifest.toml').write_text(
         '# `zic` started by a program (/bin/zic): its caller\'s app folder and rights.\n'
-        f'[program]\nname = "bin-zic"\n\n[[component]]\nname = "bin-zic"\nbinary = "zic"\n{RIGHTS}', newline='\n')
+        f'[program]\nname = "bin-zic"\nrights = "caller"\n\n[[component]]\nname = "bin-zic"\nbinary = "zic"\n', newline='\n')
     must(CC, '-static', '-O2', '-Wall', '-o', BIN / 'tz-build', ROOT / 'ports/tzdata/tz-build.c', what='tz-build')
     manifest = WORK / 'tz-build.manifest.toml'
     manifest.write_text('# `run tz-build`: the time zone data compiled by zic and printed for tools/build_tzdata.py.\n'
