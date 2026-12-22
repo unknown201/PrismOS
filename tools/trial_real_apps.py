@@ -6,6 +6,9 @@ a modest load for some minutes, with memory and CPU written down each minute.
     cargo xtask probe-boot --service real-redis --service real-ose --service real-cloudreve --service real-bricktag --service real-lostintime
     PRISM_TEST_PORTS=5900 PRISM_TEST_ACCEL=whpx python tools/trial_real_apps.py --minutes 30
 
+With --native-nginx (lostintime and bricktag behind the native nginx), before the probe-boot:
+`python tools/build_nginx.py sites`, and after the trial `python tools/build_nginx.py sites clean`.
+
 The clients run on this PC, through QEMU's forwarded ports. Nothing of an app's data is
 printed: counts, sizes, kinds and times only. No credentials are used and nobody signs in.
 
@@ -36,6 +39,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import tarfile
 import sys
 import threading
 import urllib.parse
@@ -493,7 +497,13 @@ def loads(ports, mix, cloudreve_calls, cloudreve_files, stop):
             if wrong: raise AssertionError(f'answers not as wanted: {wrong}')
             if time.monotonic() >= state['next_save']:
                 state['next_save'] += 600
-                state['redis'].one(b'BGSAVE')
+                try:
+                    state['redis'].one(b'BGSAVE')
+                except Refused as e:
+                    # redis saves by its own rules too: one of those was running. (That
+                    # saves end is checked after the load: the last one's status.)
+                    if 'already in progress' not in str(e): raise
+                    return 'background saves refused, one was running'
                 return 'background saves asked'
         except OSError:
             state['redis'] = None
@@ -590,6 +600,7 @@ def main():
     parser.add_argument('--memory', default='8192')
     parser.add_argument('--smp', default='4')
     parser.add_argument('--only', help='only these sessions, comma separated (the load is left out)')
+    parser.add_argument('--native-nginx', action='store_true', help='lostintime and bricktag behind the native nginx (python tools/build_nginx.py sites): workloads site-lostintime and site-bricktag; bricktag\'s server stays the Linux binary in real-bricktag')
     options = parser.parse_args()
     TRIAL.mkdir(parents=True, exist_ok=True)
     varsfile = TRIAL / 'ovmf-vars.fd'
@@ -639,9 +650,26 @@ def main():
 
             ports = {}
             for name, _ in APPS:
+                if options.native_nginx and name == 'real-lostintime': continue
                 begin = time.monotonic()
                 ports[name] = start(name, 1)
                 say(f'{name}: started in {time.monotonic() - begin:.0f} s')
+            if options.native_nginx:
+                # The two sites behind the native nginx. bricktag's game server is the
+                # Linux binary in real-bricktag, whose address the site's archive names.
+                backend = re.findall(rb'netd: real-bricktag: dhcp lease (10\.0\.2\.\d+)/', t.all)[-1].decode()
+                for site, behind in (('site-bricktag', 'real-bricktag'), ('site-lostintime', 'real-lostintime')):
+                    begin, at = time.monotonic(), len(t.all)
+                    t.shell(f'run {site}', timeout=30, need=False)
+                    while b'start worker process' not in t.all[at:] and time.monotonic() - begin < 120:
+                        t.until(b'no such marker', 1, need=False)
+                    lease = re.findall(rb'netd: ' + site.encode() + rb': dhcp lease 10\.0\.2\.(\d+)/', t.all)
+                    assert lease and b'start worker process' in t.all[at:], f'{site} did not start: ' + clean(t.all[at:])[-600:]
+                    ports[behind] = forwarded([a for a, _ in APPS].index(behind), int(lease[-1]) - 17)
+                    say(f'{site}: the native nginx in front of {behind}, started in {time.monotonic() - begin:.0f} s (the game server through {backend}:80, the Linux-layer nginx beside it: the server listens on its own loopback only)' if behind == 'real-bricktag'
+                        else f'{site}: the native nginx with the whole site in its archive, started in {time.monotonic() - begin:.0f} s')
+                conf = tarfile.open(h.OUT / 'sdk-programs/site-bricktag-app.tar').extractfile('conf/site').read().decode()
+                assert f'http://{backend}:80' in conf, f'site-bricktag was built for another address than {backend}: python tools/build_nginx.py sites {backend}'
 
             def sample(label):
                 """The console's `ps` and `top`, kept whole."""

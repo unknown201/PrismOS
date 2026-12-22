@@ -60,6 +60,15 @@ const FD_UDP: u32 = 9;
 /// parent's memory shows (an eventfd, a timerfd, an epoll instance, a named listener).
 const FD_AGAIN: u32 = 10;
 
+/// A file of the program's archive (`/app`) or of the time zone archive, which the child
+/// has too (a forked child, or a program started with its caller's archive): a, b = its
+/// number there, c = the position, e = bit 31: the time zone archive, the rest: the
+/// low bits of its length (a child whose archive is another one does not take it for
+/// its own file of that number). The position is the child's own from then on.
+const FD_APP: u32 = 13;
+/// `/dev/urandom` or `/dev/random`, open (a TLS library keeps one open for its life).
+const FD_RANDOM: u32 = 12;
+
 /// The spawn's file actions, as musl numbers them (src/process/fdop.h).
 const FDOP_CLOSE: u32 = 1;
 const FDOP_DUP2: u32 = 2;
@@ -557,6 +566,10 @@ pub(crate) fn hand_over(named: Option<&[i64]>) -> Result<(Vec<(u64, u64)>, Vec<u
                 }
                 Kind::Console => (FD_CONSOLE, 0, 0, 0, 0),
                 Kind::Null => (FD_NULL, 0, 0, 0, 0),
+                Kind::Random => (FD_RANDOM, 0, 0, 0, 0),
+                Kind::App { at, len, pos, ino, .. } if *pos <= u32::MAX as u64 => {
+                    (FD_APP, *ino as u32, (*ino >> 32) as u32, *pos as u32, (crate::app::is_zone(*at, *ino) as u32) << 31 | (*len as u32 & 0x7fff_ffff))
+                }
                 Kind::File { id, pos, .. } => (FD_FILE, *id as u32, (*id >> 32) as u32, *pos as u32, (*pos >> 32) as u32),
                 Kind::Net(Sock::Fresh { port, addr, share }) => (FD_TCP_NEW, *port as u32, *addr, *share as u32, (*share >> 32) as u32),
                 Kind::Net(sock) if crate::net::tcp_of(sock).is_some() => {
@@ -809,6 +822,19 @@ fn parse(block: &'static [u8]) -> Parsed {
                 }
                 Some(Files::shared_node(c as u64 | (e as u64) << 32, a as u64 | (b as u64) << 32, flags as i64))
             }
+            None if kind == FD_APP => match crate::app::by_number(a as u64 | (b as u64) << 32, e >> 31 != 0).filter(|f| f.len as u32 & 0x7fff_ffff == e & 0x7fff_ffff) {
+                Some(f) => Some(Arc::new(Mutex::new(Desc {
+                    kind: Kind::App { at: f.at, len: f.len, pos: (c as u64).min(f.len), ino: f.ino, modified_ms: f.modified_ms, mode: f.mode },
+                    flags: flags as i64,
+                    epoll: None,
+                    timeouts: [0; 2],
+                    tcp: crate::fs::TcpOptions::NEW,
+                }))),
+                None => {
+                    lost(fd as i64, true);
+                    None
+                }
+            },
             // The parent's open file, opened again here by its node.
             None if kind == FD_FILE => match Files::open_node(a as u64 | (b as u64) << 32, flags as i64, c as u64 | (e as u64) << 32) {
                 Ok(d) => Some(d),
@@ -864,6 +890,7 @@ fn parse(block: &'static [u8]) -> Parsed {
                     FD_TCP_NEW => Kind::Net(Sock::Fresh { port: a as u16, addr: b, share: c as u64 | (e as u64) << 32 }),
                     FD_CONSOLE => Kind::Console,
                     FD_NULL => Kind::Null,
+                    FD_RANDOM => Kind::Random,
                     k => match pipe(a).and_then(|pa| Obj::from_pipes(k.wrapping_sub(FD_PIPE), pa, pipe(b))) {
                         Some(obj) => Kind::Net(Sock::Local(obj)),
                         None => fail("a descriptor of an unknown kind", EINVAL),

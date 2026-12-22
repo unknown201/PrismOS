@@ -66,6 +66,25 @@ pub struct StoredFile {
 /// Bytes of root file system files read from the store so far, and how many files.
 pub static STORED_READ: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Root file system files read from the store whose frames are held now, and their pages:
+/// the page cache of the stored root file systems, which is also what the programs map
+/// (their libraries and their own images). `/proc/meminfo` counts it as Cached.
+pub static STORED_KEPT: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// (files, pages) of the stored root file systems held in frames now.
+pub fn stored_kept() -> (u64, u64) {
+    (STORED_KEPT[0].load(core::sync::atomic::Ordering::Relaxed), STORED_KEPT[1].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+impl Drop for StoredFile {
+    fn drop(&mut self) {
+        if let Some(Some(_)) = self.data.get() {
+            STORED_KEPT[0].fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            STORED_KEPT[1].fetch_sub((self.len as u64).div_ceil(4096), core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl StoredFile {
     pub fn new(node: u64, start: u64, len: usize) -> Self {
         Self { node, start, len, data: spin::Once::new() }
@@ -90,6 +109,8 @@ impl StoredFile {
         }
         STORED_READ[0].fetch_add(self.len as u64, core::sync::atomic::Ordering::Relaxed);
         STORED_READ[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        STORED_KEPT[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        STORED_KEPT[1].fetch_add((self.len as u64).div_ceil(4096), core::sync::atomic::Ordering::Relaxed);
         Some(Arc::new(image))
     }
 

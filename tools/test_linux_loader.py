@@ -32,6 +32,11 @@ SERIAL = 14655 + PORTS
 # own wake-up latency (its 30 s summary, `wake-up latency in 30 s`) the case must keep:
 # the pass criterion where end-to-end timing under emulation would measure CPU share.
 STRESS_CASES = [
+    # The browser live view: a WebSocket through the real nginx from a go2rtc-like source.
+    # Its workload must get 10.0.2.16 or .17 (the forwarded addresses): so it runs in a boot
+    # of its own, only when named (PRISM_TEST_STRESS=wssource; tools/regress_linux.sh does): in
+    # the sequence one of it and sendrate got an address that is not forwarded.
+    ('wssource', 40, {}),
     ('framepipe', 40, {'waker': 200, 'mailbox': 200, 'event': 200}),
     ('timers', 40, {'deadlines': 200}),
     ('mixed', 40, {'deadlines': 200}),
@@ -56,10 +61,6 @@ STRESS_CASES = [
     ('relay', 20, {}),
     # A server's download to the host (nginx sending a recording): MiB/s, a figure.
     ('sendrate', 30, {}),
-    # The browser live view: a WebSocket through the real nginx from a go2rtc-like source.
-    # Its workload must get 10.0.2.16 or .17 (the forwarded addresses): run it first or
-    # alone (PRISM_TEST_STRESS=wssource), after other workloads it gets .18.
-    ('wssource', 40, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
@@ -656,7 +657,7 @@ def main():
                 # (loopback-check-a: `run` takes the arguments for this run).
                 cases = [(f'run {"loopback-check-a" if case in LOCALHOST_CASES else "python-probe"} -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
                          if case != 'wssource' else ('run ws-proxy-check', b'python-probe: stress wssource OK')
-                         for case, seconds, _ in STRESS_CASES if not chosen or case in chosen]
+                         for case, seconds, _ in STRESS_CASES if (not chosen and case != 'wssource') or case in chosen]
                 # camlike (a steady camera-like load, for CPU comparisons with
                 # PRISM_TEST_PROF): only when asked for by name.
                 if 'camlike' in chosen:
