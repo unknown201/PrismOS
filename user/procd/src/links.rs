@@ -218,6 +218,9 @@ fn load_library(name: &str) -> Result<(CapSlot, u64, Vec<(u64, u64)>), u64> {
     Ok((frame, bytes.len() as u64, exec))
 }
 
+/// How often `sem_undo` yields for sets' lock words in one call, all sets together.
+const SEM_TRIES: u32 = 64;
+
 /// Memory the processes of one tree share (`link::SEG_MAKE`).
 struct Segment {
     id: u64,
@@ -278,6 +281,10 @@ impl Links {
     /// new process's to give back; a set it held for a moment is free again.
     fn sem_undo(&self, pid: u64, heir: Option<u64>) {
         let tree = self.tree_of(pid);
+        // The lock word is the program's to write: one budget of tries for the whole call
+        // (a tree has up to SEG_MAX sets, and this runs with procd's locks held; review 4,
+        // M11). A set whose lock is not had by then is taken as abandoned by its holder.
+        let mut tries = 0;
         for s in self.segments.iter().filter(|s| tree != 0 && s.tree == tree && s.set != 0) {
             let at = s.set;
             // (Its maker may have given the page's memory back since: taken again, or
@@ -292,8 +299,7 @@ impl Links {
             if set.magic.load(Ordering::Acquire) == link::SEM_MAGIC {
                 let _ = set.lock.compare_exchange(pid as u32, 0, Ordering::AcqRel, Ordering::Acquire);
                 // (Held by a living process for a few instructions; never waited for long.)
-                let mut tries = 0;
-                while set.lock.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() && tries < 2000 {
+                while set.lock.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() && tries < SEM_TRIES {
                     prism_rt::sys::yield_now();
                     tries += 1;
                 }
@@ -696,7 +702,10 @@ fn error(errno: u64) -> ipc::Message<'static> {
 fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let interface = parent.iter().find(|p| p.starts_with("vif="));
-    for s in listed {
+    // A tool with `rights = "caller"` lists nothing: it may hold whatever of the
+    // inheritable rights its caller holds.
+    let as_caller: Vec<String> = if listed.iter().any(|s| s == crate::manifest::AS_CALLER) { link::INHERIT.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
+    for s in listed.iter().chain(as_caller.iter()) {
         let s = s.strip_suffix('?').unwrap_or(s);
         // (`vif=` says which network, `net` grants its endpoint.)
         if s == "net"
