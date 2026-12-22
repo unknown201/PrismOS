@@ -464,12 +464,11 @@ def python():
     if r.returncode:
         sys.exit(f'build_python: sdk-add:\n{r.stdout}{r.stderr}')
     # What a Python program starts when it starts `sys.executable`: the same binary with no
-    # library of its own, so it gets its caller's app folder, and with every inheritable
-    # right listed, so it holds what its caller holds (as the shell tools do).
+    # library of its own, so it gets its caller's app folder, and `rights = "caller"`: it
+    # holds what its caller holds and is not started on its own (as the shell tools).
     (programs / 'bin-python.manifest.toml').write_text(
         '# `python` started by a program (sys.executable is /bin/python): its caller\'s app folder and rights.\n'
-        '[program]\nname = "bin-python"\njit = "write-execute"\n\n[[component]]\nname = "bin-python"\nbinary = "python"\n'
-        'services = ["net", "store", "spawn"]\n', newline='\n')
+        '[program]\nname = "bin-python"\nrights = "caller"\n\n[[component]]\nname = "bin-python"\nbinary = "python"\n', newline='\n')
     (programs / 'python-check.manifest.toml').write_text(
         '# `run python-check`: the native CPython runs ports/python/check/hello.py.\n'
         '[program]\nname = "python-check"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "512M"\n\n'
