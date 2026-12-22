@@ -444,4 +444,4 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    qemu_tmp.run('app-compat', main, [OUT / 'app-compat-serial.log', OUT / 'app-compat-qemu.log'])

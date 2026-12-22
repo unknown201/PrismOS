@@ -369,4 +369,4 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    qemu_tmp.run('nginx-check', main, [h.OUT / 'nginx-check-serial.log', h.OUT / 'nginx-check-qemu.log'])

@@ -102,7 +102,7 @@ def serve_fixtures():
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
-STREAM_PORT = 15999  # the stress fixture in the image knows this one
+STREAM_PORT = 15999  # (plus PRISM_TEST_PORTS: two checkouts' runs at once each have their own)
 STREAM_MIB = int(os.environ.get('PRISM_STREAM_MIB', '24'))
 
 
@@ -659,7 +659,8 @@ def main():
                          ('stop signal-target', b'signal-target killed'),
                          ('run signal-isolation gone {tree}', b'signal-isolation: gone ')]
             elif options.stress:
-                serve_stream(STREAM_PORT)
+                # (The fixture is told the port: its last argument.)
+                serve_stream(STREAM_PORT + PORTS)
                 # The prompt can come before pkgd has put the ramdisk's programs in the store:
                 # a first `run` then finds no python-probe ("run: TooShort"), as a lone
                 # PRISM_TEST_STRESS=exitbusy,images did each time here.
@@ -670,13 +671,13 @@ def main():
                 chosen = [c for c in os.environ.get('PRISM_TEST_STRESS', '').split(',') if c]
                 # Cases that listen on localhost run in a workload with a network of its own
                 # (loopback-check-a: `run` takes the arguments for this run).
-                cases = [(f'run {"loopback-check-a" if case in LOCALHOST_CASES else "python-probe"} -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
+                cases = [(f'run {"loopback-check-a" if case in LOCALHOST_CASES else "python-probe"} -S -B /stress.py {case} {seconds} {STREAM_PORT + PORTS}', f'python-probe: stress {case} OK'.encode())
                          if case != 'wssource' else ('run ws-proxy-check', b'python-probe: stress wssource OK')
                          for case, seconds, _ in STRESS_CASES if (not chosen and case != 'wssource') or case in chosen]
                 # camlike (a steady camera-like load, for CPU comparisons with
                 # PRISM_TEST_PROF): only when asked for by name.
                 if 'camlike' in chosen:
-                    cases.append((f'run python-probe -S -B /stress.py camlike {os.environ.get("PRISM_CAMLIKE_SECONDS", "45")}', b'python-probe: stress camlike OK'))
+                    cases.append((f'run python-probe -S -B /stress.py camlike {os.environ.get("PRISM_CAMLIKE_SECONDS", "45")} {STREAM_PORT + PORTS}', b'python-probe: stress camlike OK'))
                 # ws-proxy-check (nginx and the source) keeps nginx running: stop it after.
                 for i in [i for i, (c, _) in enumerate(cases) if c == 'run ws-proxy-check'][::-1]:
                     cases.insert(i + 1, ('stop ws-proxy-check', b'ws-proxy-check: stopping'))
@@ -812,8 +813,7 @@ def main():
                     cases.append(('run python-probe -S -B /bench/oom.py', b'oom-check: OK'))
                 cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
                 # /stream.py takes the port, so it moves with PRISM_TEST_PORTS: two checkouts'
-                # runs at once each reach their own server (the stress fixture's 15999 is
-                # built into the image).
+                # runs at once each reach their own server (as the stress fixture's does).
                 serve_stream(STREAM_PORT + PORTS)
                 cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT + PORTS} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
                 # sendfile to a reader that is slow (the send buffer fills): a blocking socket
@@ -1028,9 +1028,11 @@ def main():
                         assert b'outbound refused: its manifest declares no network (add "net" to its services)' in data, data.decode(errors='replace')[-3000:]
                         assert b'no network declared (no `net`, no [[network]]): it gets no outbound network' in data, data.decode(errors='replace')[-3000:]
                 if '/stress.py' in command:
-                    case = command.split()[-2]
+                    case = command.split('/stress.py ', 1)[1].split()[0]
                     try:
-                        check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))
+                        # (camlike is no case of the table: it has no limits to check.)
+                        for limits in [l for c, _, l in STRESS_CASES if c == case]:
+                            check_latency(case, data, limits)
                     except AssertionError as e:
                         if case not in KNOWN_FAILURES:
                             raise
@@ -1156,4 +1158,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    qemu_tmp.run('linux-loader', main, [OUT / 'linux-loader-serial.log', OUT / 'linux-loader-qemu.log'])
