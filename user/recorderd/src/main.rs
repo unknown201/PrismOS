@@ -39,6 +39,17 @@ const STORE: CapSlot = slots::ARG6;
 /// Notification bits of a camera thread: its timer, its connection.
 const BIT_TIMER: u64 = 1;
 const BIT_NET: u64 = 2;
+/// A connection's thread, having taken data, lets this long pass before it takes more:
+/// what arrives meanwhile waits in netd's buffer and comes in one read. Woken by every
+/// arrival, the ten streams of VM 136's five cameras cost about 3 wake-ups, 6 IPC calls
+/// and their cross-CPU signals per packet. The window below holds far more than
+/// 10 ms of any of them.
+const GATHER_MS: u64 = 10;
+const BIT_GATHER: u64 = 4;
+/// Receive window asked of netd per camera connection (KiB; netd's default is 128).
+const RECV_WINDOW_KIB: u64 = 256;
+/// Wake-ups and reads of the camera threads (with data, empty), for the minute's line.
+static READS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// One bulk receive takes at most this much (netd's receive buffer is 128 KiB).
 const RECV_BYTES: usize = 128 << 10;
 /// A stream that sends nothing for this long is made again.
@@ -467,7 +478,7 @@ struct Tcp {
 impl Tcp {
     /// Connect and wait until the connection is up (10 s).
     fn open(ep: CapSlot, ip: u32, port: u16, ntf: CapSlot, frame: (CapSlot, u64)) -> Result<Tcp, String> {
-        let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(ep).map_err(|e| format!("netd: {e:?}"))?;
+        let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).word(0).word(RECV_WINDOW_KIB).call(ep).map_err(|e| format!("netd: {e:?}"))?;
         if r.label() != 0 {
             return Err(format!("cannot connect to {}:{port}", dotted(ip)));
         }
@@ -505,8 +516,8 @@ impl Tcp {
     }
 
     /// Everything netd holds for the connection, in one call: the bytes (empty: nothing
-    /// yet) and whether the camera closed.
-    fn recv(&self) -> Result<(&[u8], bool), String> {
+    /// yet), whether the camera closed and whether more is waiting already.
+    fn recv(&self) -> Result<(&[u8], bool, bool), String> {
         let r = ipc::Message::new(net::TCP_RECV_FRAME).word(self.h).word(RECV_BYTES as u64).word(0).word(1).cap(self.frame).call(self.ep).map_err(|e| format!("netd: {e:?}"))?;
         if r.label() != 0 {
             return Err(String::from("the connection broke"));
@@ -515,7 +526,9 @@ impl Tcp {
         // SAFETY: the frame is RECV_BYTES long and mapped at `va` for this thread's life;
         // netd wrote its first n bytes before it replied.
         let data = unsafe { core::slice::from_raw_parts(self.va as *const u8, n) };
-        Ok((data, n == 0 && r.word(0) & 0xff == net::TCP_FINISHED))
+        READS[if n == 0 { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+        let more = (r.word(0) >> 8) & net::READY_RECV != 0;
+        Ok((data, n == 0 && r.word(0) & 0xff == net::TCP_FINISHED, more))
     }
 }
 
@@ -595,8 +608,10 @@ fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) ->
     let mut segments = Vec::new();
     loop {
         // Take all there is; then sleep until netd says more came, a second at most.
+        READS[0].fetch_add(1, Ordering::Relaxed);
+        let mut took = false;
         loop {
-            let (data, finished) = tcp.recv()?;
+            let (data, finished, more) = tcp.recv()?;
             if finished {
                 if let Some(s) = session.finish() {
                     let _ = store_segment(camera, &s);
@@ -606,6 +621,7 @@ fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) ->
             if data.is_empty() {
                 break;
             }
+            took = true;
             last_data = sys::uptime_ms();
             out.clear();
             let resyncs = session.resyncs;
@@ -643,6 +659,11 @@ fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) ->
                         }
                     }
                 }
+            }
+            // netd said nothing more is waiting: no empty read to find that out (what
+            // comes later signals the notification, and the wait below returns at once).
+            if !more {
+                break;
             }
         }
         if session.playing() && !said_playing {
@@ -686,6 +707,25 @@ fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) ->
         if !timer_pending {
             let _ = ipc::timer_set(ntf, 1000, BIT_TIMER);
             timer_pending = true;
+        }
+        // Data came: gather for GATHER_MS before the next read, whatever netd signals
+        // meanwhile (the second's timer is kept count of here as well).
+        // Nothing signalled while gathering: no read to find nothing, the wait below.
+        let mut seen = 0;
+        if took && GATHER_MS != 0 && ipc::timer_set(ntf, GATHER_MS, BIT_GATHER).is_ok() {
+            loop {
+                let bits = ipc::wait(ntf).unwrap_or(BIT_GATHER | BIT_NET);
+                seen |= bits;
+                if bits & BIT_TIMER != 0 {
+                    timer_pending = false;
+                }
+                if bits & BIT_GATHER != 0 {
+                    break;
+                }
+            }
+            if seen & BIT_NET != 0 {
+                continue;
+            }
         }
         if ipc::wait(ntf).unwrap_or(0) & BIT_TIMER != 0 {
             timer_pending = false;
@@ -917,6 +957,10 @@ fn main(_arg: u64) {
                 dprintln!("recorderd: in 60 s: {} segment(s), {} KiB stored, {} connection(s) made", now[0] - last[0], (now[1] - last[1]) >> 10, now[2] - last[2]);
             }
             last = now;
+            let reads = [READS[0].swap(0, Ordering::Relaxed), READS[1].swap(0, Ordering::Relaxed), READS[2].swap(0, Ordering::Relaxed)];
+            if reads[0] != 0 {
+                dprintln!("recorderd: in 60 s: camera threads woke {} times and read {} times with data, {} empty", reads[0], reads[1], reads[2]);
+            }
             let decoded = [DECODED[0].swap(0, Ordering::Relaxed), DECODED[1].swap(0, Ordering::Relaxed)];
             if decoded != [0, 0] {
                 dprintln!("recorderd: in 60 s: {} picture(s) left for Frigate, {} not decoded", decoded[0], decoded[1]);
