@@ -1241,7 +1241,7 @@ pub mod net {
     /// The interface comes up under that id again, so the capabilities its workload holds
     /// (badged with the id) reach it again. Refused for an id this netd could have handed
     /// out itself, one in use, or a shared MAC up under another id. Reply label 0, no cap.
-    pub const VIF_RESTORE: u64 = 56;
+    pub const VIF_RESTORE: u64 = 57;
     /// Who is at the other end of a connection: data[0] = handle. Reply label 0: data[0] =
     /// the peer's principal on the internal network (0: not an internal peer, or unknown),
     /// data[1] = its IPv4 address, data[2] = its port.
