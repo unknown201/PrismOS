@@ -1754,7 +1754,8 @@ impl Server<'_> {
 
     fn read_frame(&mut self, h: u64, off: u64, len: usize, frame: CapSlot, frame_off: usize) -> R<usize> {
         let (_, pages) = mem::frame_info(frame).map_err(|_| (EINVAL, String::from("not a frame")))?;
-        if frame_off + len > (pages * 4096) as usize {
+        // (Checked: a sum that wrapped passed this test, in a build without overflow checks.)
+        if frame_off.checked_add(len).is_none_or(|end| end > (pages * 4096) as usize) {
             return fail(EINVAL, "frame smaller than the length");
         }
         let va = mem::map_frame(frame, pages, Rights::RW).map_err(|_| (EIO, String::from("map frame")))?;

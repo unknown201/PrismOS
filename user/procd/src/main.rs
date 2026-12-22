@@ -2428,7 +2428,7 @@ fn serve(ep: CapSlot) -> ! {
                 let n = msg.bytes_at(2, &mut scratch);
                 let mut t = TABLE.lock();
                 match t.transfers.iter_mut().find(|x| x.id == id) {
-                    Some(x) if offset + n <= x.total => {
+                    Some(x) if offset.checked_add(n).is_some_and(|end| end <= x.total) => {
                         // SAFETY: blob_va maps `total` writable bytes owned by this transfer.
                         unsafe { core::ptr::copy_nonoverlapping(scratch.as_ptr(), (x.blob_va + offset as u64) as *mut u8, n) };
                         x.received += n;

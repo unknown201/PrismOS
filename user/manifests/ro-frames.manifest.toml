@@ -1,6 +1,8 @@
 # Test (tools/test_linux_loader.py --python): read-only views of a frame given where a
 # service writes into the caller's frame (casd READ_FRAME, procd PIPE_SHARE): refused with
 # an error, and each service keeps serving (MemMap refuses rights a capability lacks).
+# Also (review 4, H1 and H2): a place in the frame whose sum with the length wraps is
+# refused by casd READ_FRAME and netd UDP_SENDTO, and each keeps serving.
 [program]
 name = "ro-frames"
 singleton = true
@@ -11,5 +13,5 @@ machine = false
 name = "ro-frames"
 binary = "hello"
 args = "--ro-frames"
-services = ["store", "spawn"]
+services = ["store", "spawn", "net"]
 movable = false
