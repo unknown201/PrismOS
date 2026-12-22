@@ -895,6 +895,29 @@ impl Server<'_> {
         if self.acc.may_use(word, self.c) { Ok(()) } else { fail(EBADF, "not a handle of yours") }
     }
 
+    /// The process a request names as the holder of a handle or a watch is one procd
+    /// named for the caller's principal.
+    fn own_process(&self, pid: u64) -> R<()> {
+        if self.acc.is_process_of(pid, self.c) {
+            return Ok(());
+        }
+        dprintln!("casd: principal {} named process {pid} as a holder: not one procd started for it; refused", self.c.principal);
+        fail(EINVAL, "the process named is not one of the caller's")
+    }
+
+    /// A write or a truncate through a handle: the caller may still write the file (the
+    /// handle outlives the tag or the rule that allowed the open, the right does not). A
+    /// file removed while open has nothing left to ask: its holders keep what they had.
+    fn still_writable(&mut self, word: u64) -> R<()> {
+        if word & s::NODE != 0 || self.c.class == Class::Machine {
+            return Ok(());
+        }
+        match self.pool.node_of(Handle(word)).ok().filter(|id| self.pool.owner_tags(*id).is_ok()) {
+            Some(id) => self.writable(id),
+            None => Ok(()),
+        }
+    }
+
     /// Whether a folder shows to the caller: it leads to (or is in) its home, or it holds
     /// something the caller may read among the first `budget` entries looked at.
     fn folder_visible(&mut self, path: &str, budget: &mut usize) -> bool {
@@ -1207,6 +1230,7 @@ impl Server<'_> {
                     }
                     return fail(e, if e == EMFILE { "too many open files in this workload" } else { "too many open files for this person" });
                 }
+                self.own_process(w[2])?;
                 let before = if w[1] & s::OPEN_TRUNC != 0 && w[1] & s::OPEN_WRITE != 0 { Some((self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?)) } else { None };
                 let h = self.pool.open(w[0], Self::open_flags(w[1])).map_err(errno)?;
                 if let Some((owner, old)) = before {
@@ -1223,6 +1247,7 @@ impl Server<'_> {
             }
             s::WRITE => {
                 self.target(w[0], true)?;
+                self.still_writable(w[0])?;
                 let id = self.node_of_word(w[0])?;
                 let (owner, old) = self.quota_room(id, self.write_place(w[0], w[1]), q.data.len() as u64)?;
                 let size = self.write(w[0], w[1], &q.data)?;
@@ -1243,6 +1268,7 @@ impl Server<'_> {
                 r.map(|size| words(&[w[2], size]))
             }
             s::TRUNCATE => {
+                self.still_writable(w[0])?;
                 let id = self.node_of_word(w[0])?;
                 let (owner, old) = self.quota_room(id, 0, w[1])?;
                 if w[0] & s::NODE != 0 { self.pool.truncate_at(w[0] & !s::NODE, w[1]) } else { self.pool.truncate(Handle(w[0]), w[1]) }.map_err(errno)?;
@@ -1269,6 +1295,7 @@ impl Server<'_> {
                 if !self.acc.may_use(w[0], self.c) {
                     return fail(EBADF, "not a handle of yours");
                 }
+                self.own_process(w[1])?;
                 let held = self.acc.holds(w[0], w[1]);
                 if !self.acc.leave(w[0], w[1]) {
                     if !held && !self.acc.shared(w[0]) {
@@ -1292,6 +1319,7 @@ impl Server<'_> {
                 if !self.acc.may_use(w[0], self.c) {
                     return fail(EBADF, "not a handle of yours");
                 }
+                self.own_process(w[1])?;
                 let done = if q.label == s::LEND { self.acc.lend(w[0], w[1]) } else { self.acc.join(w[0], w[1]) };
                 if !done {
                     return fail(ESTALE, if q.label == s::LEND { "not a holder of this handle" } else { "nothing of this handle is on its way" });
@@ -1544,6 +1572,8 @@ impl Server<'_> {
                     fail(EINVAL, "not a notification")
                 } else if self.c.class == Class::Guest {
                     fail(EACCES, "guests cannot watch")
+                } else if let Err(e) = self.own_process(w[1]) {
+                    Err(e)
                 } else {
                     self.resolve(&q.text).map(|_| ())
                 };
@@ -1797,6 +1827,7 @@ impl Server<'_> {
     /// WRITE_FRAME with the access check and the owner's quota.
     fn write_frame_checked(&mut self, h: u64, off: u64, len: u64, frame: CapSlot) -> R<u64> {
         self.target(h, true)?;
+        self.still_writable(h)?;
         let id = self.node_of_word(h)?;
         let (owner, old) = self.quota_room(id, self.write_place(h, off), len)?;
         let size = self.write_frame(h, off, len as usize, frame)?;
