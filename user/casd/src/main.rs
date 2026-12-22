@@ -1236,13 +1236,30 @@ impl Server<'_> {
                     }
                     return fail(e, if e == EMFILE { "too many open files in this workload" } else { "too many open files for this person" });
                 }
-                self.own_process(w[2])?;
+                // The holder: the caller's own process, or nobody when this store does not
+                // know the process (the caller on another node names its pid there; so
+                // can a program here, and such a handle is its principal's to lose, see
+                // `Access::loose`). A process of another principal's is refused.
+                let kind = self.acc.holder_kind(w[2], self.c);
+                if kind == access::Holder::Other {
+                    self.own_process(w[2])?;
+                }
+                let holder = if kind == access::Holder::Own { w[2] } else { 0 };
                 let before = if w[1] & s::OPEN_TRUNC != 0 && w[1] & s::OPEN_WRITE != 0 { Some((self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?)) } else { None };
                 let h = self.pool.open(w[0], Self::open_flags(w[1])).map_err(errno)?;
                 if let Some((owner, old)) = before {
                     self.settle(w[0], owner, old);
                 }
-                self.acc.opened(h.0, self.c, w[2]);
+                self.acc.opened(h.0, self.c, holder);
+                if kind == access::Holder::Unknown {
+                    let (n, taken, near) = self.acc.loose(h.0, self.c.principal);
+                    if taken <= 8 || taken.is_power_of_two() {
+                        dprintln!("casd: principal {} opened a file as process {}, which procd named nobody's here: held by nobody, counted for the principal ({n} such now, {taken} taken since the start)", self.c.principal, w[2]);
+                    }
+                    if near {
+                        dprintln!("casd: principal {} holds {n} files held by nobody, which nears its limit of {} open files; only their close releases them", self.c.principal, access::HANDLES_PER_PERSON);
+                    }
+                }
                 let size = self.pool.size(w[0]).map_err(errno)?;
                 Ok(words(&[h.0, size]))
             }
@@ -1301,7 +1318,10 @@ impl Server<'_> {
                 if !self.acc.may_use(w[0], self.c) {
                     return fail(EBADF, "not a handle of yours");
                 }
-                self.own_process(w[1])?;
+                // (A handle held by nobody is closed by whoever may use it.)
+                if !self.acc.is_loose(w[0]) {
+                    self.own_process(w[1])?;
+                }
                 let held = self.acc.holds(w[0], w[1]);
                 if !self.acc.leave(w[0], w[1]) {
                     if !held && !self.acc.shared(w[0]) {

@@ -18,6 +18,13 @@ step images env PRISM_TEST_STRESS=exitbusy,images python tools/test_linux_loader
 # The live-view case needs a forwarded address: a boot of its own.
 step wssource env PRISM_TEST_STRESS=wssource python tools/test_linux_loader.py --stress
 step isolation python tools/test_linux_loader.py --isolation
+# The host's fallback, every Linux program under the one node-wide linuxd (fw_cfg
+# linux-instance=0), with SQLite on a store mount: files opened by linuxd for a program's
+# principal (security review 4, M3 refused them once). Needs the Python test image with
+# the SQLite library (python tools/build_python_probe.py --sqlite, then cargo xtask build).
+# linuxd is named to the store for the principal: none of its handles is "held by nobody".
+step instance0-sqlite env PRISM_LINUX_INSTANCE=0 python tools/test_linux_loader.py --python --sqlite
+if grep -a -q "held by nobody" out/linux-loader-serial.log; then echo "== instance0-sqlite: FAILED: a handle of the node-wide linuxd was held by nobody" >> $R/summary.txt; fi
 # The same two in a build with anonymous-object memory (PRISM_ANON_MEM=1, a build-time
 # switch of linuxd; VM 136 runs that build): --python then has its out-of-memory part
 # (oom-check) and --isolation expects that build's out-of-memory line. Then the build
