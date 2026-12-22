@@ -1,0 +1,13 @@
+# Test: posix-check as a hostile program (user/posix-check/src/hostile.rs).
+# `run posix-hostile-offer`: with no network it offers socket numbers and becomes c-hello;
+# procd prints "... is on no network: none handed on" (security review 4, M2).
+[program]
+name = "posix-hostile-offer"
+memory = "128M"
+
+[[component]]
+name = "posix-hostile-offer"
+binary = "posix-check"
+args = "hostile offer"
+exec = "c-hello"
+services = ["store", "spawn"]
