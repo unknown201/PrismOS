@@ -1440,7 +1440,9 @@ fn serve(ep: CapSlot) -> ! {
                             if let Some(&share) = rest.first() {
                                 share::adopt_owner(msg.word(0), share);
                             }
-                            ipc::Message::new(0)
+                            // This process, for procd to name to the store: files opened
+                            // with the owner's capability name it as their holder.
+                            ipc::Message::new(0).word(thread::process_kernel_pid(prism_abi::slots::SELF_PROCESS).unwrap_or(0))
                         }
                     }
                     _ => {
