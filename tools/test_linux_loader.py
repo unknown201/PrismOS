@@ -32,6 +32,10 @@ SERIAL = 14655 + PORTS
 # own wake-up latency (its 30 s summary, `wake-up latency in 30 s`) the case must keep:
 # the pass criterion where end-to-end timing under emulation would measure CPU share.
 STRESS_CASES = [
+    # The browser live view: a WebSocket through the real nginx from a go2rtc-like source.
+    # Its workload must get 10.0.2.16 or .17 (the forwarded addresses): so it runs first
+    # (after other workloads with a network it gets .18 and the suite stopped here).
+    ('wssource', 40, {}),
     ('framepipe', 40, {'waker': 200, 'mailbox': 200, 'event': 200}),
     ('timers', 40, {'deadlines': 200}),
     ('mixed', 40, {'deadlines': 200}),
@@ -56,10 +60,6 @@ STRESS_CASES = [
     ('relay', 20, {}),
     # A server's download to the host (nginx sending a recording): MiB/s, a figure.
     ('sendrate', 30, {}),
-    # The browser live view: a WebSocket through the real nginx from a go2rtc-like source.
-    # Its workload must get 10.0.2.16 or .17 (the forwarded addresses): run it first or
-    # alone (PRISM_TEST_STRESS=wssource), after other workloads it gets .18.
-    ('wssource', 40, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
