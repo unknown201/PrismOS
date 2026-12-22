@@ -87,10 +87,11 @@ def main():
             # posix-tools first: PostgreSQL's package needs it, and says so by itself below.
             order = [n for n in ('tzdata', 'node', 'python', 'nginx-native', 'postgres', 'posix-tools') if n in offered]
             for name in order:
-                m = sl.command(f'pkg install {name}', rb'(?:pkgd: installed ' + name.encode() + rb' [^\r\n]*|pkg install: [^\r\n]*|[^\r\n]*already installed[^\r\n]*)' + EOL, 600)
+                m = sl.command(f'pkg install {name}', rb'(?:pkgd: installed ' + name.encode() + rb' [^\r\n]*|pkg install: [^\r\n]*|installed ' + name.encode() + rb' bundled[^\r\n]*)' + EOL, 600)
                 line = m[0].decode().strip()
                 print('native-pkg:', line, flush=True)
-                if 'already installed' not in line:
+                # ("bundled": it came with a package that needs it, as posix-tools with postgres.)
+                if f'installed {name} bundled' not in line:
                     assert f'installed {name} {offered[name]} ' in line and line.endswith('stored)'), f'{name} is not in the store at {offered[name]}'
                 sl.read_for(2)
                 for command, expect in RUNS[name]:
