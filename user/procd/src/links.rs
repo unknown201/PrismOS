@@ -953,13 +953,23 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     (Some((id, has)), _) => ipc::Message::new(0).word(id).word(has).word(0),
                     (None, _) if flags & link::SEG_CREATE == 0 && key != 0 => error(ENOENT),
                     (None, _) if l.segments.iter().filter(|s| s.tree == tree).count() >= link::SEG_MAX => error(28),
-                    (None, Some(&object)) if pages != 0 && matches!(cap::identify(object), Ok((prism_abi::ObjectKind::AnonMem, _))) => match cap::copy(0, object, 0, Rights::ALL) {
+                    // A semaphore set is a page procd reads and writes when a process ends
+                    // (`sem_undo`), with its locks held: a frame, whose page is there from
+                    // the moment it was made and stays while a capability to it does.
+                    // Never anonymous memory: its pages are made at the first touch from
+                    // its maker's budget and can be given back by any holder, and a
+                    // touch that finds no page ends the thread that made it (review 4, H4).
+                    (None, Some(&object)) if pages != 0 && match cap::identify(object) {
+                        Ok((prism_abi::ObjectKind::Frame, _)) => flags & link::SEG_SEM != 0 && pages == 1 && mem::frame_info(object).is_ok_and(|(_, n)| n == 1),
+                        Ok((prism_abi::ObjectKind::AnonMem, _)) => flags & link::SEG_SEM == 0,
+                        _ => false,
+                    } => match cap::copy(0, object, 0, Rights::ALL) {
                         Ok(kept) => {
                             let id = l.next_id;
                             l.next_id += 1;
                             // (Mapped once, here: a plain shared page of a workload is never
                             // mapped in procd.)
-                            let set = if flags & link::SEG_SEM != 0 && pages == 1 { mem::map_anywhere(kept, Rights::RW, 0, 1).unwrap_or(0) } else { 0 };
+                            let set = if flags & link::SEG_SEM != 0 { mem::map_anywhere(kept, Rights::RW, 0, 1).unwrap_or(0) } else { 0 };
                             // The set's page is read here when a process of the tree
                             // ends (`sem_undo`): its memory is taken from the maker's
                             // budget now, or the set is not made.

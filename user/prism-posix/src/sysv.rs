@@ -52,7 +52,13 @@ const ENOSPC: i64 = 28;
 fn make(space: u64, key: i64, pages: u64, flags: i64) -> Result<(u64, u64), i64> {
     let create = key == 0 || flags & IPC_CREAT != 0;
     let key = if key == 0 { 0 } else { space | key as u32 as u64 };
-    let object = if create { Some(mem::anon_create(slots::MEMORY_POOL, pages.max(1)).map_err(|_| ENOMEM)?) } else { None };
+    // A semaphore set is one frame (its page is there at once, from this program's
+    // budget): procd reads it when a process ends, and takes nothing else for a set.
+    let object = match (create, space == SEM) {
+        (false, _) => None,
+        (true, true) => Some(mem::alloc_frames(1).map_err(|_| ENOMEM)?),
+        (true, false) => Some(mem::anon_create(slots::MEMORY_POOL, pages.max(1)).map_err(|_| ENOMEM)?),
+    };
     let mut m = ipc::Message::new(link::SEG_MAKE).word(key).word(pages).word(if create { link::SEG_CREATE } else { 0 } | if flags & IPC_EXCL != 0 { link::SEG_EXCLUSIVE } else { 0 } | if space == SEM { link::SEG_SEM } else { 0 });
     if let Some(o) = object {
         m = m.cap(o);
