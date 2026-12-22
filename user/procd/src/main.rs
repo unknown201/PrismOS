@@ -879,6 +879,11 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             jit_wx: services.iter().any(|s| s == "jit-wx"),
             interp: libc.as_deref(),
             fork: child.and_then(|c| c.fork.as_ref()),
+            // The store takes a holder only from procd's word (review 4, M3): said
+            // before the program's first thread runs, or its first open is refused.
+            before_start: Some(&|process| {
+                store_named(process, badge, services);
+            }),
         },
     )}).map(LinuxSpawn::Native)
     };
@@ -910,6 +915,8 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
         t.next_pid - 1
     });
     let _ = thread::process_set_exit_notification(cap, t.exit_ntf, 1);
+    // (Said already for a program the loader started, before its first thread ran; here
+    // for a Linux program's process under the node-wide linuxd, and for the pid.)
     let kpid = store_named(cap, badge, services);
     // Its parent's open store files are its own too: said to the store here, by procd,
     // before the parent's request returns (the parent cannot have closed one yet).
@@ -1202,6 +1209,9 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         diagnostics: auth::is_machine(badge),
         interp: None,
         fork: None,
+        before_start: Some(&|process| {
+            store_named(process, badge, services);
+        }),
         // It makes its program's process and their forks.
         spawn: true,
         // linuxd maps its programs' code into them, never executable code into itself.
@@ -1266,7 +1276,22 @@ fn send_owner(badge: u64, services: &[String], pool: CapSlot, access: StoreAcces
             m = m.cap(s);
         }
         match m.call(LINUXD) {
-            Ok(r) if r.label() == 0 => Ok(()),
+            Ok(r) if r.label() == 0 => {
+                // The node-wide linuxd opens the owner's files with the capability just
+                // given and names itself as their holder: the store takes a holder only
+                // from procd's word (review 4, M3), so procd says it, for this owner. The
+                // pid is linuxd's own word, a service of the machine's that init started;
+                // no program's request reaches this line.
+                let principal = match access {
+                    StoreAccess::Full => Some(auth::principal_of(as_owner)),
+                    StoreAccess::RootfsOnly => Some(auth::P_READER),
+                    StoreAccess::None => None,
+                };
+                if let (Some(p), pid) = (principal, r.word(0)) && pid != 0 {
+                    let _ = prism_store::Store(STORE).agent(pid, p);
+                }
+                Ok(())
+            }
             Ok(r) => {
                 let mut b = [0u8; 120];
                 let n = r.bytes_at(0, &mut b);

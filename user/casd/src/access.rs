@@ -162,6 +162,9 @@ pub struct Access {
     open: BTreeMap<u32, usize>,
     /// The processes procd named: kernel pid to (workload, principal).
     procs: BTreeMap<u64, (u64, u32)>,
+    /// The node-wide linuxd, per principal it opens files for (`store::AGENT`, procd's
+    /// word): (kernel pid, principal).
+    agents: alloc::collections::BTreeSet<(u64, u32)>,
     workloads: BTreeMap<u64, Workload>,
     /// Per owner: (bytes of current content, live nodes).
     usage: BTreeMap<u32, (u64, u64)>,
@@ -335,7 +338,15 @@ impl Access {
     /// by a process that is nobody's is counted in no workload and released by no
     /// process's end (review 4, M3). The machine's own services are not named.
     pub fn is_process_of(&self, pid: u64, c: Caller) -> bool {
-        c.class == Class::Machine || self.procs.get(&pid).is_some_and(|&(_, owner)| owner == c.principal)
+        c.class == Class::Machine || self.procs.get(&pid).is_some_and(|&(_, owner)| owner == c.principal) || self.agents.contains(&(pid, c.principal))
+    }
+
+    /// procd's word (`store::AGENT`): the node-wide linuxd, process `pid`, opens files
+    /// for `principal`'s Linux programs.
+    pub fn agent(&mut self, pid: u64, principal: u32) {
+        if pid != 0 && self.agents.len() < 4096 {
+            self.agents.insert((pid, principal));
+        }
     }
 
     /// `holder`: the process that opened it, if it said (`store::OPEN`).
