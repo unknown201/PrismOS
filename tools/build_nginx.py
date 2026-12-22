@@ -354,12 +354,12 @@ def stage():
         '[program]\nname = "nginx-native"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "256M"\nnetwork = "dhcp"\n\n'
         f'[[component]]\nname = "nginx-native"\nbinary = "nginx-native"\napp = "nginx-app.tar"\n{RIGHTS}',
         also=[('bin-nginx', '# `nginx` started by a program (/bin/nginx): its caller\'s app folder and rights.\n'
-                            f'[program]\nname = "bin-nginx"\n\n[[component]]\nname = "bin-nginx"\nbinary = "nginx-native"\n{RIGHTS}')])
+                            f'[program]\nname = "bin-nginx"\nrights = "caller"\n\n[[component]]\nname = "bin-nginx"\nbinary = "nginx-native"\n')])
     add('nginx-backend',
         '# The backend of `run nginx-check` (ports/nginx/check/backend.c).\n'
         f'[program]\nname = "nginx-backend"\nmemory = "64M"\nnetwork = "dhcp"\n\n[[component]]\nname = "nginx-backend"\nbinary = "nginx-backend"\n{RIGHTS}',
         also=[('bin-nginx-backend', '# The backend of `run nginx-check` as /bin/nginx-backend: its caller\'s app folder and rights.\n'
-                                    f'[program]\nname = "bin-nginx-backend"\n\n[[component]]\nname = "bin-nginx-backend"\nbinary = "nginx-backend"\n{RIGHTS}')])
+                                    f'[program]\nname = "bin-nginx-backend"\nrights = "caller"\n\n[[component]]\nname = "bin-nginx-backend"\nbinary = "nginx-backend"\n')])
     add('nginx-check',
         '# `run nginx-check`: the native nginx with a backend behind it (ports/nginx/check/nginx-check.sh),\n'
         '# asked from the build PC by tools/test_nginx_native.py.\n'
