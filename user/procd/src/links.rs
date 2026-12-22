@@ -536,8 +536,11 @@ pub struct Start {
 
 /// What a forking process handed over for its child (procd's received copies).
 pub struct Fork {
-    /// The snapshot: an anonymous-memory object, its table first.
+    /// The snapshot: an anonymous-memory object, its table first. procd maps its pages
+    /// into the child and reads none of them.
     pub snap: CapSlot,
+    /// The table once more, in a frame: what procd reads.
+    pub table: CapSlot,
     /// A clone of the object the parent's `mmap` regions are ranges of, if it has one.
     pub arena: Option<CapSlot>,
     /// Where the child's thread starts, its stack pointer and its argument.
@@ -949,11 +952,11 @@ pub extern "C" fn serve(_arg: u64) -> ! {
             }
             link::FORK => {
                 let n = words[0] as usize;
-                // The block, the console and the snapshot; the clone of its mapped memory if it has any.
+                // The block, the console, the snapshot and its table; the clone of its mapped memory if it has any.
                 match caps.as_slice() {
-                    [block, console, snap, rest @ ..] if n <= link::SPAWN_PIPES => {
+                    [block, console, snap, table, rest @ ..] if n <= link::SPAWN_PIPES => {
                         let pipes: Vec<(u64, u64)> = (0..n).map(|i| msg.word(1 + i)).map(|w| (w & 0xffff_ffff, w >> 32)).collect();
-                        let mem = Fork { snap: *snap, arena: rest.first().copied(), entry: msg.word(1 + n), stack: msg.word(2 + n), arg: msg.word(3 + n) };
+                        let mem = Fork { snap: *snap, table: *table, arena: rest.first().copied(), entry: msg.word(1 + n), stack: msg.word(2 + n), arg: msg.word(3 + n) };
                         match fork(caller, pipes, *block, Some(*console), mem) {
                             Ok(pid) => {
                                 // The child has what its parent had attached. (Before
