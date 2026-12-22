@@ -783,6 +783,8 @@ pub fn top(con: &Console) {
     let _ = write!(o, "futex: {waits} waits, {wakes} wakes, {timeouts} timeouts, {parked} parked now; inboxes with undrained messages: {pending:#b}\r\n");
     let (free, total, tables) = sys::mem_stats();
     let _ = write!(o, "frames: {} MiB free of {} MiB; page tables {} MiB\r\n", free * 4 / 1024, total * 4 / 1024, tables * 4 / 1024);
+    let (heap_used, heap_size) = sys::kernel_heap();
+    let _ = write!(o, "kernel heap: {} of {} MiB in use\r\n", heap_used >> 20, heap_size >> 20);
     drop(o);
     // Processes, every node, sorted by CPU time.
     let mut rows: Vec<(u64, String, String, String)> = Vec::new();

@@ -2162,7 +2162,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 let v = c.swap(0, Ordering::Relaxed);
                 (v > 0).then(|| alloc::format!("{n} {v}"))
             }).collect();
-            dprintln!("linuxd: memory calls in 30 s: {} maps, {} unmaps, {} lazy unmaps, {} protects; mm by site: {}", c[0], c[1], c[2], c[3], sites.join(", "));
+            let (heap_used, heap_size) = prism_rt::sys::kernel_heap();
+            dprintln!("linuxd: memory calls in 30 s: {} maps, {} unmaps, {} lazy unmaps, {} protects; mm by site: {}; kernel heap {} of {} KiB in use", c[0], c[1], c[2], c[3], sites.join(", "), heap_used >> 10, heap_size >> 10);
             // Children's ends not yet delivered to their parents (soak 89: a parent polled
             // wait4 for ever for one): how many, and how long the oldest has waited.
             let (pending, oldest) = {

@@ -44,7 +44,11 @@ pub fn init(info: &BootInfo) {
     unsafe { HEAP.lock().init(virt.as_mut_ptr::<u8>(), size) };
 }
 
-#[allow(dead_code)]
+/// (in use, size), unless the heap is locked (a panic inside the allocator).
+pub fn try_stats() -> Option<(usize, usize)> {
+    HEAP.try_lock().map(|h| (h.used(), h.size()))
+}
+
 pub fn used() -> usize {
     HEAP.lock().used()
 }

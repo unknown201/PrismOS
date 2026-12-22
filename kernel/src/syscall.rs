@@ -362,6 +362,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let (free, total) = crate::mm::frame::stats();
             f.rdx = total as u64;
             f.rsi = crate::mm::frame::TABLE_FRAMES.load(core::sync::atomic::Ordering::Relaxed) as u64;
+            // r8, r9 = the kernel heap's bytes in use and its size.
+            f.r8 = crate::mm::heap::used() as u64;
+            f.r9 = crate::mm::heap::size() as u64;
             ok(free as u64)
         }
         Syscall::ProcGetStats => {

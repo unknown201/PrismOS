@@ -243,6 +243,18 @@ pub fn kernel_stats() -> (u64, u64, u64, u64, u64) {
 }
 
 /// Physical memory: (free frames, total frames, frames holding page tables).
+/// The kernel heap: (bytes in use, its size). Kernel objects, capability tables and
+/// mapping records live there; it does not grow.
+pub fn kernel_heap() -> (u64, u64) {
+    let used: u64;
+    let size: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") Syscall::MemStats as u64 as i64 => _,
+             out("rcx") _, out("r11") _, out("rdx") _, out("rsi") _, out("r8") used, out("r9") size, options(nostack));
+    }
+    (used, size)
+}
+
 pub fn mem_stats() -> (u64, u64, u64) {
     let ret: i64;
     let total: u64;
