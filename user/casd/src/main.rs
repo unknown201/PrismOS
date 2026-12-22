@@ -898,7 +898,13 @@ impl Server<'_> {
         if self.acc.is_process_of(pid, self.c) {
             return Ok(());
         }
-        dprintln!("casd: principal {} named process {pid} as a holder: not one procd started for it; refused", self.c.principal);
+        // Said the first eight times and then at each doubling: a program can ask as
+        // often as it likes, and the console is everyone's.
+        static REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let n = REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            dprintln!("casd: principal {} named process {pid} as a holder: not one procd started for it; refused ({n} such refusals since the start)", self.c.principal);
+        }
         fail(EINVAL, "the process named is not one of the caller's")
     }
 
