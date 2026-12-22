@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use prism_posix::{__prism_call, nr};
 
 mod faults;
+mod hostile;
 mod io;
 mod maps;
 mod serve;
@@ -274,6 +275,11 @@ fn main(_arg: u64) {
         }
         say(&if k.failed == 0 { format!("posix-check: {what} OK\n") } else { format!("posix-check: {what} FAILED ({} steps)\n", k.failed) });
         prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
+    }
+    // `run posix-hostile`, `posix-hostile-locks`, `posix-hostile-offer`: what a program that
+    // talks to procd and the store itself is refused (hostile.rs).
+    if first == Some("hostile") {
+        hostile::run(&mut k, words);
     }
     if first == Some("watch-abuse") {
         let folder = words.next().unwrap_or("/var/watch-abuse");
