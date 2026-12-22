@@ -89,7 +89,7 @@ impl Crb {
 impl Transport for Crb {
     fn transact(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
         // The buffers are in the same page as the registers on everything this drives.
-        let within = |addr: u64, len: usize| addr >= BASE && addr + len as u64 <= BASE + PAGES * 4096;
+        let within = |addr: u64, len: usize| addr >= BASE && addr.checked_add(len as u64).is_some_and(|end| end <= BASE + PAGES * 4096);
         // Locality 0, then ready for a command.
         self.w32(LOC_CTRL, 1);
         if !self.until(2000, |t| t.r32(LOC_STATE) & 1 << 1 != 0) {

@@ -565,6 +565,16 @@ fn ro_frames() -> Result<alloc::string::String, alloc::string::String> {
         return Err(alloc::format!("the store read {n} bytes into the frame, not the 16 written"));
     }
     out.push_str("the frame read; ");
+    // Review 4, H1: a place in the frame whose sum with the length wraps is refused (it
+    // passed the test in a build without overflow checks, and stopped the store in one
+    // with them), and the store reads on.
+    match s.read_frame(h, 0, 4096, frame, usize::MAX - 2047) {
+        Ok(n) => return Err(alloc::format!("the store read {n} bytes at a place past the end of the address space")),
+        Err(e) => out.push_str(&alloc::format!("store: a wrapping place refused ({}); ", e.msg)),
+    }
+    if s.read_frame(h, 0, 16, frame, 0).map_err(|e| alloc::format!("the store after the wrapping place: {}", e.msg))? != 16 {
+        return Err(alloc::string::String::from("the store read short after the wrapping place"));
+    }
     let _ = s.close(h);
     let _ = s.delete(id);
     // procd.
@@ -574,9 +584,27 @@ fn ro_frames() -> Result<alloc::string::String, alloc::string::String> {
         Err(e) => return Err(alloc::format!("procd did not answer: {e:?}")),
     }
     match ipc::Message::new(link::WHOAMI).call(slots::LINK) {
-        Ok(r) if r.label() == 0 => out.push_str("procd still answers"),
+        Ok(r) if r.label() == 0 => out.push_str("procd still answers; "),
         other => return Err(alloc::format!("procd after the refusal: {:?}", other.map(|r| r.label()))),
     }
+    // netd (review 4, H2): a datagram's place in the frame, the same.
+    use prism_abi::net;
+    let netd = |m: ipc::Message| m.call(slots::ARG1).map_err(|e| alloc::format!("netd did not answer: {e:?}"));
+    let r = netd(ipc::Message::new(net::UDP_OPEN).word(0).word(0))?;
+    if r.label() != 0 {
+        return Err(alloc::format!("netd: a datagram socket: {}", r.label()));
+    }
+    let u = r.word(0);
+    let send = |off: u64| netd(ipc::Message::new(net::UDP_SENDTO).word(u).word(0x0a00_0202).word(9).word(16).word(off).cap(view()?)).map(|r| r.label());
+    match send(u64::MAX - 7)? {
+        0 => return Err(alloc::string::String::from("netd sent a datagram from a place past the end of the address space")),
+        _ => out.push_str("netd: a wrapping place refused; "),
+    }
+    match send(0)? {
+        0 => out.push_str("netd still sends"),
+        e => return Err(alloc::format!("netd after the wrapping place: {e}")),
+    }
+    let _ = netd(ipc::Message::new(net::UDP_CLOSE).word(u));
     Ok(out)
 }
 

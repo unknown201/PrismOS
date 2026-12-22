@@ -150,7 +150,7 @@ pub fn read(disks: &mut dyn Disks, header: &[u8], synced: u64) -> Result<Log> {
         let mut at = CHAIN_HEADER;
         while at + 32 <= used {
             let (kind, len, txg, seq) = (le64(&block, at), le64(&block, at + 8) as usize, le64(&block, at + 16), le64(&block, at + 24));
-            if len < 32 || len % 8 != 0 || at + len > used {
+            if len < 32 || len % 8 != 0 || at.checked_add(len).is_none_or(|end| end > used) {
                 return Err(Error::Corrupt("intent log: a record of an impossible length"));
             }
             // The top bit marks a name to be matched without regard to case.

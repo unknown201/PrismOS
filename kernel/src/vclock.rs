@@ -45,7 +45,7 @@ pub fn epoch_us() -> u64 {
 /// Can `len` bytes at `addr` (8-byte aligned, inside one page) be written by the caller
 /// right now?
 fn writable(t: &Arc<Thread>, addr: u64, len: u64) -> bool {
-    if addr == 0 || !addr.is_multiple_of(8) || addr + len > USER_END || (addr % 4096) + len > 4096 {
+    if addr == 0 || !addr.is_multiple_of(8) || addr.checked_add(len).is_none_or(|end| end > USER_END) || (addr % 4096) + len > 4096 {
         return false;
     }
     let Some(p) = t.process.as_ref() else { return false };

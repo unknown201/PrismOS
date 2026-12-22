@@ -2431,7 +2431,7 @@ fn serve(ep: CapSlot) -> ! {
                 let (len, off) = (msg.word(3) as usize, msg.word(4) as usize);
                 let frame = msg.caps().first().copied();
                 let reply = match map_caller_frame(frame, Rights::READ) {
-                    Some((va, pages)) if len <= net::UDP_MAX_BYTES && off + len <= (pages * 4096) as usize => {
+                    Some((va, pages)) if len <= net::UDP_MAX_BYTES && off.checked_add(len).is_some_and(|end| end <= (pages * 4096) as usize) => {
                         // SAFETY: pages read-only pages mapped at va until unmapped below.
                         let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, len) };
                         let to = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bits(ip)), port);
