@@ -549,6 +549,12 @@ memory) and an app folder beside it runs again after a restart. Not there: a she
 children (4, refused by design), full ICU. bun natively is a plan only, with a list of
 downloads waiting for a yes (proposal, "A native bun: the plan").
 
+Since 2026-12-22 the write-execute grant needs a policy rule as well as the manifest's
+`jit = "write-execute"`: a service running native Node with its JIT on starts only after
+`policy allow use service:jit-wx to svc:NAME` (an install manifest can carry it as a
+`[[policy]]` entry). Without the rule `run NAME` is refused and says so. `--jitless` Node
+under `jit = true`, and every program without the key, need no rule.
+
 Milestones for (b), kept because native Node uses netd too:
 
 1. Done: the corruption that killed Go programs (lost flags across a signal).
