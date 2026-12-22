@@ -43,6 +43,9 @@ pub struct SpawnSpec<'a> {
     pub interp: Option<&'a [u8]>,
     /// A forked child (`link::FORK`): its parent's memory, and where its thread starts.
     pub fork: Option<&'a crate::links::Fork>,
+    /// Called with the process when it is whole and before its first thread runs: what
+    /// must be known about it before its first request (the store learns whose it is).
+    pub before_start: Option<&'a dyn Fn(CapSlot)>,
 }
 
 /// The memory a forking process copied for its child (`link::FORK`): the table of what
@@ -518,6 +521,9 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
     let t = thread::create(process, entry_point, stack_top, arg, ipc_frame)
         .map_err(|e| alloc::format!("thread: {e:?}"))?;
     let _ = thread::set_priority(t, spec.priority.min(11)); // realtime is reserved for init
+    if let Some(told) = spec.before_start {
+        told(process);
+    }
     thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;
     let _ = cap::delete(t);
     // The kernel holds the thread's IPC page itself.
