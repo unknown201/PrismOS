@@ -641,8 +641,10 @@ fn lazy_frames() -> Result<alloc::string::String, alloc::string::String> {
     for f in spent {
         let _ = cap::delete(f);
     }
-    // With memory in the budget again the same request makes the set: it was the memory.
-    let set = mem::anon_create(pool, 1).map_err(|x| e("anon", x))?;
+    // With memory in the budget again a set is made, from a frame: procd takes nothing
+    // else for one (a frame's memory is there when it is made), so the anonymous object
+    // above is refused for its kind as well as for the memory it lacks.
+    let set = mem::alloc_frames_from(pool, 1, 1).map_err(|x| e("frame", x))?;
     match ask(ipc::Message::new(link::SEG_MAKE).word(0).word(1).word(link::SEG_CREATE | link::SEG_SEM).cap(set))? {
         0 => {}
         n => return Err(alloc::format!("procd refused a semaphore set there is memory for: {n}")),
