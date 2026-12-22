@@ -280,6 +280,12 @@ impl Links {
         let tree = self.tree_of(pid);
         for s in self.segments.iter().filter(|s| tree != 0 && s.tree == tree && s.set != 0) {
             let at = s.set;
+            // (Its maker may have given the page's memory back since: taken again, or
+            // the set is left as it is. A read of a page there is no memory for ends
+            // this thread.)
+            if mem::touch(0, at, 4096, true).is_err() {
+                continue;
+            }
             // SAFETY: a page mapped for the segment's life; every field is an atomic, and
             // nothing is read or written outside the page whatever it holds.
             let set = unsafe { &*(at as *const link::SemSet) };
@@ -954,8 +960,17 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                             // (Mapped once, here: a plain shared page of a workload is never
                             // mapped in procd.)
                             let set = if flags & link::SEG_SEM != 0 && pages == 1 { mem::map_anywhere(kept, Rights::RW, 0, 1).unwrap_or(0) } else { 0 };
-                            l.segments.push(Segment { id, tree, key, cap: kept, pages, set, attached: Vec::new() });
-                            ipc::Message::new(0).word(id).word(pages).word(1)
+                            // The set's page is read here when a process of the tree
+                            // ends (`sem_undo`): its memory is taken from the maker's
+                            // budget now, or the set is not made.
+                            if set != 0 && mem::touch(0, set, 4096, true).is_err() {
+                                let _ = mem::unmap_from(0, set, 1);
+                                let _ = cap::delete(kept);
+                                error(ENOMEM)
+                            } else {
+                                l.segments.push(Segment { id, tree, key, cap: kept, pages, set, attached: Vec::new() });
+                                ipc::Message::new(0).word(id).word(pages).word(1)
+                            }
                         }
                         Err(_) => error(ENOMEM),
                     },
@@ -1137,6 +1152,13 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 let mut l = LINKS.lock();
                 let known = l.procs.iter().any(|p| p.pid == caller && p.running);
                 match caps.first().copied() {
+                    // A frame, whose memory is there. (Memory filled when first touched is
+                    // its maker's to withhold: the header is read here, and with the
+                    // maker's budget spent that read ended this thread, with the table held.)
+                    Some(frame) if !matches!(cap::identify(frame), Ok((prism_abi::ObjectKind::Frame, _))) => {
+                        let _ = frame;
+                        error(EINVAL)
+                    }
                     Some(frame) if known && words[0] != 0 && words[0] & !(link::END_READ | link::END_WRITE) == 0 => match mem::map_frame(frame, 1, Rights::RW) {
                         Ok(header) => {
                             let id = l.next_pipe;
