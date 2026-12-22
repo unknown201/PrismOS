@@ -1,0 +1,12 @@
+# Test: posix-check as a hostile program (user/posix-check/src/hostile.rs).
+# `run posix-hostile-locks`: leaves semaphore sets locked and ends; procd then prints
+# "... stayed locked for 64 tries ..." (security review 4, M11).
+[program]
+name = "posix-hostile-locks"
+memory = "128M"
+
+[[component]]
+name = "posix-hostile-locks"
+binary = "posix-check"
+args = "hostile locks"
+services = ["store", "spawn"]
