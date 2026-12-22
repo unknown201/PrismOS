@@ -65,7 +65,7 @@ fn file_name(p: &Path) -> String {
 /// on the boot partition has no room for it. `cargo xtask probe-boot` puts it on the test
 /// volumes (`posix-check` as it does the C programs, from out/native/<name>.packed).
 pub const VOLUME_PROGRAMS: &[&str] = &["posix-check"];
-pub const VOLUME_MANIFESTS: &[&str] = &["posix-check", "posix-jit", "posix-jit-wx", "posix-serve", "c-libc-check", "c-spawn-check", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-signal-check", "c-posix-check", "c-posix-solo", "c-app-check", "c-links-check", "c-watch-check", "c-sock-check", "c-oom-check", "c-sh-check", "c-held-check", "c-held-person", "c-held-console", "c-sock-peer", "c-fork-check", "c-exec-check", "c-prefork-check", "c-sock-child"];
+pub const VOLUME_MANIFESTS: &[&str] = &["posix-check", "posix-jit", "posix-jit-wx", "posix-serve", "c-libc-check", "c-spawn-check", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-signal-check", "c-posix-check", "c-posix-solo", "c-app-check", "c-links-check", "c-watch-check", "c-sock-check", "c-oom-check", "c-sh-check", "c-held-check", "c-held-person", "c-held-console", "c-sock-peer", "c-fork-check", "c-exec-check", "c-prefork-check", "c-sock-child", "posix-hostile", "posix-hostile-locks", "posix-hostile-offer"];
 /// And `linux/<name>` test programs of the same work (on a volume with `--service <name>`).
 pub const VOLUME_LINUX: &[&str] = &["fsbench-linux"];
 

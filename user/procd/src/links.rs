@@ -847,6 +847,9 @@ fn exec_first(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot
     // through `net`), as `spawn` and `fork` have it: a program with neither holds no
     // socket, and what it offered were numbers of somebody else's (review 4, M2).
     let on_net = interface.is_some() || services.iter().any(|s| s == "net" || s.starts_with("vif="));
+    if !on_net && !offered.is_empty() {
+        prism_rt::dprintln!("procd: {label} offered {} socket(s) to the program it becomes and is on no network: none handed on", offered.len());
+    }
     let start = Start { parent: caller, block, pipes, files, sockets: if on_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached: false, fork: None };
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(program, "", &console_ref, &label, &alloc::format!("exec by {caller}"), priority, false, &services, quiet, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("OutOfMemory") { ENOMEM } else { ENOENT }, e))
