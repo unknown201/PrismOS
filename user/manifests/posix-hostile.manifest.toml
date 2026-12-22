@@ -1,0 +1,16 @@
+# Test: posix-check as a hostile program (user/posix-check/src/hostile.rs).
+# `run posix-hostile` prints `posix-check: hostile OK`: requests to procd and the store that
+# are refused or stop at a bound (security review 4: H4, M1, M3).
+[program]
+# A service: a principal of its own, not the machine (which the store asks nothing of).
+name = "posix-hostile"
+kind = "service"
+singleton = true
+autostart = false
+memory = "128M"
+
+[[component]]
+name = "posix-hostile"
+binary = "posix-check"
+args = "hostile"
+services = ["store", "spawn"]
