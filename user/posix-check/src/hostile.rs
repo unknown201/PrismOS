@@ -13,6 +13,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use prism_abi::{link, slots, store as s};
@@ -24,6 +25,7 @@ use crate::{Check, call, say};
 
 const EINVAL: u64 = 22;
 const EMFILE: u64 = 24;
+const ENFILE: u64 = 23;
 const ENOBUFS: u64 = 105;
 
 /// A request to procd on this process's link: `Err` with the errno of a refusal.
@@ -130,11 +132,47 @@ fn handles(k: &mut Check) {
         let r = ipc::Message::new(s::OPEN).word(id).word(0).word(holder).call(slots::ARG6).map_err(|_| 5u64)?;
         if r.label() != 0 { Err(r.label()) } else { Ok(r.word(0)) }
     };
-    let nobody = open(0);
-    k.step("a handle held by nobody is refused", nobody == Err(EINVAL), format!("{nobody:?}"));
-    // (Process 1 is the machine's: not one procd started for this principal.)
-    let other = open(1);
-    k.step("a handle held by a process that is not the caller's is refused", other == Err(EINVAL), format!("{other:?}"));
+    let shut = |h: u64, pid: u64| ipc::Message::new(s::CLOSE).word(h).word(pid).call(slots::ARG6).map(|r| r.label());
+    // A process this store does not know (this program's word, or a caller on another
+    // node): taken, held by nobody, and closed by whoever may use the handle.
+    let unknown = 0xffff_fff0u64;
+    let loose = open(unknown);
+    k.step("a handle for a process nobody named is taken", loose.is_ok(), format!("{loose:?}"));
+    if let Ok(h) = loose {
+        let closed = shut(h, unknown);
+        k.step("and closed again", closed == Ok(0), format!("{closed:?}"));
+    }
+    // A process procd named for another principal (some service of the machine's among
+    // the first few hundred): refused, as before.
+    let (mut others, mut wrong) = (0, 0);
+    for pid in 1..400u64 {
+        if pid == me {
+            continue;
+        }
+        match open(pid) {
+            Ok(h) => {
+                let _ = shut(h, pid);
+            }
+            Err(EINVAL) => others += 1,
+            Err(_) => wrong += 1,
+        }
+    }
+    k.step("a handle for a process of another principal's is refused", others > 0 && wrong == 0, format!("{others} refused, {wrong} other errors"));
+    // Held by nobody, they count against the principal: its limit of open files holds.
+    let mut taken = Vec::new();
+    let refused = loop {
+        match open(unknown) {
+            Ok(h) => taken.push(h),
+            Err(e) => break e,
+        }
+        if taken.len() > 5000 {
+            break 0;
+        }
+    };
+    k.step("handles held by nobody stop at the principal's 4,096", taken.len() == 4096 && refused == ENFILE, format!("{} taken, then errno {refused}", taken.len()));
+    for h in taken {
+        let _ = shut(h, unknown);
+    }
     let mine = open(me);
     k.step("a handle held by the caller is opened", mine.is_ok(), format!("{mine:?}"));
     if let Ok(h) = mine {
@@ -208,10 +246,13 @@ pub fn run<'a>(k: &mut Check, mut words: impl Iterator<Item = &'a str>) -> ! {
             fork_table(k);
             "hostile fork"
         }
+        Some("handles") => {
+            handles(k);
+            "hostile handles"
+        }
         _ => {
             sets(k);
             bounds(k);
-            handles(k);
             "hostile"
         }
     };

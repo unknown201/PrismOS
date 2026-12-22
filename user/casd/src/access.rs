@@ -127,6 +127,17 @@ pub enum Class {
     Guest,
 }
 
+/// Whose a process named as a holder is (`Access::holder_kind`).
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum Holder {
+    /// The caller's: procd named it for the caller's principal.
+    Own,
+    /// One procd named for another principal.
+    Other,
+    /// None procd named here.
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Caller {
     pub class: Class,
@@ -165,6 +176,14 @@ pub struct Access {
     /// The node-wide linuxd, per principal it opens files for (`store::AGENT`, procd's
     /// word): (kernel pid, principal).
     agents: alloc::collections::BTreeSet<(u64, u32)>,
+    /// Handles held by nobody (opened with a holder this store does not know: a request
+    /// from another node, or a program's own word): handle to principal. They count
+    /// against the principal's limit like any handle, in no workload, and only their
+    /// close releases them (review 4, M3: the interim until requests from other nodes
+    /// come in on an endpoint of their own).
+    loose: BTreeMap<u64, u32>,
+    loose_taken: u64,
+    loose_said: alloc::collections::BTreeSet<u32>,
     workloads: BTreeMap<u64, Workload>,
     /// Per owner: (bytes of current content, live nodes).
     usage: BTreeMap<u32, (u64, u64)>,
@@ -341,6 +360,35 @@ impl Access {
         c.class == Class::Machine || self.procs.get(&pid).is_some_and(|&(_, owner)| owner == c.principal) || self.agents.contains(&(pid, c.principal))
     }
 
+    /// Whose the process is that a request names as a holder.
+    pub fn holder_kind(&self, pid: u64, c: Caller) -> Holder {
+        if self.is_process_of(pid, c) {
+            return Holder::Own;
+        }
+        // One procd named, for another principal (or the node-wide linuxd, for others).
+        if self.procs.contains_key(&pid) || self.agents.iter().any(|&(p, _)| p == pid) { Holder::Other } else { Holder::Unknown }
+    }
+
+    /// A handle taken with a holder this store does not know (`Holder::Unknown`): held by
+    /// nobody. Returns (the principal's such handles now, how many times one was taken
+    /// since the start, whether the count has just come near the limit).
+    pub fn loose(&mut self, handle: u64, principal: u32) -> (usize, u64, bool) {
+        self.loose.insert(handle, principal);
+        self.loose_taken += 1;
+        let n = self.loose.values().filter(|p| **p == principal).count();
+        // Said when the count reaches three quarters of the limit, and again only after
+        // it has been below half: a program opening and closing at the mark says it once.
+        let near = n == HANDLES_PER_PERSON * 3 / 4 && !self.loose_said.contains(&principal);
+        if near {
+            self.loose_said.insert(principal);
+        }
+        (n, self.loose_taken, near)
+    }
+
+    pub fn is_loose(&self, handle: u64) -> bool {
+        self.loose.contains_key(&handle)
+    }
+
     /// procd's word (`store::AGENT`): the node-wide linuxd, process `pid`, opens files
     /// for `principal`'s Linux programs.
     pub fn agent(&mut self, pid: u64, principal: u32) {
@@ -463,6 +511,11 @@ impl Access {
     }
 
     pub fn closed(&mut self, handle: u64) {
+        if let Some(p) = self.loose.remove(&handle)
+            && self.loose.values().filter(|x| **x == p).count() < HANDLES_PER_PERSON / 2
+        {
+            self.loose_said.remove(&p);
+        }
         let Some(principal) = self.handles.remove(&handle) else { return };
         if let Some(n) = self.open.get_mut(&principal) {
             *n = n.saturating_sub(1);
