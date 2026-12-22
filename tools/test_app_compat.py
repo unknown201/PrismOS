@@ -221,6 +221,12 @@ def idle_connections(port, count, t):
 UNSUPPORTED = re.compile(rb'linuxd: (\S+): unsupported syscall (\d+) \(([^)]*)\)')
 
 
+# Services with `jit = "write-execute"` in their manifests (ports/node/manifests, and the
+# ones tools/build_node_app.py and tools/build_node_tests.py write).
+WRITE_EXECUTE = ('node-areas', 'node-jitless-serve', 'node-links', 'node-native-bulk', 'node-native-echo', 'node-native-serve', 'node-native-spawn',
+                 'node-stats-serve', 'node-watch', 'node-files', 'node-tests', 'node-diag')
+
+
 class Guest:
     def __init__(self, serial, log):
         self.serial, self.log, self.all = serial, log, b''
@@ -398,6 +404,13 @@ def main():
                     return 'first ' + f'{took[0] * 1000:.0f} ms, then ' + ', '.join(f'{x * 1000:.0f}' for x in took[1:]) + ' ms (from the console command to the first line the script prints)'
                 case(name, 'start-up time', startup)
 
+            # The services whose manifests ask for memory writable and executable at once
+            # (`jit = "write-execute"`: native Node with its JIT on) run only with a rule
+            # naming them (security review 4, M12): the rule, for each one this run names.
+            asked = ' '.join(options.names + [c for c, _, _ in PROBES.get('run', ())]).split()
+            for name in WRITE_EXECUTE:
+                if name in asked and not os.environ.get('PRISM_TEST_NO_WX_RULE'):
+                    t.shell(f'policy allow use service:jit-wx to svc:{name}', timeout=20, need=False)
             for command in options.before:
                 t.shell(command, timeout=20, need=False)
             for name in options.names:
