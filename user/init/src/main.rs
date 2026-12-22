@@ -453,8 +453,9 @@ fn main(_arg: u64) {
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         // N14: it fetches from the package repository and nothing else: the node's address
-        // for connecting out (netd's BADGE_OUTBOUND), not the substrate network.
-        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("pkgd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
+        // for connecting out (netd's BADGE_OUTBOUND), not the substrate network. A badge of its
+        // own (netd reads 2..15 as connecting out too): its sockets are its alone.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND + 1).expect("pkgd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         // Badged as the registrant of `pkgd` (fabric N8).
@@ -571,8 +572,9 @@ fn main(_arg: u64) {
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         // N14: it connects to SMB servers and nothing else: the node's address for
-        // connecting out (netd's BADGE_OUTBOUND), not the substrate network.
-        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("sharefsd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
+        // connecting out (netd's BADGE_OUTBOUND), not the substrate network. A badge of its own,
+        // as pkgd has.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND + 2).expect("sharefsd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(blk_foreign, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
     // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):

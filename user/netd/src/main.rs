@@ -110,6 +110,10 @@ struct TcpConn {
     closing: bool,
     /// The person who made it (0: the machine), for the per-person limit.
     owner: u32,
+    /// The badge of the caller that made it (0: a machine service, or a connection one of
+    /// them accepted). On the node's address only that caller's badge, or a machine
+    /// service, reaches it by its handle (`foreign`).
+    key: u64,
     /// Diagnostics for a traced port: when the connection became acceptable (uptime ms)
     /// and how far its life has been reported (1 acceptable, 2 accepted, 3 read, 4 written).
     trace_ms: u64,
@@ -158,6 +162,8 @@ const WATCH_REPORT_MS: u64 = 3_000;
 /// the list is never longer than the network's table.
 struct WatchSet {
     ntf: CapSlot,
+    /// The badge of the caller that made it (see `TcpConn::key`).
+    key: u64,
     bits: u64,
     changed: VecDeque<u32>,
 }
@@ -292,7 +298,7 @@ impl TcpConn {
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, set: None, listed: false, also: Vec::new(), turn: 0, pending_ms: 0, share: 0, finished: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, keep: (0, 0), closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
+        TcpConn { handle, key: 0, subscriber: None, set: None, listed: false, also: Vec::new(), turn: 0, pending_ms: 0, share: 0, finished: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, keep: (0, 0), closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
     }
 
     /// A holder closes it (`pid`: which, 0 or unknown: the process that made it). True
@@ -448,6 +454,8 @@ struct UdpConn {
     last: bool,
     port: u16,
     owner: u32,
+    /// The badge of the caller that made it (see `TcpConn::key`).
+    key: u64,
     /// The process that made it, if it said (`maker`) or procd named it; whether that one
     /// has closed it; and the processes it was handed to (`net::TCP_HOLD` with
     /// `HOLD_UDP`). It closes with its last holder, as a TCP socket does.
@@ -2243,6 +2251,43 @@ fn vif_down(st: &mut Stack, id: u64) {
     dprintln!("netd: {}: interface down", v.name);
 }
 
+/// Whether a request from `badge`, a caller on the node's address that is not a machine
+/// service, names a socket or a watch set another caller made.
+///
+/// A handle is an index in the node's table, and every program without a network of its
+/// own shares that table with the machine's services: without this, a program that could
+/// only connect out read, wrote and closed any connection of the node's (the web
+/// interface's, a share's, another person's) by counting handles up from 0. A workload
+/// with a network of its own has a table of its own and is not asked.
+///
+/// A handle nothing is at is not foreign: its request gets the answer it always got.
+fn foreign(msg: &ipc::Reply, badge: u64) -> bool {
+    let st = STACK.lock();
+    let Some(n) = st.node.as_ref() else { return false };
+    let tcp = |h: u64| usize::try_from(h).ok().and_then(|h| n.tcp.get(h)).and_then(|c| c.as_ref()).is_some_and(|c| c.key != badge);
+    let udp = |h: u64| usize::try_from(h).ok().and_then(|h| n.udp.get(h)).and_then(|c| c.as_ref()).is_some_and(|c| c.key != badge);
+    let set = |id: u64| usize::try_from(id).ok().and_then(|id| n.sets.get(id)).and_then(|s| s.as_ref()).is_some_and(|s| s.key != badge);
+    match msg.label() {
+        net::TCP_SEND
+        | net::TCP_RECV
+        | net::TCP_RECV_FRAME
+        | net::TCP_SEND_FRAME
+        | net::TCP_CLOSE
+        | net::TCP_SHUTDOWN
+        | net::TCP_ACCEPT
+        | net::TCP_PEER
+        | net::TCP_INFO
+        | net::TCP_NODELAY
+        | net::TCP_KEEPALIVE
+        | net::TCP_SUBSCRIBE => tcp(msg.word(0)),
+        net::TCP_READY => (0..msg.len().min(prism_abi::IPC_DATA_WORDS)).any(|i| tcp(msg.word(i))),
+        net::TCP_WATCH_ADD | net::TCP_WATCH_REMOVE => set(msg.word(0)) || tcp(msg.word(1)),
+        net::TCP_WATCH_TAKE | net::TCP_WATCH_CLOSE => set(msg.word(0)),
+        net::UDP_SENDTO | net::UDP_RECVFROM | net::UDP_INFO | net::UDP_CLOSE | net::UDP_SUBSCRIBE => udp(msg.word(0)),
+        _ => false,
+    }
+}
+
 fn serve(ep: CapSlot) -> ! {
     let mut scratch = [0u8; net::MAX_BYTES];
     let mut msg = ipc::recv(ep).expect("recv");
@@ -2254,6 +2299,8 @@ fn serve(ep: CapSlot) -> ! {
         // The person behind the endpoint (0 for the machine and workloads).
         let person = (msg.badge() >> 32) as u32;
         let reply = match msg.label() {
+            // Another caller's socket on the node's address: as if nothing were there.
+            _ if my_net == NODE && !substrate && foreign(&msg, msg.badge()) => ipc::Message::new(1),
             net::INFO => {
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
@@ -2359,7 +2406,7 @@ fn serve(ep: CapSlot) -> ! {
                     let addr = (bind_ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(bind_ip)));
                     sock.bind(IpListenEndpoint { addr, port }).map_err(|_| 1u64)?;
                     let handle = net.sockets.add(sock);
-                    let conn = UdpConn { handle, subscriber: None, last: false, port, owner: person, maker: maker(&msg, 2), first_closed: false, holders: Vec::new(), also: Vec::new() };
+                    let conn = UdpConn { handle, key: msg.badge(), subscriber: None, last: false, port, owner: person, maker: maker(&msg, 2), first_closed: false, holders: Vec::new(), also: Vec::new() };
                     let h = match net.udp.iter().position(|c| c.is_none()) {
                         Some(i) => {
                             net.udp[i] = Some(conn);
@@ -2553,6 +2600,7 @@ fn serve(ep: CapSlot) -> ! {
                     let handle = net.sockets.add(sock);
                     let mut conn = TcpConn::new(handle);
                     conn.owner = person;
+                    conn.key = msg.badge();
                     conn.first_holder = maker(&msg, 4);
                     Ok(tcp_insert(&mut net.tcp, &mut net.sockets, conn) as u64)
                 })();
@@ -2877,6 +2925,8 @@ fn serve(ep: CapSlot) -> ! {
                     Err(e) => ipc::Message::new(e),
                 }
             }
+            // Only a caller that may listen has a listener to accept from.
+            net::TCP_ACCEPT if !may_listen => ipc::Message::new(3),
             net::TCP_ACCEPT => {
                 let lidx = msg.word(0) as usize;
                 let mut st = STACK.lock();
@@ -3100,7 +3150,7 @@ fn serve(ep: CapSlot) -> ! {
                                 n.sets.len() - 1
                             })
                         })?;
-                        n.sets[free] = Some(WatchSet { ntf: cap, bits, changed: VecDeque::new() });
+                        n.sets[free] = Some(WatchSet { ntf: cap, bits, key: msg.badge(), changed: VecDeque::new() });
                         Some(free)
                     });
                     match slot {

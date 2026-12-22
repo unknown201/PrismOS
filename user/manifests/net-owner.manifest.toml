@@ -1,0 +1,14 @@
+# Test (tools/test_linux_loader.py --python; review 4, H3): a program that may only connect
+# out from the node's address reaches the sockets it made in netd's table and no other.
+[program]
+name = "net-owner"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "net-owner"
+binary = "hello"
+args = "--net-owner"
+services = ["net"]
+movable = false
