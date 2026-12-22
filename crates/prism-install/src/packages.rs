@@ -111,6 +111,13 @@ pub const PACKAGES: &[Package] = &[
     // that starts `nginx` itself), built outside `cargo xtask build`. The Linux-layer
     // `nginx` package above stays what it is.
     Package { repo: &["nginx-native"], ..pkg("nginx-native", &[]) },
+    // CPython (tools/build_python.py: `python`, `bin-python` and its library, python-app.tar),
+    // PostgreSQL (tools/build_postgres.py: postgres, initdb, pg_ctl, psql, pgbench, each also
+    // as `bin-NAME`, and postgres-app.tar) and Node (tools/build_node.py), built with the
+    // SDK outside `cargo xtask build` as the three above.
+    Package { repo: &["python"], ..pkg("python", &[]) },
+    Package { repo: &["postgres"], ..pkg("postgres", &["posix-tools"]) },
+    Package { repo: &["node"], ..pkg("node", &[]) },
     // vim and git join this when they are built (Section 5).
     pkg("linux-tools", &["linux", "busybox"]),
     Package {
@@ -198,6 +205,16 @@ pub fn of_linux(name: &str) -> Option<&'static Package> {
 
 /// A `linux/<name>` trial workload on copies of real data (`Package::trial`): never a
 /// repository package.
+/// The repository packages that are native programs built outside `cargo xtask build`.
+pub const NATIVE_REPO: [&str; 6] = ["posix-tools", "tzdata", "nginx-native", "python", "postgres", "node"];
+
+/// Whether `name` is a natively built repository package (tools/native_pkg.py): a package
+/// of that name whose one repository entry is itself. `cargo xtask publish` packs nothing
+/// else from `out/native-pkg`.
+pub fn is_native_repo(name: &str) -> bool {
+    NATIVE_REPO.contains(&name) && PACKAGES.iter().any(|p| p.name == name && p.repo == [name])
+}
+
 pub fn is_trial(name: &str) -> bool {
     all().any(|p| p.trial.contains(&name))
 }
@@ -253,6 +270,14 @@ mod tests {
             }
             assert_eq!(PACKAGES.iter().filter(|q| q.name == p.name).count(), 1);
         }
+    }
+
+    #[test]
+    fn native_repository_packages_are_in_the_table() {
+        for name in NATIVE_REPO {
+            assert!(is_native_repo(name), "{name}");
+        }
+        assert!(!is_native_repo("site") && !is_native_repo("real-redis") && !is_native_repo("hello"));
     }
 
     #[test]

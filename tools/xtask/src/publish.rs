@@ -34,7 +34,7 @@ pub fn stripped(bin: &Path) -> Option<Vec<u8>> {
     fs::read(&out).ok()
 }
 
-struct Package {
+pub struct Package {
     name: String,
     version: String,
     kind: &'static str,
@@ -64,8 +64,46 @@ fn make_package(name: &str, version: &str, kind: &'static str, files: &[(String,
     }
 }
 
+/// Natively built programs (C and C++ built with the SDK outside `cargo xtask build`:
+/// the POSIX tools, CPython, PostgreSQL, nginx, Node, the time zone data). Each build tool
+/// leaves its package's files in `out/native-pkg/<name>/` with `built.txt`, the build
+/// they were made at (tools/native_pkg.py); the package's version says that build, not
+/// this publish's. Only names the package table has as repository packages are packed,
+/// so a folder left there by anything else is not published; a folder without
+/// `<name>.manifest.toml` (what pkgd takes for "installed") is left out too, tzdata apart.
+pub fn native_packages(out: &Path) -> Vec<Package> {
+    let mut packages = Vec::new();
+    let Ok(dir) = fs::read_dir(out.join("native-pkg")) else { return packages };
+    let mut folders: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    folders.sort();
+    for folder in folders {
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        if !prism_install::packages::is_native_repo(&name) {
+            eprintln!("xtask: out/native-pkg/{name}: no repository package of the table (crates/prism-install/src/packages.rs), not published");
+            continue;
+        }
+        let Some(built) = fs::read_to_string(folder.join("built.txt")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+')) else {
+            eprintln!("xtask: out/native-pkg/{name}: no built.txt (stage it again with its build tool), not published");
+            continue;
+        };
+        let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file() && e.file_name() != "built.txt")
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        files.sort();
+        if name != "tzdata" && !files.iter().any(|(f, _)| *f == format!("{name}.manifest.toml")) {
+            eprintln!("xtask: out/native-pkg/{name}: no {name}.manifest.toml, not published");
+            continue;
+        }
+        packages.push(make_package(&name, &format!("0.1.0-{built}"), "program", &files));
+    }
+    packages
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)], services: &[(String, PathBuf)], kernel: &Path, manifests: &[&str], node: &super::Node) {
+pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)], services: &[(String, PathBuf)], kernel: &Path, manifests: &[&str], node: &super::Node, upload: bool) {
     let version = format!("0.1.0-{build}");
     let manifests_dir = root.join("user").join("manifests");
     let mut packages: Vec<Package> = Vec::new();
@@ -141,6 +179,8 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
         packages.push(make_package(name, &version, "manifest", &[(format!("{name}.manifest.toml"), fs::read(&m).unwrap())]));
     }
 
+    packages.extend(native_packages(out));
+
     let dir = out.join("pkg");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -152,6 +192,10 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
     }
     fs::write(dir.join("index.txt"), &index).unwrap();
 
+    if !upload {
+        println!("xtask: index.txt and {} package files are in {} (--local: nothing uploaded)", packages.len(), dir.display());
+        return;
+    }
     // Ship to the container: scp to the host, then pct push each file into /srv/pkg.
     let ct = fs::read_to_string(root.join("vm").join("pkg-container.txt")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "127".into());
     println!("xtask: uploading {} packages to {} container {ct}", packages.len(), node.name);

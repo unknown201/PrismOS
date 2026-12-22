@@ -115,6 +115,9 @@ def main():
     (WORK / 'zoneinfo.tar').write_bytes(archive)
     (OUT / 'sdk-programs').mkdir(exist_ok=True)
     (OUT / 'sdk-programs/zoneinfo.tar').write_bytes(archive)
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import native_pkg
+    native_pkg.stage('tzdata', [OUT / 'sdk-programs/zoneinfo.tar'])
     print(f'build_tzdata: {len(files)} zones of tzdata {version[1].decode() if version else "?"}, {sum(map(len, files.values())):,} bytes; '
           f'zoneinfo.tar {len(archive):,} bytes, sha256 {hashlib.sha256(archive).hexdigest()}')
 

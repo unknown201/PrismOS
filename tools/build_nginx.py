@@ -365,6 +365,11 @@ def stage():
         '# asked from the build PC by tools/test_nginx_native.py.\n'
         '[program]\nname = "nginx-check"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "512M"\nnetwork = "dhcp"\n\n'
         f'[[component]]\nname = "nginx-check"\nbinary = "nginx-check"\napp = "nginx-check-app.tar"\n{RIGHTS}')
+    # The package `cargo xtask publish` carries: the server, its archive, and /bin/nginx.
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import native_pkg
+    programs = OUT / 'sdk-programs'
+    native_pkg.stage('nginx-native', [programs / n for n in ('nginx-native', 'nginx-native.manifest.toml', 'bin-nginx.manifest.toml', 'nginx-app.tar')])
     print('build_nginx: staged nginx (`run nginx-native`) and its check (`run nginx-check`)', flush=True)
 
 

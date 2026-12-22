@@ -257,6 +257,10 @@ def stage(names):
             # Its service manifests (the HTTP server of the measurements, the TCP check).
             for extra in sorted((ROOT / 'ports/node/manifests').glob('*.manifest.toml')):
                 shutil.copyfile(extra, OUT / 'sdk-programs' / extra.name)
+            # The package `cargo xtask publish` carries: the program and its manifest.
+            sys.path.insert(0, str(ROOT / 'tools'))
+            import native_pkg
+            native_pkg.stage('node', [OUT / 'sdk-programs/node', OUT / 'sdk-programs/node.manifest.toml'])
 
 
 def snapshot(how):

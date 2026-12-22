@@ -475,6 +475,11 @@ def python():
         '[program]\nname = "python-check"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "512M"\n\n'
         '[[component]]\nname = "python-check"\nbinary = "python"\nargs = "/app/check/hello.py"\napp = "python-app.tar"\n'
         'services = ["net", "store", "spawn"]\n', newline='\n')
+    # The package `cargo xtask publish` carries: the program, also as /bin/python, and its
+    # library without the checks, their test keys and the test wheel.
+    import native_pkg
+    native_pkg.stage('python', [programs / 'python', programs / 'python.manifest.toml', programs / 'bin-python.manifest.toml',
+                                ('python-app.tar', native_pkg.archive({k: v for k, v in app.items() if not k.startswith(('check/', 'wheels/'))}))])
     for name in ('sqlite', 'tls', 'web', 'install', 'handles', 'signals'):
         # (A program that listens has an interface of its own.)
         network = 'network = "dhcp"\n' if name in ('tls', 'web') else ''

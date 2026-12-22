@@ -317,6 +317,10 @@ def stage(exe):
         die('sdk-add failed')
     for f in made.glob('*.manifest.toml'):
         shutil.copyfile(f, OUT / 'sdk-programs' / f.name)
+    # The package `cargo xtask publish` carries: the program and a manifest a tool.
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import native_pkg
+    native_pkg.stage('posix-tools', [OUT / 'sdk-programs/posix-tools'] + sorted(made.glob('*.manifest.toml')))
 
 
 if __name__ == '__main__':

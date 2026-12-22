@@ -669,6 +669,11 @@ def stage(modules):
         '[program]\nname = "pg-cut"\nkind = "service"\nsingleton = true\nautostart = false\nmemory = "2048M"\n'
         'network = "dhcp"\n\n[[component]]\nname = "pg-cut"\nbinary = "pg-check"\nargs = "cut"\napp = "postgres-app.tar"\n'
         f'{RIGHTS}', newline='\n')
+    # The package `cargo xtask publish` carries: the five programs, each also as /bin/NAME, and their archive.
+    import native_pkg
+    names = ('postgres', 'initdb', 'pg_ctl', 'psql', 'pgbench')
+    native_pkg.stage('postgres', [programs / n for n in names] + [programs / f'{n}.manifest.toml' for n in names] + [programs / f'bin-{n}.manifest.toml' for n in names]
+                     + [('postgres-app.tar', native_pkg.archive({k: v for k, v in files.items() if not k.startswith('check/')}))])
     print(f'build_postgres: staged postgres, initdb, pg_ctl, psql, pgbench and postgres-app.tar ({len(files)} files)')
 
 

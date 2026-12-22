@@ -482,7 +482,10 @@ fn main() {
                 .collect();
             let kernel = build_target_pkg(&root, "prism-core", &opts);
             build_ui(&root, &out);
-            publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
+            // `--local`: the packages and index.txt in out/pkg and no upload (to look at what
+            // a publish would carry, or to serve the folder to a test guest).
+            let upload = !opts.extra.iter().any(|a| a == "--local");
+            publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0], upload);
         }
         _ => {
             eprintln!("usage: cargo xtask [build|run|test|media|live|deploy|publish|linux|firmware|cuda|ui|cert|clippy] [--release] [--display] [--kvm] [--setup] [--boot iso|usb|pxe] [--node piper|host|all] [--format]");
