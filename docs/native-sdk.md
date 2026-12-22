@@ -117,6 +117,21 @@ cargo xtask probe-boot --service redis
 PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py --run "run mytool" --expect "<what it prints last>"
 ```
 
+Three more keys of `[program]` matter to a native program:
+
+- `jit = true`: it may make memory of its own executable (a runtime that compiles as it
+  runs), never writable and executable at once. The manifest alone grants this.
+- `jit = "write-execute"`: its memory may be writable and executable at once (V8 patches
+  its code in place; native Node with its JIT on). The manifest asks; a policy rule must
+  also name who runs the program, or the start is refused with a line that says so:
+  `policy allow use service:jit-wx to svc:mytool` (for a service; `user:NAME` for a
+  person), or the same line as a `[[policy]]` entry of an install manifest. The machine
+  and admins are not asked. A child process has the grant only from a parent that holds it.
+- `rights = "caller"`: for a tool that stands between a program and what the tool starts
+  for it (`/bin/sh`, `env`). It lists no services: started by a program it holds the
+  inheritable rights (`store`, `net`, `spawn`, the two `jit` grants) of that program, and
+  it cannot be started on its own.
+
 ## Shared libraries
 
 ```

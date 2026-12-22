@@ -218,6 +218,10 @@ def main():
                     assert most - before < 4096, f'pkgd grew by {most - before} KiB while it took {node_bytes >> 20} MiB'
                     print(f'app-install: pkgd grew by {most - before} KiB at most while it took {node_bytes >> 20} MiB', flush=True)
             sl.read_for(2)
+            # Its manifest asks for write-execute memory (Node's JIT): a rule names who may run it.
+            m = sl.command('run hello-app', rb'needs a rule for who runs it[^\r\n]*' + EOL, 30)
+            print('app-install: before the rule: run hello-app is refused (the write-execute grant)', flush=True)
+            sl.command('policy allow use service:jit-wx to svc:hello-app', rb'prism> ', 30)
             m = sl.command('run hello-app', rb'hello-app: [^\r\n]*' + EOL, 60)
             line = m[0].decode().strip()
             print('app-install:', line, flush=True)
