@@ -147,6 +147,8 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "audit" => audit_rows(rest).map(|s| ("rows", s)),
         "users" => user_call("rows").map(|s| ("rows", s)),
         "usage" => usage_text().map(|s| ("ok", s)),
+        "zfs-pools" => zfs_pools().map(|s| ("rows", s)),
+        "zfs-takeover" => zfs_takeover(rest).map(|s| ("ok", s)),
         _ => Err(alloc::format!("unknown op {op}")),
     };
     match r {
@@ -337,6 +339,34 @@ fn node_row(s: &Cluster, id: u64) -> Option<String> {
         stat.owner_name,
         sys_flag(system)
     ))
+}
+
+/// The ZFS pools on this machine's disks, for an admin's Storage page: init asks authd
+/// whether the session's badge may (`svc::ZFS_POOLS`), and the share service reads the
+/// labels. Rows: name, GUID, the host in the labels, newest transaction group, when that
+/// was written (seconds since 1970), `exported` | `ours` | `in-use`.
+fn zfs_pools() -> Result<String, String> {
+    session_only()?;
+    text_call(ipc::Message::new(prism_abi::svc::ZFS_POOLS), c_svc())
+}
+
+/// An admin says the host that left a pool in use is gone: `<guid> <txg> <host>`, the last
+/// two as the page showed them (docs/proposals/2026-12-22-zfs-takeover.md). Who says it
+/// is the badge of the session's own capability to init: nothing here names anybody.
+fn zfs_takeover(rest: &str) -> Result<String, String> {
+    session_only()?;
+    let mut words = rest.split_whitespace();
+    let number = |t: &str| t.strip_prefix("0x").map_or_else(|| t.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok());
+    let (Some(guid), Some(txg), Some(host), None) = (words.next().and_then(number), words.next().and_then(number), words.next(), words.next()) else {
+        return Err(String::from("zfs-takeover <pool guid> <transaction group> <host name in its labels>"));
+    };
+    text_call(ipc::Message::new(prism_abi::svc::ZFS_TAKEOVER).word(guid).word(txg).bytes(host.as_bytes()), c_svc())
+}
+
+/// Not for a request that acts as the machine (webd's own capabilities carry no badge,
+/// and init asks nobody about those).
+fn session_only() -> Result<(), String> {
+    if crate::caller_badge() == 0 { Err(String::from("not allowed: sign in as an admin")) } else { Ok(()) }
 }
 
 /// The account list for an admin's browser (authd's `user rows`): webd holds the machine's

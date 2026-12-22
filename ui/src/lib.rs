@@ -89,9 +89,10 @@ enum Pane {
     Services,
     Audit,
     Accounts,
+    Storage,
 }
 
-const PANES: [Pane; 9] = [Pane::Terminal, Pane::Processes, Pane::Nodes, Pane::Packages, Pane::Store, Pane::Files, Pane::Services, Pane::Accounts, Pane::Audit];
+const PANES: [Pane; 10] = [Pane::Terminal, Pane::Processes, Pane::Nodes, Pane::Packages, Pane::Store, Pane::Files, Pane::Services, Pane::Storage, Pane::Accounts, Pane::Audit];
 
 impl Pane {
     fn key(self) -> &'static str {
@@ -105,6 +106,7 @@ impl Pane {
             Pane::Services => "services",
             Pane::Audit => "audit",
             Pane::Accounts => "accounts",
+            Pane::Storage => "storage",
         }
     }
     fn from_key(k: &str) -> Option<Pane> {
@@ -121,6 +123,7 @@ impl Pane {
             Pane::Services => "Services",
             Pane::Audit => "Audit",
             Pane::Accounts => "Accounts",
+            Pane::Storage => "Storage",
         }
     }
     /// The webd op that fills the pane's table.
@@ -135,6 +138,7 @@ impl Pane {
             Pane::Services => "services",
             Pane::Audit => "audit",
             Pane::Accounts => "users",
+            Pane::Storage => "zfs-pools",
         }
     }
     fn columns(self) -> &'static [&'static str] {
@@ -148,6 +152,7 @@ impl Pane {
             Pane::Services => &["Service", "State", "Generation"],
             Pane::Audit => &["Time", "Node", "Event", "Who", "Detail"],
             Pane::Accounts => &["ID", "Kind", "Name", "Tags", "Passkeys", "State"],
+            Pane::Storage => &["Pool", "GUID", "Host in its labels", "Transaction group", "Last written", "State", "Mounted here"],
         }
     }
     /// Columns compared as numbers when sorting.
@@ -160,6 +165,7 @@ impl Pane {
             Pane::Files => col == 1,
             Pane::Services => col == 2,
             Pane::Accounts => matches!(col, 0 | 4),
+            Pane::Storage => col == 3,
             Pane::Terminal | Pane::Audit => false,
         }
     }
@@ -234,6 +240,8 @@ enum Pending {
     Action(&'static str, Vec<Pane>),
     Whoami,
     Usage,
+    /// The answer to an admin's word that a pool may be taken over (Storage).
+    Takeover,
 }
 
 struct App {
@@ -266,6 +274,11 @@ struct App {
     login_name: String,
     /// `locked` shows the login pane; `open` means no token is set on the node.
     auth: String,
+    /// Storage: the pool an admin clicked *Take over* for, as its row showed it (name,
+    /// GUID, host, transaction group, last written), until Yes or No; and what the
+    /// machine answered to the last Yes.
+    takeover: Option<[String; 6]>,
+    takeover_said: String,
 }
 
 const TERM_KEEP: usize = 200 * 1024;
@@ -296,6 +309,8 @@ impl App {
             user: String::new(),
             login_name: String::new(),
             auth: String::from("checking"),
+            takeover: None,
+            takeover_said: String::new(),
         }
     }
 
@@ -324,7 +339,11 @@ impl App {
 
     fn refresh_all(&mut self) {
         for p in PANES {
-            self.refresh(p);
+            // (Storage reads every disk's labels, and asking is an admin's act that is
+            // audited: only when its tab is opened, or by its Refresh.)
+            if p != Pane::Storage {
+                self.refresh(p);
+            }
         }
     }
 
@@ -411,6 +430,13 @@ impl App {
                 }
             }
             (Pending::Usage, _) => {}
+            (Pending::Takeover, k) => {
+                self.takeover_said = if k == "ok" { payload.to_string() } else { format!("Refused: {payload}") };
+                self.refresh(Pane::Storage);
+                if self.pane == Pane::Storage {
+                    self.render_view();
+                }
+            }
             (Pending::Whoami, _) => {
                 let (node, user) = payload.split_once('\t').unwrap_or((payload, ""));
                 self.node = node.to_string();
@@ -455,6 +481,24 @@ impl App {
         let mut f = ev.splitn(3, ':');
         let (kind, a, b) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
         match kind {
+            // Storage: the row's facts are kept as they are shown, and sent as they
+            // were shown: the machine takes the pool only if it is still so.
+            "takeover" => {
+                self.takeover = self.tables[&Pane::Storage].rows.iter().find(|r| r.len() >= 6 && r[1] == a && r[5] == "in-use").map(|r| [r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone(), r.get(6).map_or_else(|| String::from("-"), |h| if h == "-" { String::from("not mounted") } else { format!("mounted {h}") })]);
+                self.takeover_said.clear();
+                self.render_view();
+            }
+            "takeover-no" => {
+                self.takeover = None;
+                self.render_view();
+            }
+            "takeover-yes" => {
+                if let Some([_, guid, host, txg, _, _]) = self.takeover.take() {
+                    self.takeover_said = String::from("Asked: the machine looks at the pool for a few seconds first…");
+                    self.request("zfs-takeover", &format!("{guid} {txg} {host}"), Pending::Takeover);
+                }
+                self.render_view();
+            }
             "tab" => {
                 if let Some(p) = Pane::from_key(a) {
                     if p != self.pane {
@@ -758,6 +802,19 @@ impl App {
                 if p == Pane::Packages {
                     h.push_str("<p class=\"note\">Packages are installed at the machine's console: <code>pkg install|remove</code>.</p>");
                 }
+                if p == Pane::Storage {
+                    h.push_str("<p class=\"note\">ZFS pools on this machine's disks. A pool that another host left in use is mounted read-only: nothing on the disks says whether that host still has it. An admin who knows the host is gone can take the pool over.</p>");
+                    if let Some([name, guid, host, txg, when, here]) = &self.takeover {
+                        let _ = write!(
+                            h,
+                            "<div class=\"error\" id=\"takeover-confirm\"><p><b>Take over pool {}?</b></p><p>GUID {} · in use by host <b>{}</b> · last written {} (transaction group {}) · here: {}</p><p>If that host still has this pool, taking it over destroys it. The machine takes it only if it is still exactly as shown here and nothing writes to it for a few seconds.</p><p><button data-ev=\"takeover-yes\">Yes, host {} is gone: take it over</button> <button data-ev=\"takeover-no\">No</button></p></div>",
+                            esc(name), esc(guid), esc(host), esc(&written(when)), esc(txg), esc(here), esc(host)
+                        );
+                    }
+                    if !self.takeover_said.is_empty() {
+                        let _ = write!(h, "<pre class=\"file\" id=\"takeover-said\">{}</pre>", esc(&self.takeover_said));
+                    }
+                }
                 if p == Pane::Accounts && !self.notice.is_empty() {
                     let _ = write!(h, "<pre class=\"file\">{}</pre>", esc(&self.notice));
                 }
@@ -892,6 +949,24 @@ impl App {
                         } else {
                             c.clone()
                         };
+                        let shown = if pane == Pane::Storage && i == 4 {
+                            written(c)
+                        } else if pane == Pane::Storage && i == 5 {
+                            String::from(match c.as_str() {
+                                "exported" => "exported (free to mount)",
+                                "ours" => "in use by this machine",
+                                "in-use" => "in use by another host",
+                                other => other,
+                            })
+                        } else if pane == Pane::Storage && i == 6 {
+                            String::from(match c.as_str() {
+                                "-" => "not mounted",
+                                "read-only" if r.get(5).map(String::as_str) == Some("in-use") => "read-only (another host left it in use)",
+                                other => other,
+                            })
+                        } else {
+                            shown
+                        };
                         let title = if pane == Pane::Store && i == 5 { format!(" title=\"{}\"", esc(c)) } else { String::new() };
                         let _ = write!(h, "<td{class}{title}>{}</td>", esc(&shown));
                     }
@@ -914,6 +989,11 @@ impl App {
                         }
                         Pane::Accounts => {
                         }
+                        Pane::Storage => {
+                            if r.get(5).map(String::as_str) == Some("in-use") {
+                                let _ = write!(h, "<button data-ev=\"takeover:{}\">Take over…</button>", esc(&r[1]));
+                            }
+                        }
                         Pane::Store => {
                             let id = r[0].as_str();
                             let name = r.get(2).map(String::as_str).unwrap_or("");
@@ -935,6 +1015,25 @@ impl App {
         let _ = write!(h, "<div class=\"muted foot\">{} of {} rows{hidden}{}</div>", rows.len(), t.rows.len(), if t.loaded { "" } else { " · loading" });
         set_html("table", &h);
     }
+}
+
+/// Seconds since 1970 as `2026-12-22 14:05 UTC` (Storage: when a pool was last written).
+fn written(seconds: &str) -> String {
+    let Ok(s) = seconds.parse::<u64>() else { return seconds.to_string() };
+    if s == 0 {
+        return String::from("-");
+    }
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let (days, rest) = (s / 86400, s % 86400);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60)
 }
 
 fn normalize(p: &str) -> String {
