@@ -218,6 +218,16 @@ fn load_library(name: &str) -> Result<(CapSlot, u64, Vec<(u64, u64)>), u64> {
     Ok((frame, bytes.len() as u64, exec))
 }
 
+/// Bounds on what one program can have procd keep (review 4, M1). A descriptor table's
+/// size for the pipes and the shared mappings a process holds; descriptors on their way
+/// through one pipe; named sockets of one principal.
+const PIPES_MAX: usize = 4096;
+const MAPS_MAX: usize = 4096;
+const PASSES_MAX: usize = 256;
+const LISTENERS_MAX: usize = 256;
+const EMFILE: u64 = 24;
+const ENOBUFS: u64 = 105;
+
 /// How often `sem_undo` yields for sets' lock words in one call, all sets together.
 const SEM_TRIES: u32 = 64;
 
@@ -1183,6 +1193,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         let _ = frame;
                         error(EINVAL)
                     }
+                    Some(_) if known && l.pipes.iter().filter(|p| p.holders.iter().any(|(h, _)| *h == caller)).count() >= PIPES_MAX => error(EMFILE),
                     Some(frame) if known && words[0] != 0 && words[0] & !(link::END_READ | link::END_WRITE) == 0 => match mem::map_frame(frame, 1, Rights::RW) {
                         Ok(header) => {
                             let id = l.next_pipe;
@@ -1226,6 +1237,9 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 };
                 if n == 0 || n > link::PASS_MAX || badge.is_none() || l.held(words[0], caller) & link::END_WRITE == 0 || !items.iter().all(|w| mine(&l, w)) {
                     error(EINVAL)
+                } else if l.passes.iter().filter(|p| p.pipe == words[0]).count() + n > PASSES_MAX {
+                    // (Nobody takes them: the receiver reads, or the pipe goes.)
+                    error(ENOBUFS)
                 } else {
                     let mut made: Vec<Pass> = Vec::new();
                     let mut refused = false;
@@ -1361,6 +1375,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 let (file, first, pages) = (words[0], words[1], words[2]);
                 let frame = caps.first().copied().filter(|f| pages != 0 && pages <= link::MAP_PAGES && mem::frame_info(*f).is_ok_and(|(_, count)| count >= pages));
                 match (badge, frame) {
+                    (Some(_), Some(_)) if LINKS.lock().maps.iter().map(|m| m.holders.iter().filter(|h| **h == caller).count()).sum::<usize>() >= MAPS_MAX => error(EMFILE),
                     (Some(space), Some(frame)) => {
                         let mut l = LINKS.lock();
                         match l.maps.iter().position(|m| m.badge == space && m.file == file && m.first == first && m.pages == pages) {
@@ -1405,6 +1420,8 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         let mut l = LINKS.lock();
                         if l.listeners.iter().any(|x| x.badge == space && x.path == path) {
                             error(EADDRINUSE)
+                        } else if l.listeners.iter().filter(|x| x.badge == space).count() >= LISTENERS_MAX {
+                            error(ENOBUFS)
                         } else {
                             let id = l.next_id;
                             l.next_id += 1;
