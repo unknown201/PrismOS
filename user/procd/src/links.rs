@@ -1006,17 +1006,9 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                             // (Mapped once, here: a plain shared page of a workload is never
                             // mapped in procd.)
                             let set = if flags & link::SEG_SEM != 0 { mem::map_anywhere(kept, Rights::RW, 0, 1).unwrap_or(0) } else { 0 };
-                            // The set's page is read here when a process of the tree
-                            // ends (`sem_undo`): its memory is taken from the maker's
-                            // budget now, or the set is not made.
-                            if set != 0 && mem::touch(0, set, 4096, true).is_err() {
-                                let _ = mem::unmap_from(0, set, 1);
-                                let _ = cap::delete(kept);
-                                error(ENOMEM)
-                            } else {
-                                l.segments.push(Segment { id, tree, key, cap: kept, pages, set, attached: Vec::new() });
-                                ipc::Message::new(0).word(id).word(pages).word(1)
-                            }
+                            // (A set is a frame, checked above: its memory is there.)
+                            l.segments.push(Segment { id, tree, key, cap: kept, pages, set, attached: Vec::new() });
+                            ipc::Message::new(0).word(id).word(pages).word(1)
                         }
                         Err(_) => error(ENOMEM),
                     },
