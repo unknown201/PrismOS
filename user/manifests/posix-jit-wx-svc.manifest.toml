@@ -1,0 +1,16 @@
+# posix-jit-wx as a service, so as a principal of its own and not the machine: it starts
+# only once a rule names it (`policy allow use service:jit-wx to svc:posix-jit-wx-svc`);
+# without one `run posix-jit-wx-svc` is refused (security review 4, M12; the owner's
+# decision of 2026-12-22: the write-execute grant needs a rule, `jit = true` does not).
+[program]
+name = "posix-jit-wx-svc"
+kind = "service"
+singleton = true
+autostart = false
+jit = "write-execute"
+
+[[component]]
+name = "posix-jit-wx-svc"
+binary = "posix-check"
+args = "jit-wx"
+services = ["store"]

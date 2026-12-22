@@ -56,18 +56,16 @@ const DETECTD: CapSlot = slots::FIRST_FREE + 2;
 const SHAREFS: CapSlot = slots::FIRST_FREE + 3;
 
 /// Services closed by default (authd): without them a program cannot do its job.
-const MACHINE_SERVICES: [&str; 7] = ["gpu", "gpu-buffer", "gpu-detect", "svc", "ramdisk", "endpoint", "login"];
-
-/// Whether making memory executable (`jit`) and writable and executable at once
-/// (`jit-wx`) are asked of the policy like the services below (`policy allow use
-/// service:jit-wx to ...`). Off: the owner's decision, since every program that
-/// compiles as it runs (Node's ten manifests) then needs a policy line for whoever
-/// runs it (review 4, M12).
-const GATE_JIT: bool = false;
-const GATED_JIT: [&str; 2] = ["jit", "jit-wx"];
+/// And `jit-wx`, which is no service but a grant asked of the policy in the same way
+/// (`policy allow use service:jit-wx to svc:NAME`): memory that is writable and executable
+/// at once, what a manifest's `jit = "write-execute"` asks for (native Node with its JIT
+/// on). The owner's decision of 2026-12-22 on security review 4, M12: this grant needs a
+/// rule naming who may run the program; `jit = true` (strict W^X) stays the manifest's
+/// alone. The machine itself and admins are not asked, as for every service.
+const MACHINE_SERVICES: [&str; 8] = ["gpu", "gpu-buffer", "gpu-detect", "svc", "ramdisk", "endpoint", "login", "jit-wx"];
 
 /// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
-const GATED: [&str; 15] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login", "share"];
+const GATED: [&str; 16] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login", "share", "jit-wx"];
 
 /// Who a program runs as: the `principal=<badge>` entry procd adds to its services (and
 /// carries through remote starts and moves). Absent: the machine (`system`).
@@ -305,8 +303,8 @@ fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, S
         Ok(r) => Ok(r.label() == 0),
         Err(e) => Err(alloc::format!("{e:?}")),
     };
-    let gated: Vec<&str> = GATED.iter().copied().chain(GATED_JIT.iter().copied().filter(|_| GATE_JIT)).collect();
-    let mut out = manifest::grant_services_asked(&out, &gated, &MACHINE_SERVICES, ask).map_err(|r| match r {
+    let mut out = manifest::grant_services_asked(&out, &GATED, &MACHINE_SERVICES, ask).map_err(|r| match r {
+        manifest::Refused::Needs(s) if s == "jit-wx" => alloc::format!("not allowed: {program} asks for memory that is writable and executable at once (`jit = \"write-execute\"`), which needs a rule for who runs it (an admin grants it: `policy allow use service:jit-wx to ...`)"),
         manifest::Refused::Needs(s) => alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"),
         manifest::Refused::Unanswered(s, why) => alloc::format!("not started: authd did not answer about the {s} service ({why}); try again"),
     })?;
