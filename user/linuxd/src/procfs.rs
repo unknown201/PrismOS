@@ -191,7 +191,12 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
         // A root file system read from the store keeps each file it has read in frames of
         // its own, which the programs map: page cache as well.
         let cached_kb = (crate::vfs::image_cache().1 + crate::bytes::stored_kept().1) * 4;
-        vfs.put_file("/proc/meminfo", alloc::format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nBuffers:\t0 kB\nCached:\t{} kB\nShmem:\t{} kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", total * 4, free * 4, free * 4, cached_kb, crate::mm::SHARED_BYTES.load(core::sync::atomic::Ordering::Relaxed) >> 10).as_bytes());
+        // Shmem: /dev/shm, memory mounts and shared anonymous memory with frames of its own
+        // (stored files and images are Cached above, not counted twice; with ANON_MEM shared
+        // anonymous memory is filled as touched and is not counted).
+        let shmem = crate::mm::SHARED_BY_KIND[crate::mm::SHARED_SHM].load(core::sync::atomic::Ordering::Relaxed)
+            + crate::mm::SHARED_BY_KIND[crate::mm::SHARED_OTHER].load(core::sync::atomic::Ordering::Relaxed);
+        vfs.put_file("/proc/meminfo", alloc::format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nBuffers:\t0 kB\nCached:\t{} kB\nShmem:\t{} kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", total * 4, free * 4, free * 4, cached_kb, shmem >> 10).as_bytes());
     }
     vfs.put_file("/proc/filesystems", b"nodev\ttmpfs\nnodev\tproc\nnodev\tcasfs\n");
     for (process, comm, exe, stat, status, statm, mounts, fds, cmdline, maps) in snapshots {
