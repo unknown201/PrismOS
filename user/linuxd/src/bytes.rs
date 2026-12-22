@@ -68,7 +68,20 @@ pub struct StoredFile {
     failed: core::sync::atomic::AtomicBool,
     /// When anything last looked at the bytes (uptime ms).
     used: core::sync::atomic::AtomicU64,
+    /// Pieces of the file read for a program's private mapping of it (`CHUNK_PAGES`
+    /// each, by index), when the whole file was not held: a library is mapped whole and
+    /// touched in part (Frigate's 277 mapped libraries held 645 MiB read whole).
+    chunks: spin::Mutex<alloc::collections::BTreeMap<u64, Arc<crate::mm::SharedFrame>>>,
+    /// In `HELD` (registered by the first load of the image or a chunk).
+    registered: core::sync::atomic::AtomicBool,
 }
+
+/// Pages of a stored file read at once for a fault in a private mapping of it.
+pub const CHUNK_PAGES: u64 = 16;
+
+/// Files at least this long are read in chunks, by `read` and by faults in private
+/// mappings of them, until something needs all of the bytes at once.
+pub const CHUNKED_MIN: u64 = 256 << 10;
 
 /// How long a file nobody maps stays unread before its frames go back. Long against any
 /// one request: a slice of the bytes (`Bytes`' Deref) is only ever held while a request
@@ -111,33 +124,51 @@ pub fn drop_idle() -> (u64, u64, [u64; 3]) {
                 return true;
             }
             // A file being read in or looked at right now is left for the next round.
-            let Some(mut g) = f.data.try_lock() else {
+            let (Some(mut g), Some(mut c)) = (f.data.try_lock(), f.chunks.try_lock()) else {
                 kept[2] += 1;
                 return true;
             };
+            let mut keep = false;
             match &*g {
                 // Mapped by a program (its frames are in the mapping: dropped here they
                 // would stay, and a second copy be read), or held by a request: kept.
-                Some(img) if Arc::strong_count(img) > 1 || img.mapped() => {
-                    kept[1] += 1;
-                    true
-                }
+                Some(img) if Arc::strong_count(img) > 1 || img.mapped() => keep = true,
                 Some(_) => {
                     gone.push(g.take());
                     files += 1;
                     pages += (f.len as u64).div_ceil(4096);
                     STORED_KEPT[0].fetch_sub(1, Ordering::Relaxed);
                     STORED_KEPT[1].fetch_sub((f.len as u64).div_ceil(4096), Ordering::Relaxed);
-                    false
                 }
-                None => false,
+                None => {}
             }
+            // Chunks no mapping holds go the same way.
+            c.retain(|_, ch| {
+                if Arc::strong_count(ch) > 1 || ch.mapped() {
+                    return true;
+                }
+                let n = ch.len.div_ceil(4096);
+                pages += n;
+                STORED_KEPT[1].fetch_sub(n, Ordering::Relaxed);
+                gone.push(Some(ch.clone()));
+                false
+            });
+            keep |= !c.is_empty();
+            if keep {
+                kept[1] += 1;
+            } else {
+                f.registered.store(false, Ordering::Relaxed);
+            }
+            keep
         });
     }
     // The frames go after the locks (an unmap and a shootdown each).
     drop(gone);
     (files, pages, kept)
 }
+
+/// Chunks read for faults in private mappings of stored files, so far.
+pub static CHUNKS_READ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Bytes of root file system files read from the store so far, and how many files.
 pub static STORED_READ: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
@@ -160,12 +191,83 @@ impl Drop for StoredFile {
             STORED_KEPT[0].fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             STORED_KEPT[1].fetch_sub((self.len as u64).div_ceil(4096), core::sync::atomic::Ordering::Relaxed);
         }
+        for ch in self.chunks.get_mut().values() {
+            STORED_KEPT[1].fetch_sub(ch.len.div_ceil(4096), core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
 impl StoredFile {
     pub fn new(node: u64, start: u64, len: usize) -> Self {
-        Self { node, start, len, data: spin::Mutex::new(None), failed: core::sync::atomic::AtomicBool::new(false), used: core::sync::atomic::AtomicU64::new(0) }
+        Self { node, start, len, data: spin::Mutex::new(None), failed: core::sync::atomic::AtomicBool::new(false), used: core::sync::atomic::AtomicU64::new(0),
+            chunks: spin::Mutex::new(alloc::collections::BTreeMap::new()), registered: core::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// The file's length in bytes.
+    pub fn len(&self) -> usize { self.len }
+
+    fn register(&self) {
+        if !self.registered.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            HELD.lock().push(self as *const StoredFile as usize);
+        }
+    }
+
+    /// Bytes from `pos` into `out` from the chunks, when the file is large and not held
+    /// whole (ld.so reads a library's header before it maps the library; reading it
+    /// through `Bytes` read all of it). None: read it as a whole (`Bytes`' Deref).
+    pub fn read_at(&self, pos: usize, out: &mut [u8]) -> Option<usize> {
+        if (self.len as u64) < CHUNKED_MIN || self.failed.load(core::sync::atomic::Ordering::Relaxed) || self.data.lock().is_some() {
+            return None;
+        }
+        let chunk = (CHUNK_PAGES * 4096) as usize;
+        let mut k = 0;
+        while k < out.len() && pos + k < self.len {
+            let at = pos + k;
+            let ch = self.chunk((at / chunk) as u64)?;
+            let bytes = &ch.as_slice()[..((self.len - at / chunk * chunk).min(chunk))];
+            let from = at % chunk;
+            let n = (bytes.len() - from).min(out.len() - k);
+            out[k..k + n].copy_from_slice(&bytes[from..from + n]);
+            k += n;
+        }
+        Some(k)
+    }
+
+    /// Chunk `idx` of the file (`CHUNK_PAGES` pages from `idx * CHUNK_PAGES`), read from
+    /// the store if no mapping has it: what a fault in a private mapping of the file
+    /// attaches. None past the end, or when the store cannot give it.
+    pub fn chunk(&self, idx: u64) -> Option<Arc<crate::mm::SharedFrame>> {
+        use core::sync::atomic::Ordering;
+        self.used.store(prism_rt::sys::uptime_ms(), Ordering::Relaxed);
+        let off = idx.checked_mul(CHUNK_PAGES * 4096)? as usize;
+        if off >= self.len || self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut c = self.chunks.lock();
+        if let Some(ch) = c.get(&idx) {
+            return Some(ch.clone());
+        }
+        let want = (self.len - off).min((CHUNK_PAGES * 4096) as usize);
+        let image = crate::mm::SharedFrame::new_for(want as u64, crate::mm::SHARED_STORED).ok()?;
+        let store = prism_store::Store(crate::remote::store_cap());
+        let mut done = 0;
+        while done < want {
+            match store.read_frame(prism_abi::store::NODE | self.node, self.start + (off + done) as u64, want - done, image.frame_cap(), done) {
+                Ok(n) if n > 0 && n <= want - done => done += n,
+                r => {
+                    prism_rt::dprintln!("linuxd: root file system node #{} at {}: {:?}; a mapping of it cannot be filled", self.node, self.start + (off + done) as u64, r.map_err(|e| e.msg));
+                    return None;
+                }
+            }
+        }
+        STORED_READ[0].fetch_add(want as u64, Ordering::Relaxed);
+        STORED_KEPT[1].fetch_add((want as u64).div_ceil(4096), Ordering::Relaxed);
+        CHUNKS_READ.fetch_add(1, Ordering::Relaxed);
+        let ch = Arc::new(image);
+        c.insert(idx, ch.clone());
+        drop(c);
+        self.register();
+        Some(ch)
     }
 
     fn load(&self) -> Option<Arc<crate::mm::SharedFrame>> {
@@ -202,7 +304,7 @@ impl StoredFile {
             match self.load() {
                 Some(f) => {
                     *g = Some(f);
-                    HELD.lock().push(self as *const StoredFile as usize);
+                    self.register();
                 }
                 None => self.failed.store(true, Ordering::Relaxed),
             }

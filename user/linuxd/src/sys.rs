@@ -454,8 +454,27 @@ fn sched_target(t: &Task, pid: u64) -> bool {
     pid as i32 == 0 || t.threads.iter().any(|th| th.tid as u64 == pid)
 }
 
+/// Private mappings of stored files at least this long (the file) are read a chunk at a time as
+/// they are touched (`ANON_MEM`); smaller ones are read whole.
+const LAZY_FILE_MIN: u64 = crate::bytes::CHUNKED_MIN;
+
+/// The stored file a private mapping of `fd` would read lazily, if it would.
+fn lazy_stored(t: &Task, fd: i64, len: u64, flags: u32) -> Option<alloc::sync::Arc<crate::bytes::StoredFile>> {
+    if !crate::mm::ANON_MEM || flags & (MAP_ANONYMOUS | MAP_SHARED) != 0 || len == 0 {
+        return None;
+    }
+    let f = t.fd(fd as u64).ok()?;
+    let FdKind::Node(n) = f.kind else { return None };
+    match &*t.vfs.nodes[n].data {
+        // A file read whole already maps its frames (no second copy).
+        crate::bytes::Bytes::Stored(s) if matches!(t.vfs.nodes[n].kind, Kind::File) && s.len() as u64 >= LAZY_FILE_MIN && !s.loaded() => Some(s.clone()),
+        _ => None,
+    }
+}
+
 fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     let (addr, len, prot, flags, fd, off) = (a[0], a[1], a[2] as u32, a[3] as u32, a[4] as i64, a[5]);
+    let lazy_file = lazy_stored(t, fd, len, flags);
     if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 { return Err(EINVAL); }
     if len == 0 {
         return Err(EINVAL);
@@ -473,6 +492,7 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
         && matches!(t.vfs.nodes[n].kind, Kind::File)
         && t.vfs.nodes[n].data.size() != 0
         && !crate::vfs::is_cached(&t.vfs.nodes[n].data)
+        && lazy_file.is_none()
     {
         let data = t.vfs.nodes[n].data.clone();
         return Err(crate::storeop::defer_unlocked(move || crate::vfs::fill_image(data).map(|_| 0), move |t, r| answer(r.and_then(|_| mmap(t, a)))));
@@ -513,6 +533,15 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     }
     // A private mapping of a file held in memory (an executable's libraries, mapped by
     // ld.so): the file's page cache, copy-on-write, instead of a zeroed copy per process.
+    if let Some(file) = lazy_file
+        && off.is_multiple_of(4096)
+        && let Some(rounded) = len.checked_add(4095).map(|l| l & !4095)
+        && off.checked_add(rounded).is_some_and(|end| end <= (file.len() as u64).div_ceil(4096) * 4096)
+    {
+        let start = t.mm.shared_range(at, rounded)?;
+        t.mm.map_stored_lazy(start, file, off, rounded, prot)?;
+        return Ok(start as i64);
+    }
     if flags & MAP_ANONYMOUS == 0 && off.is_multiple_of(4096)
         && let Ok(f) = t.fd(fd as u64)
         && let FdKind::Node(n) = f.kind
@@ -977,6 +1006,11 @@ fn fd_node_read(t: &Task, kind: &FdKind, pos: u64, out: &mut [u8]) -> Result<usi
         FdKind::Node(n) => match &t.vfs.nodes[*n].kind {
             Kind::File => {
                 let data = &t.vfs.nodes[*n].data;
+                if let crate::bytes::Bytes::Stored(s) = &**data
+                    && let Some(k) = s.read_at(pos as usize, out)
+                {
+                    return Ok(k);
+                }
                 let from = (pos as usize).min(data.len());
                 let k = (data.len() - from).min(out.len());
                 out[..k].copy_from_slice(&data[from..from + k]);
@@ -1701,7 +1735,7 @@ fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
     }
     let size = match &f.kind {
         FdKind::Shm(object) => object.len() as i64,
-        FdKind::Node(n) => t.vfs.nodes[*n].data.len() as i64,
+        FdKind::Node(n) => t.vfs.nodes[*n].data.size() as i64,
         FdKind::Dir(n) => t.vfs.nodes[*n].children.len() as i64,
         FdKind::Remote(ino, _) if whence == 2 => remote::fstat(*ino)?.size as i64,
         FdKind::Remote(..) => 0,

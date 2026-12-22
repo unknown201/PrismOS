@@ -2181,7 +2181,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let (dropped, dropped_pages, why) = crate::bytes::drop_idle();
             let (kept, kept_pages) = crate::bytes::stored_kept();
             if dropped != 0 || kept != 0 {
-                dprintln!("linuxd: root file system files: {dropped} nobody used lately let go of ({} MiB); {kept} kept ({} MiB): {} looked at lately, {} mapped, {} busy", dropped_pages / 256, kept_pages / 256, why[0], why[1], why[2]);
+                dprintln!("linuxd: root file system files: {dropped} nobody used lately let go of ({} MiB); {kept} kept whole, {} MiB with the chunks read for mappings ({} chunks read; {} lazy mappings, {} faults filled): {} looked at lately, {} mapped, {} busy", dropped_pages / 256, kept_pages / 256,
+                    crate::bytes::CHUNKS_READ.load(Ordering::Relaxed), mm::LAZY_FILE_MAPS.load(Ordering::Relaxed), mm::LAZY_FILE_FAULTS.load(Ordering::Relaxed), why[0], why[1], why[2]);
             }
             let (images, image_pages) = vfs::image_cache();
             let (stored, stored_pages) = bytes::stored_kept();
