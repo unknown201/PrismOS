@@ -4831,6 +4831,38 @@ serves the store's `/www`, which the console can fill with text only).
 Not done: IPv6 listeners (PrismOS has none), `aio`, `reuseport`, dynamic modules, the
 mail and stream modules, nginx's own test suite.
 
+## What a hostile native program can reach through this work (2026-12-22, branch `native-sec-4`)
+
+A program here is hostile code with a manifest an owner installed: it talks to procd,
+the store and netd itself, past the C library, with whatever its manifest gave it. The
+rows are the pieces this work added; "check" is what bounds the piece in the code as it
+is at this branch's head. The first six rows answer security review 4
+(`docs/audits/2026-12-22-security-review-4.md` on branch `sec-review-4`); each has a step
+in `run posix-hostile`, `posix-hostile-locks` or `posix-hostile-offer`
+(`user/posix-check/src/hostile.rs`, a step of `tools/regress_native.sh`), run in QEMU.
+The rest were read, not attacked.
+
+| Piece | What a program can ask | Check that bounds it | Left open |
+| --- | --- | --- | --- |
+| SysV semaphore sets (procd `SEG_MAKE` with `SEG_SEM`) | procd maps the set's page and writes it at a process's end | The object must be one frame of one page (review 4, H4); anonymous memory is refused, `EINVAL`. Plain shared memory stays anonymous memory and procd never maps it. 256 segments a tree (`SEG_MAX`), 4,096 attaches a segment | The security thread's part (the pipe's kind check, the fork snapshot) is theirs and not in this branch |
+| A set's lock word at a process's end (`sem_undo`) | Leave sets locked so procd waits with its locks held | 64 yields for all sets of the tree together, then the sets are taken as abandoned and procd says so (M11) | Up to 64 yields per exit remain |
+| Pipes, shared mappings, descriptors in flight, named sockets (procd) | Have procd keep a capability and a mapping per request | 4,096 pipes and 4,096 mappings a process, 256 descriptors in flight a pipe, 256 named sockets a principal (M1) | The bounds are per process or per pipe: a tree at its process limit multiplies them. A budget per principal over all of these would be the full answer |
+| Sockets across `exec` (`NET_OFFER` then `EXEC`) | Name any socket number and have procd tell netd the new program holds it | `exec_first` hands sockets on only from a caller with `net` or an interface, as `spawn` and `fork` did (M2). netd adds a hold and never takes a maker from a hold request; 1,024 holds a socket | A program that does have `net` on the node's address can still name another program's socket there: that is review 4's H3 (no owner check in netd), not fixed here |
+| Store handles: who holds one (`OPEN`, `CLOSE`, `LEND`, `JOIN`, `WATCH`) | Name any process, or none, as the holder, so that no limit counts the handle and no process's end releases it | The process named must be one procd named (`HOLDER`) for the caller's principal (M3). `HOLDER`, `HOLDER_GONE` and `SHARE` are taken from procd only. A write through a handle asks again whether the caller may write the file | A program can still name another process of its own principal: the per-person limit counts it either way |
+| Write-execute memory in the shell tools (`bin-NAME`) | `run bin-sh` on its own had `net`, `store`, `spawn` and write-execute | A tool's manifest says `rights = "caller"`: it holds the inheritable rights of the program that starts it and is not started on its own (M12) | Asking the policy for `jit` and `jit-wx` is written and off (`GATE_JIT` in procd): the owner's decision |
+| `fork` (procd `FORK`) | A copy of the caller: its memory, pipes, files, sockets | The child is the caller's principal with the caller's services, never more (`child_services`); the pipes handed over must be the caller's; the store shares only handles the parent holds (`SHARE` from procd) | The copy is charged to the tree's memory; the process limit is the principal's |
+| `exec` (procd `EXEC`) | Become another program | A workload's first process: only the program its manifest names (`exec = "NAME"`), of an installed package. A child process: what `spawn` would start for it (a program its principal may run, the policy asked for any program but its own), with a child's rights: those its own manifest lists and the caller holds | None found |
+| Signals (`KILL`, `SIGNAL`) | End or signal a process | Only processes of the caller's tree (`reached_by`, `tree_of`); a detached child stays in its workload's tree | None found |
+| Store watches (casd `WATCH`) | Take watches and never read them | 1,024 a principal, 8,192 in all; a queue holds 64 notices and 4,096 bytes, a principal 256 KiB, all 4 MiB; a full queue drops and says so. The path must be one the caller may see; guests may not watch | None found (review of 2026-12-05, finding C1, has the test `posix-check watch-abuse`) |
+| Open files (casd) | Hold handles | A limit per workload (`open-files`) and 4,096 a person over all workloads; an ended process's handles close | See the row on holders |
+| The interface's own address (netd `to_itself`) | A workload connects to its own address | The frame is turned round inside that interface only; it reaches no other interface | None found |
+| `MSG_PEEK`, a listener's turn among forked workers | Read without taking; share a listener | Both act on a socket the caller holds on its own interface | On the node's address "holds" is not checked: H3 |
+| `FaultLast` (kernel, K10) | Name code the kernel sends a thread to when its fault cannot be handed over | The address must be in the program's own half of memory; a fault in that code ends the thread; the kernel jumps, it maps nothing | None found |
+
+What this means for use: until H3 is fixed, native PostgreSQL and other new services
+belong on a workload interface (`network = "dhcp"`), which is how `pg-check`, the nginx
+check and the five-app trial run. None of them listens on the node's address.
+
 ## bun's native build: where it stands (2026-12-20)
 
 - bun's own configure (`scripts/build.ts --configure-only`, profile release, os linux,
