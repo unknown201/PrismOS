@@ -1,0 +1,13 @@
+# Test: posix-check as a hostile program (user/posix-check/src/hostile.rs).
+# `run posix-hostile-fork`: asks for a fork with the snapshot's table in memory that is
+# not there yet; procd prints "... the snapshot's table is not in a frame" and answers
+# on (security review 4, H4).
+[program]
+name = "posix-hostile-fork"
+memory = "128M"
+
+[[component]]
+name = "posix-hostile-fork"
+binary = "posix-check"
+args = "hostile fork"
+services = ["store", "spawn"]

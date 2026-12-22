@@ -56,17 +56,22 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(cap: CapSlot) -> Result<Snapshot, String> {
+    /// `table`: the snapshot's table in a frame (review 4, H4). A frame's memory is there
+    /// from its making. The snapshot itself is memory that comes as it is touched and
+    /// that its maker can give back at any moment: a read of it could find none and end
+    /// the reading thread with procd's tables held, so procd reads none of it.
+    fn read(cap: CapSlot, table: CapSlot) -> Result<Snapshot, String> {
         let bad = || String::from("fork: the snapshot's table is not one");
+        let held = match (cap::identify(table), mem::frame_info(table)) {
+            (Ok((prism_abi::ObjectKind::Frame, _)), Ok((_, n))) if n >= 1 && n <= prism_abi::link::FORK_TABLE_PAGES => n,
+            _ => return Err(String::from("fork: the snapshot's table is not in a frame")),
+        };
         let words = |pages: u64| -> Result<Vec<u64>, String> {
-            let at = mem::map_anywhere(cap, Rights::READ, 0, pages).map_err(|e| alloc::format!("fork: the snapshot cannot be read: {e:?}"))?;
-            // The parent made it and its memory comes as it is touched: taken now, with
-            // an error if there is none (a read of such a page ends the reading thread).
-            if let Err(e) = mem::touch(0, at, pages * PAGE_SIZE, false) {
-                let _ = mem::unmap_from(0, at, pages);
-                return Err(alloc::format!("fork: the snapshot's table has no memory behind it: {e:?}"));
+            if pages > held {
+                return Err(bad());
             }
-            // SAFETY: `pages` pages just mapped readable.
+            let at = mem::map_anywhere(table, Rights::READ, 0, pages).map_err(|e| alloc::format!("fork: the snapshot's table cannot be read: {e:?}"))?;
+            // SAFETY: `pages` pages of a frame just mapped readable.
             let v = unsafe { core::slice::from_raw_parts(at as *const u64, (pages * PAGE_SIZE / 8) as usize) }.to_vec();
             let _ = mem::unmap_from(0, at, pages);
             Ok(v)
@@ -458,7 +463,7 @@ pub fn spawn_image(image: &Image, spec: &SpawnSpec) -> Result<CapSlot, String> {
     // Its kernel memory is its own budget's (D4), not procd's.
     let process = thread::process_create_charged(flags, spec.cap_slots, spec.pool).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, spec.binary);
-    let snap = spec.fork.map(|f| Snapshot::read(f.snap)).transpose()?;
+    let snap = spec.fork.map(|f| Snapshot::read(f.snap, f.table)).transpose()?;
     // (The shared C library's pages, for the snapshot's entries below.)
     let mut library = (0, 0);
     image.map(process, spec.pool, snap.as_ref())?;
