@@ -297,6 +297,11 @@ impl Links {
                     prism_rt::sys::yield_now();
                     tries += 1;
                 }
+                if tries == SEM_TRIES {
+                    // (Once a call: the count stays past the limit from here on.)
+                    tries += 1;
+                    prism_rt::dprintln!("procd: a semaphore set of process {pid}'s tree stayed locked for {SEM_TRIES} tries: it and the tree's other locked sets are taken as abandoned");
+                }
                 let mut changed = false;
                 for u in set.undo.iter().filter(|u| u.pid.load(Ordering::Acquire) == pid as u32) {
                     match heir {
