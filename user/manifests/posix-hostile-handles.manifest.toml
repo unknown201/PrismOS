@@ -1,0 +1,17 @@
+# Test: posix-check as a hostile program (user/posix-check/src/hostile.rs).
+# `run posix-hostile-handles`: what a program can say to the store about who holds a
+# handle (security review 4, M3). A service: a principal of its own, not the machine
+# (which the store asks nothing of). casd prints "... which nears its limit ..." when
+# its handles held by nobody reach three quarters of the principal's limit.
+[program]
+name = "posix-hostile-handles"
+kind = "service"
+singleton = true
+autostart = false
+memory = "128M"
+
+[[component]]
+name = "posix-hostile-handles"
+binary = "posix-check"
+args = "hostile handles"
+services = ["store", "spawn"]
