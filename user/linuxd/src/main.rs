@@ -2177,6 +2177,12 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             if open_us > 0 {
                 dprintln!("linuxd: slowest open in 30 s: {} ms, {open_path} ({open_r})", open_us / 1000);
             }
+            // Root file system files nobody maps or reads any more give their frames back.
+            let (dropped, dropped_pages, why) = crate::bytes::drop_idle();
+            let (kept, kept_pages) = crate::bytes::stored_kept();
+            if dropped != 0 || kept != 0 {
+                dprintln!("linuxd: root file system files: {dropped} nobody used lately let go of ({} MiB); {kept} kept ({} MiB): {} looked at lately, {} mapped, {} busy", dropped_pages / 256, kept_pages / 256, why[0], why[1], why[2]);
+            }
             let (images, image_pages) = vfs::image_cache();
             let (stored, stored_pages) = bytes::stored_kept();
             dprintln!("linuxd: program images: {images} cached, {} MiB; files of stored root file systems held: {stored}, {} MiB", image_pages / 256, stored_pages / 256);

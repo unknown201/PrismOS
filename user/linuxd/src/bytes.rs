@@ -51,16 +51,92 @@ impl Drop for ArchiveBytes {
 }
 
 /// A file of a root file system kept in the store (an installed `rootfs:` archive): read
-/// from the store the first time anything looks at it, and kept from then on. A program
-/// touches a fraction of its root file system (Frigate's is 1.8 GiB); the rest is never
-/// in memory, where a boot ramdisk holds all of it.
+/// from the store the first time anything looks at it, and kept while it is used. A
+/// program touches a fraction of its root file system (Frigate's is 1.8 GiB); the rest is
+/// never in memory, where a boot ramdisk holds all of it. A file nobody maps and nobody
+/// has looked at for `IDLE_DROP_MS` gives its frames back (`drop_idle`) and is read
+/// again when next wanted: Frigate reads ~3,000 files once as it starts (Python's
+/// modules), 690 MiB that stayed for good on VM 136.
 pub struct StoredFile {
     node: u64,
     start: u64,
     len: usize,
     /// The file's bytes in frames of their own: its page cache, which is also what a
     /// program that maps the file (a library) maps, copy-on-write, with no second copy.
-    data: spin::Once<Option<Arc<crate::mm::SharedFrame>>>,
+    data: spin::Mutex<Option<Arc<crate::mm::SharedFrame>>>,
+    /// The store could not give the file: it reads as empty, and is not asked again.
+    failed: core::sync::atomic::AtomicBool,
+    /// When anything last looked at the bytes (uptime ms).
+    used: core::sync::atomic::AtomicU64,
+}
+
+/// How long a file nobody maps stays unread before its frames go back. Long against any
+/// one request: a slice of the bytes (`Bytes`' Deref) is only ever held while a request
+/// is handled, and the frames it points into are freed this long after it was taken at
+/// the soonest.
+const IDLE_DROP_MS: u64 = match option_env!("PRISM_STORED_IDLE_MS") {
+    // A test's knob: files let go of soon, to read them again and again.
+    Some(v) => parse_ms(v),
+    None => 120_000,
+};
+
+const fn parse_ms(v: &str) -> u64 {
+    let b = v.as_bytes();
+    let (mut i, mut n) = (0, 0u64);
+    while i < b.len() {
+        n = n * 10 + (b[i] - b'0') as u64;
+        i += 1;
+    }
+    n
+}
+
+/// Stored files whose bytes are held now (registered at load, out at drop or drop_idle).
+static HELD: spin::Mutex<Vec<usize>> = spin::Mutex::new(Vec::new());
+
+/// Give back the frames of stored files nobody maps that were not looked at for
+/// `IDLE_DROP_MS`. Returns (files, pages) given back, and of the files kept: (looked at
+/// lately, mapped or held, busy).
+pub fn drop_idle() -> (u64, u64, [u64; 3]) {
+    use core::sync::atomic::Ordering;
+    let now = prism_rt::sys::uptime_ms();
+    let mut gone = Vec::new();
+    let (mut files, mut pages, mut kept) = (0, 0, [0u64; 3]);
+    {
+        let mut held = HELD.lock();
+        held.retain(|&p| {
+            // SAFETY: an entry is removed (under this lock) before its file is freed.
+            let f = unsafe { &*(p as *const StoredFile) };
+            if now.saturating_sub(f.used.load(Ordering::Relaxed)) < IDLE_DROP_MS {
+                kept[0] += 1;
+                return true;
+            }
+            // A file being read in or looked at right now is left for the next round.
+            let Some(mut g) = f.data.try_lock() else {
+                kept[2] += 1;
+                return true;
+            };
+            match &*g {
+                // Mapped by a program (its frames are in the mapping: dropped here they
+                // would stay, and a second copy be read), or held by a request: kept.
+                Some(img) if Arc::strong_count(img) > 1 || img.mapped() => {
+                    kept[1] += 1;
+                    true
+                }
+                Some(_) => {
+                    gone.push(g.take());
+                    files += 1;
+                    pages += (f.len as u64).div_ceil(4096);
+                    STORED_KEPT[0].fetch_sub(1, Ordering::Relaxed);
+                    STORED_KEPT[1].fetch_sub((f.len as u64).div_ceil(4096), Ordering::Relaxed);
+                    false
+                }
+                None => false,
+            }
+        });
+    }
+    // The frames go after the locks (an unmap and a shootdown each).
+    drop(gone);
+    (files, pages, kept)
 }
 
 /// Bytes of root file system files read from the store so far, and how many files.
@@ -78,7 +154,9 @@ pub fn stored_kept() -> (u64, u64) {
 
 impl Drop for StoredFile {
     fn drop(&mut self) {
-        if let Some(Some(_)) = self.data.get() {
+        let me = self as *const StoredFile as usize;
+        HELD.lock().retain(|&p| p != me);
+        if self.data.get_mut().is_some() {
             STORED_KEPT[0].fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             STORED_KEPT[1].fetch_sub((self.len as u64).div_ceil(4096), core::sync::atomic::Ordering::Relaxed);
         }
@@ -87,7 +165,7 @@ impl Drop for StoredFile {
 
 impl StoredFile {
     pub fn new(node: u64, start: u64, len: usize) -> Self {
-        Self { node, start, len, data: spin::Once::new() }
+        Self { node, start, len, data: spin::Mutex::new(None), failed: core::sync::atomic::AtomicBool::new(false), used: core::sync::atomic::AtomicU64::new(0) }
     }
 
     fn load(&self) -> Option<Arc<crate::mm::SharedFrame>> {
@@ -114,18 +192,40 @@ impl StoredFile {
         Some(Arc::new(image))
     }
 
-    /// The file's frames (read from the store the first time).
-    pub fn image(&self) -> Option<Arc<crate::mm::SharedFrame>> {
-        self.data.call_once(|| if self.len == 0 { None } else { self.load() }).clone()
+    /// The frames, read from the store if they are not held (under the data lock: two
+    /// readers of the same file wait for one read).
+    fn held(&self) -> Option<Arc<crate::mm::SharedFrame>> {
+        use core::sync::atomic::Ordering;
+        self.used.store(prism_rt::sys::uptime_ms(), Ordering::Relaxed);
+        let mut g = self.data.lock();
+        if g.is_none() && self.len != 0 && !self.failed.load(Ordering::Relaxed) {
+            match self.load() {
+                Some(f) => {
+                    *g = Some(f);
+                    HELD.lock().push(self as *const StoredFile as usize);
+                }
+                None => self.failed.store(true, Ordering::Relaxed),
+            }
+        }
+        g.clone()
     }
 
+    /// The file's frames (read from the store if they are not held).
+    pub fn image(&self) -> Option<Arc<crate::mm::SharedFrame>> {
+        self.held()
+    }
+
+    /// Are its bytes in memory now (or known to be unreadable)?
     pub fn loaded(&self) -> bool {
-        self.data.is_completed()
+        self.len == 0 || self.failed.load(core::sync::atomic::Ordering::Relaxed) || self.data.lock().is_some()
     }
 
     fn bytes(&self) -> &[u8] {
-        match self.data.call_once(|| if self.len == 0 { None } else { self.load() }) {
-            Some(f) => &f.as_slice()[..self.len],
+        match self.held() {
+            // SAFETY: the frames stay mapped until `drop_idle` lets them go, which it
+            // does IDLE_DROP_MS after `held` noted this use at the soonest; the slice
+            // lives for the request that asked for it (see IDLE_DROP_MS).
+            Some(f) => unsafe { core::slice::from_raw_parts(f.as_slice().as_ptr(), self.len) },
             None => &[],
         }
     }
