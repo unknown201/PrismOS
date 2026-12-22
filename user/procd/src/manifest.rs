@@ -205,6 +205,18 @@ impl Manifest {
                     // compiles as it runs): ProcFlags::JIT for its native components.
                     // `jit = "write-execute"` also lets that memory be writable at the
                     // same time (ProcFlags::JIT_WX: V8 patches its code pages in place).
+                    // `rights = "caller"`: a tool that stands between a program and what
+                    // the tool starts for it (`sh -c`, `env`, `xargs`). It asks for nothing
+                    // itself: started by a program it holds the inheritable rights that
+                    // program holds, and it is never started on its own (review 4, M12).
+                    "rights" => {
+                        if parse_string(value).as_deref() != Some("caller") {
+                            return Err(alloc::format!("line {}: rights is \"caller\"", lineno + 1));
+                        }
+                        if !program_services.iter().any(|p| p == AS_CALLER) {
+                            program_services.push(String::from(AS_CALLER));
+                        }
+                    }
                     "jit" => {
                         let wx = parse_string(value).as_deref() == Some("write-execute");
                         if value != "true" && value != "false" && !wx {
@@ -469,6 +481,9 @@ pub enum Refused {
     /// `auth` capability was never granted).
     Unanswered(String, String),
 }
+
+/// The entry `rights = "caller"` leaves among a program's services.
+pub const AS_CALLER: &str = "as-caller";
 
 /// `grant_services` with an `ask` that can fail: `Ok(false)` is the policy's no, `Err` is
 /// no answer (which refuses the run, whatever kind the service is, unless it is optional).

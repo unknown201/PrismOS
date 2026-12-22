@@ -286,15 +286,13 @@ def build():
 
 def manifest(tool):
     name = f'bin-{tool}'
-    # A child has the rights its manifest lists that its parent holds, never more. A tool
-    # stands between a program and what the tool starts for it (`sh -c "node x.js"`, `env
-    # node`, `xargs`), so it lists every right a child may have: it then holds exactly
-    # what its caller holds and can pass that on. Under a caller without the network or
-    # the write-execute grant it has neither.
+    # A tool stands between a program and what the tool starts for it (`sh -c "node x.js"`,
+    # `env node`, `xargs`). It asks for no right of its own: `rights = "caller"` gives it
+    # the inheritable rights its caller holds (never more), which it can pass on, and
+    # procd does not start it on its own.
     return name, (f'# `{tool}` for programs on the C library: busybox {VERSION} (tools/build_posix_tools.py).\n'
-                  '# It lists every right a child may have, so that it holds what its caller holds (never\n'
-                  '# more) and what it starts for its caller can have the same.\n'
-                  f'[program]\nname = "{name}"\njit = "write-execute"\n\n[[component]]\nname = "{name}"\nbinary = "posix-tools"\nservices = ["net", "store", "spawn"]\n')
+                  '# It holds what the program that starts it holds, and is not started on its own.\n'
+                  f'[program]\nname = "{name}"\nrights = "caller"\n\n[[component]]\nname = "{name}"\nbinary = "posix-tools"\n')
 
 
 def stage(exe):
