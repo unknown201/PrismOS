@@ -290,8 +290,9 @@ impl TcpConn {
     }
 }
 
-/// How many processes (and descriptors on their way) may hold one socket: a server's
-/// forked workers each hold its listener, so a tree's worth.
+/// How many holds one socket may have (a process each time it was handed the socket,
+/// and each descriptor on its way): a server's forked workers each hold its listener,
+/// so a tree's worth.
 const HOLDERS_MAX: usize = 1024;
 
 impl TcpConn {
@@ -2733,20 +2734,15 @@ fn serve(ep: CapSlot) -> ! {
                     let h = (msg.word(1) & !net::HOLD_UDP) as usize;
                     // (The maker is who made the socket said it was, then: never taken from
                     // this request, which a program's EXEC reaches for any handle it names;
-                    // review 4, M2. A holder is listed once, and the list has an end: M1.)
+                    // review 4, M2. The list has an end, M1; a process is in it once for
+                    // each time it was handed the socket, and lets go as often.)
                     let _ = first;
-                    let held = net_of(node, vifs, id).and_then(|n| n.udp.get_mut(h)).and_then(|c| c.as_mut()).filter(|c| c.holders.contains(&holder) || c.holders.len() < HOLDERS_MAX).map(|c| {
-                        if !c.holders.contains(&holder) {
-                            c.holders.push(holder);
-                        }
-                    });
+                    let held = net_of(node, vifs, id).and_then(|n| n.udp.get_mut(h)).and_then(|c| c.as_mut()).filter(|c| c.holders.len() < HOLDERS_MAX).map(|c| c.holders.push(holder));
                     ipc::Message::new(if held.is_some() { 0 } else { 1 })
                 } else {
-                    match net_of(node, vifs, id).and_then(|n| n.tcp.get_mut(h)).and_then(|c| c.as_mut()).filter(|c| !c.closing && (c.holders.contains(&holder) || c.holders.len() < HOLDERS_MAX)) {
+                    match net_of(node, vifs, id).and_then(|n| n.tcp.get_mut(h)).and_then(|c| c.as_mut()).filter(|c| !c.closing && c.holders.len() < HOLDERS_MAX) {
                         Some(c) => {
-                            if !c.holders.contains(&holder) {
-                                c.holders.push(holder);
-                            }
+                            c.holders.push(holder);
                             hold_trace!("netd: hold: tcp {h} held by {holder} too (said first: {first}): holders {:?}, first {} (closed {})", c.holders, c.first_holder, c.first_closed);
                             ipc::Message::new(0)
                         }
