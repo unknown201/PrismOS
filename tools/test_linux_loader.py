@@ -660,6 +660,11 @@ def main():
                          ('run signal-isolation gone {tree}', b'signal-isolation: gone ')]
             elif options.stress:
                 serve_stream(STREAM_PORT)
+                # The prompt can come before pkgd has put the ramdisk's programs in the store:
+                # a first `run` then finds no python-probe ("run: TooShort"), as a lone
+                # PRISM_TEST_STRESS=exitbusy,images did each time here.
+                if b'pkgd: install manifest full: ' not in boot:
+                    until(b'pkgd: install manifest full: ', 120)
                 # PRISM_TEST_STRESS=a,b: only these cases, in the suite's order (a sequence's
                 # effect on a later case, without the rest).
                 chosen = [c for c in os.environ.get('PRISM_TEST_STRESS', '').split(',') if c]
