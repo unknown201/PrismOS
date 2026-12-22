@@ -433,6 +433,11 @@ def main():
                 ('run python-probe -S -B /sendfile.py', b'sendfile: 4194304 bytes to a slow reader, 4194304 arrived OK'),
                 ('run spawn-thief', b'spawn: refused (NoRights)'),
                 ('run ro-frames', b'ro-frames: OK'),
+                # Review 4, M6: with a quota of 1 MiB, writes "at 0" through a handle opened
+                # to append stop at the quota (the account is there once it has run).
+                ('user limit ro-frames store 1', b'store 1 MiB'),
+                ('run ro-frames', b'an append stopped at its quota'),
+                ('user limit ro-frames store 0', b'store 0 MiB'),
                 # Review 4, H3: the node's sockets are reached by the caller that made them.
                 # (The other program is pkgd, asked to fetch from an address nothing answers on.)
                 ('run net-owner', b'net-owner: watching'),

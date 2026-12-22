@@ -59,6 +59,9 @@ const ENOTDIR: u64 = 20;
 const EISDIR: u64 = 21;
 const EINVAL: u64 = 22;
 const ENOSPC: u64 = 28;
+const EFBIG: u64 = 27;
+/// The largest offset and length a write or a truncate may name.
+const FILE_BYTES_MAX: u64 = 1 << 62;
 const ENOTEMPTY: u64 = 39;
 const EDQUOT: u64 = s::EDQUOT;
 const EMFILE: u64 = s::EMFILE;
@@ -946,6 +949,10 @@ impl Server<'_> {
     /// Before a write that ends at `end` (u64::MAX: appends `len`): the node's owner and
     /// size, once the owner's quota has room for what it grows by.
     fn quota_room(&mut self, id: u64, off: u64, len: u64) -> R<(u32, u64)> {
+        // (Review 4, M7: no file is that large; the pool's own sums stay far from 2^64.)
+        if (off != u64::MAX && off > FILE_BYTES_MAX) || len > FILE_BYTES_MAX {
+            return fail(EFBIG, "past the largest file the store keeps");
+        }
         let owner = self.pool.owner(id).map_err(errno)?;
         let old = self.pool.size(id).map_err(errno)?;
         let end = if off == u64::MAX { old.saturating_add(len) } else { off.saturating_add(len) };
@@ -953,6 +960,14 @@ impl Server<'_> {
             self.acc.fits(owner, end - old, 0).map_err(|e| (EDQUOT, e))?;
         }
         Ok((owner, old))
+    }
+
+    /// Where a write through `word` at `off` lands, for the quota: at the end (u64::MAX)
+    /// through a handle opened to append, whatever offset the request names. (Review 4,
+    /// M6: the pool appends then; the quota was asked about the named offset, and a
+    /// write "at 0" of what the file already held doubled it without being counted.)
+    fn write_place(&self, word: u64, off: u64) -> u64 {
+        if word & s::NODE == 0 && self.pool.appends(Handle(word)) { u64::MAX } else { off }
     }
 
     /// After a change to node `id`: charge its owner what its size changed by.
@@ -1209,7 +1224,7 @@ impl Server<'_> {
             s::WRITE => {
                 self.target(w[0], true)?;
                 let id = self.node_of_word(w[0])?;
-                let (owner, old) = self.quota_room(id, w[1], q.data.len() as u64)?;
+                let (owner, old) = self.quota_room(id, self.write_place(w[0], w[1]), q.data.len() as u64)?;
                 let size = self.write(w[0], w[1], &q.data)?;
                 self.acc.charge(owner, size as i64 - old as i64, 0);
                 self.node_changed(id, s::CHANGE_MODIFIED);
@@ -1783,7 +1798,7 @@ impl Server<'_> {
     fn write_frame_checked(&mut self, h: u64, off: u64, len: u64, frame: CapSlot) -> R<u64> {
         self.target(h, true)?;
         let id = self.node_of_word(h)?;
-        let (owner, old) = self.quota_room(id, off, len)?;
+        let (owner, old) = self.quota_room(id, self.write_place(h, off), len)?;
         let size = self.write_frame(h, off, len as usize, frame)?;
         self.acc.charge(owner, size as i64 - old as i64, 0);
         self.node_changed(id, s::CHANGE_MODIFIED);

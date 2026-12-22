@@ -725,3 +725,19 @@ fn replica_by_chunks() {
     let bad = [([9u8; 32], 100u32)];
     assert!(b.set_chunks(dst, &bad, [0; 32]).is_err());
 }
+
+/// Review 4, M7: an offset whose sum with the length passes 2^64 is an error, not a
+/// wrapped end (and not an abort in a build that checks its arithmetic).
+#[test]
+fn a_write_that_ends_past_the_largest_offset_is_refused() {
+    let (m, d) = devs();
+    let mut p = format(&m, &d);
+    let id = p.create(1, &[], Some("/a")).unwrap();
+    let h = p.open(id, OpenFlags { write: true, ..OpenFlags::default() }).unwrap();
+    p.write(h, 0, b"kept").unwrap();
+    assert!(p.write(h, u64::MAX - 15, &[0u8; 32]).is_err());
+    assert!(!p.appends(h));
+    assert_eq!(p.read_all(id).unwrap(), b"kept");
+    let log = p.open(id, OpenFlags { write: true, append: true, ..OpenFlags::default() }).unwrap();
+    assert!(p.appends(log));
+}
