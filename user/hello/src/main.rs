@@ -58,6 +58,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--net-owner") {
+        say(&match net_owner() {
+            Ok(s) => alloc::format!("\r\nnet-owner: {s}\r\nnet-owner: OK\r\n"),
+            Err(s) => alloc::format!("\r\nnet-owner: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--ro-frames") {
         say(&match ro_frames() {
             Ok(s) => alloc::format!("\r\nro-frames: OK {s}\r\n"),
@@ -446,6 +453,90 @@ fn wx_cache() -> Result<alloc::string::String, alloc::string::String> {
     mem::unmap_from(0, b, N).map_err(|e| alloc::format!("unmap: {e:?}"))?;
     let _ = cap::delete(f);
     Ok(out)
+}
+
+// The node's sockets (`--net-owner`, the `net-owner` workload; review 4, H3): a program that
+// may only connect out from the node's address shares netd's table of the node's sockets
+// with every other such program and with the machine's services, and a handle is an index
+// in it. It must reach the sockets it made and no other.
+//
+// The other program is pkgd: the test points it at an address nothing answers on and asks
+// it to install, and its connection stays in the table until it gives up. This program is
+// shown it in netd's list of connections (`net::VIFS`, a diagnostic any caller may read), and asks for its
+// state and its peer by its handle; then it says what it found.
+fn net_owner() -> Result<alloc::string::String, alloc::string::String> {
+    use alloc::string::String;
+    use prism_abi::net;
+    let call = |m: ipc::Message| m.call(slots::ARG1).map_err(|_| String::from("netd does not answer"));
+    let there = |h: u64| -> Result<bool, String> {
+        let r = call(ipc::Message::new(net::TCP_READY).word(h))?;
+        Ok(r.label() == 0 && r.word(0) != net::READY_ERROR)
+    };
+    // The node's connections, as netd lists them: their handles.
+    let listed = || -> Result<alloc::vec::Vec<u64>, String> {
+        let r = call(ipc::Message::new(net::VIFS))?;
+        let mut buf = [0u8; net::MAX_BYTES];
+        let n = r.bytes_at(0, &mut buf);
+        Ok(core::str::from_utf8(&buf[..n]).unwrap_or("").lines().filter_map(|l| l.strip_prefix("tcp node ")?.split(' ').next()?.parse().ok()).collect())
+    };
+    let ntf = ipc::notification_create().map_err(|_| String::from("no notification"))?;
+    let pause = |ms: u64| {
+        let _ = ipc::timer_set(ntf, ms, 1);
+        let _ = ipc::wait(ntf);
+    };
+    // Its own connection (to QEMU's gateway; nothing need answer) is its own.
+    let r = call(ipc::Message::new(net::TCP_CONNECT).word(0x0a00_0202).word(9))?;
+    if r.label() != 0 {
+        return Err(alloc::format!("its own connect: {}", r.label()));
+    }
+    let own = r.word(0);
+    if !there(own)? {
+        return Err(alloc::format!("its own socket {own} is not reached"));
+    }
+    // A listener is not its to accept from, whoever's it is (it may not listen).
+    let accept = call(ipc::Message::new(net::TCP_ACCEPT).word(own))?.label();
+    let r = call(ipc::Message::new(net::TCP_CLOSE).word(own))?;
+    if r.label() != 0 {
+        return Err(alloc::format!("closing its own socket {own}: {}", r.label()));
+    }
+    for _ in 0..50 {
+        if listed()?.is_empty() {
+            break;
+        }
+        pause(100);
+    }
+    say("\r\nnet-owner: watching\r\n");
+    // Another program's connection appears: asked for by its handle while it is there.
+    let (mut seen, mut reached, mut polls) = (alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0);
+    for _ in 0..600 {
+        let now = listed()?;
+        for &h in &now {
+            if !seen.contains(&h) {
+                seen.push(h);
+            }
+            let peer = call(ipc::Message::new(net::TCP_PEER).word(h))?.label() == 0;
+            if (there(h)? || peer) && !reached.contains(&h) {
+                reached.push(h);
+            }
+        }
+        if !seen.is_empty() {
+            polls += 1;
+            if now.is_empty() || polls >= 300 {
+                break;
+            }
+        }
+        pause(100);
+    }
+    if seen.is_empty() {
+        return Err(String::from("no other program's connection appeared in a minute: nothing was tested"));
+    }
+    if !reached.is_empty() {
+        return Err(alloc::format!("another program's connections {reached:?} answer to their handles"));
+    }
+    if accept != 3 {
+        return Err(alloc::format!("accept by a program that may not listen: {accept}, not 3"));
+    }
+    Ok(alloc::format!("another program's connections {seen:?} do not answer to their handles; its own ({own}) did"))
 }
 
 // MemMap rights (`--ro-frames`, the `ro-frames` workload): a read-only view of a frame

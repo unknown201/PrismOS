@@ -432,6 +432,11 @@ def main():
                 ('run python-probe -S -B /sendfile.py', b'sendfile: 4194304 bytes to a slow reader, 4194304 arrived OK'),
                 ('run spawn-thief', b'spawn: refused (NoRights)'),
                 ('run ro-frames', b'ro-frames: OK'),
+                # Review 4, H3: the node's sockets are reached by the caller that made them.
+                # (The other program is pkgd, asked to fetch from an address nothing answers on.)
+                ('run net-owner', b'net-owner: watching'),
+                ('pkg repo 10.0.2.99:9', b'prism> '),
+                ('pkg install net-owner-nothing', b'net-owner: OK'),
                 # W^X across two mappings of one frame (the cache of executable ranges, e193da6).
                 ('run wx-cache', b'wx-cache: OK'),
                 # The mapping-address cursor wraps before the heap and steps past what is
