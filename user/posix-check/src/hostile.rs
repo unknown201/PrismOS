@@ -61,6 +61,17 @@ fn sets(k: &mut Check) {
         r.map(|r| r.word(0))
     });
     k.step("shared memory of anonymous memory is taken", matches!(shm, Ok(Ok(_))), format!("{shm:?}"));
+    // Attached again and again, never detached: procd lists each one.
+    if let Ok(Ok(id)) = shm {
+        let (attached, e) = until_refused(5000, |_| {
+            let r = ask(ipc::Message::new(link::SEG_TAKE).word(id).word(1))?;
+            if let Some(&copy) = r.caps().first() {
+                let _ = cap::delete(copy);
+            }
+            Ok(())
+        });
+        k.step("attaches of a segment stop at 4,096", attached == 4096 && e == EMFILE, format!("{attached} taken, then errno {e}"));
+    }
 }
 
 fn bounds(k: &mut Check) {

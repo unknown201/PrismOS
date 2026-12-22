@@ -225,6 +225,8 @@ const PIPES_MAX: usize = 4096;
 const MAPS_MAX: usize = 4096;
 const PASSES_MAX: usize = 256;
 const LISTENERS_MAX: usize = 256;
+/// Attaches of one shared-memory segment, over all the processes of its tree.
+const ATTACHES_MAX: usize = 4096;
 const EMFILE: u64 = 24;
 const ENOBUFS: u64 = 105;
 
@@ -1030,6 +1032,8 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         }
                         ipc::Message::new(0).word(s.pages).word(s.attached.len() as u64)
                     }
+                    // (An attach is listed until it is detached or its process ends.)
+                    Some(s) if how == 1 && s.attached.len() >= ATTACHES_MAX => error(EMFILE),
                     Some(s) => match cap::copy(0, s.cap, 0, Rights::ALL) {
                         Ok(copy) => {
                             if how == 1 {
