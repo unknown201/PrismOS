@@ -165,6 +165,22 @@ fn locks(k: &mut Check) {
     k.step("three semaphore sets, each left locked", made == 3, format!("{made}"));
 }
 
+/// A fork whose snapshot's table is memory that is not there yet (an anonymous object,
+/// untouched): procd reads a table from a frame only (review 4, H4), says so, and answers on.
+fn fork_table(k: &mut Check) {
+    let made = (|| {
+        let block = mem::alloc_frames(1).ok()?;
+        let snap = mem::anon_create(prism_abi::slots::MEMORY_POOL, 1).ok()?;
+        let table = mem::anon_create(prism_abi::slots::MEMORY_POOL, 1).ok()?;
+        Some((block, snap, table))
+    })();
+    let Some((block, snap, table)) = made else { return k.step("memory for a fork request", false, String::new()) };
+    let r = ask(ipc::Message::new(link::FORK).word(0).word(0x40_0000).word(0x50_0000).word(0).cap(block).cap(prism_abi::slots::ARG0).cap(snap).cap(table));
+    k.step("a fork whose table is not in a frame is refused", r.is_err(), format!("{:?}", r.as_ref().map(|x| x.word(0))));
+    let after = ask(ipc::Message::new(link::WHOAMI));
+    k.step("procd answers after the refusal", after.is_ok(), String::new());
+}
+
 /// No network: socket numbers offered, then another program in this one's place.
 fn offer(k: &mut Check) -> ! {
     let mut m = ipc::Message::new(link::NET_OFFER).word(8);
@@ -188,6 +204,10 @@ pub fn run<'a>(k: &mut Check, mut words: impl Iterator<Item = &'a str>) -> ! {
             "hostile locks"
         }
         Some("offer") => offer(k),
+        Some("fork") => {
+            fork_table(k);
+            "hostile fork"
+        }
         _ => {
             sets(k);
             bounds(k);

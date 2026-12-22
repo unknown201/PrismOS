@@ -878,7 +878,8 @@ pub mod link {
     /// as `SPAWN`), the caller's console, the snapshot (an anonymous-memory object: its
     /// first pages are a table, `FORK_MAGIC`, the count of entries, then per entry the
     /// address, the object's page and the count of pages, eight bytes each; what the
-    /// entries name follows) and, if the caller has one, a clone of the object its
+    /// entries name follows), the table once more in a frame of its own (procd reads
+    /// that one: the object's memory is its maker's to withhold) and, if the caller has one, a clone of the object its
     /// `mmap` regions are ranges of, which the child gets at `slots::FORK_ARENA`. procd
     /// maps the program's image as for any process, takes the image's writable pages
     /// from the snapshot and maps the snapshot's other entries where they say, never
