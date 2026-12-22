@@ -96,6 +96,9 @@ FPS = float(os.environ.get('STRESS_FPS', '5'))
 # (1 ms in 150 threads saturated every CPU with linuxd serving getpid and stat).
 NOISE_PAUSE = float(os.environ.get('STRESS_NOISE_PAUSE', '0.01'))
 
+# The harness's stream server on the PC (10.0.2.2 from here); the harness says its port.
+STREAM_PORT = 15999
+
 
 def noise(stop):
     # Unrelated syscalls: the task's lock is often held by another of its threads.
@@ -293,7 +296,7 @@ def camlike(seconds):
         take = os.fork()
         if take == 0:
             threading.Thread(target=ticker, daemon=True).start()
-            sock = socket.create_connection(('10.0.2.2', 15999), 10)
+            sock = socket.create_connection(('10.0.2.2', STREAM_PORT), 10)
             sock.sendall(struct.pack('<Q', 1 << 62 | 500 << 10))
             total = 0
             while time.monotonic() < end:
@@ -321,7 +324,7 @@ def sockpipe(seconds):
     load = background(seconds + 5)
     # The "camera": the test harness's stream server on the PC (10.0.2.2:15999, the
     # stream test's), through virtio-net and netd as a camera's stream comes.
-    sock = socket.create_connection(('10.0.2.2', 15999), 10)
+    sock = socket.create_connection(('10.0.2.2', STREAM_PORT), 10)
     sock.sendall(struct.pack('<Q', 256 << 20))
     r, w = os.pipe()
     # The pipe's consumer: slow for a third of the run (the pipe fills and the reader
@@ -507,7 +510,7 @@ def netready(seconds):
     import socket
     load = background(seconds + 5)
     # The harness's stream server in its paced mode: 64 bytes every 100 ms.
-    sock = socket.create_connection(('10.0.2.2', 15999), 10)
+    sock = socket.create_connection(('10.0.2.2', STREAM_PORT), 10)
     sock.sendall(struct.pack('<Q', 1 << 63 | int(seconds * 10 + 50)))
     sock.setblocking(False)
     p = select.poll()
@@ -1516,6 +1519,10 @@ if __name__ == '__main__':
         sys.exit(0)
     case = sys.argv[1]
     seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 20
+    # The harness's stream server on the PC: its port, when the harness says (it moves
+    # with PRISM_TEST_PORTS, so that two checkouts' runs do not share one).
+    if len(sys.argv) > 3:
+        STREAM_PORT = int(sys.argv[3])
     ok, summary = CASES[case](seconds)
     # The numbers first, on a line of their own: the harness stops reading at the verdict.
     print(f'python-probe: stress {case}: {summary}', flush=True)

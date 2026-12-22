@@ -354,4 +354,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    qemu_tmp.run('services', main, [OUT / 'services-serial.log', OUT / 'services-qemu.log'])
