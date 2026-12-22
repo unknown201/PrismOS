@@ -837,7 +837,11 @@ fn exec_first(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot
         l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
     };
     let files = take_files(caller);
-    let start = Start { parent: caller, block, pipes, files, sockets: offered, net: interface.unwrap_or(0), detached: false, fork: None };
+    // Sockets only from a caller on a network (its own interface, or the node's address
+    // through `net`), as `spawn` and `fork` have it: a program with neither holds no
+    // socket, and what it offered were numbers of somebody else's (review 4, M2).
+    let on_net = interface.is_some() || services.iter().any(|s| s == "net" || s.starts_with("vif="));
+    let start = Start { parent: caller, block, pipes, files, sockets: if on_net { offered } else { Vec::new() }, net: interface.unwrap_or(0), detached: false, fork: None };
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(program, "", &console_ref, &label, &alloc::format!("exec by {caller}"), priority, false, &services, quiet, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("OutOfMemory") { ENOMEM } else { ENOENT }, e))
 }
