@@ -6,6 +6,9 @@ a modest load for some minutes, with memory and CPU written down each minute.
     cargo xtask probe-boot --service real-redis --service real-ose --service real-cloudreve --service real-bricktag --service real-lostintime
     PRISM_TEST_PORTS=5900 PRISM_TEST_ACCEL=whpx python tools/trial_real_apps.py --minutes 30
 
+With --native-nginx (lostintime and bricktag behind the native nginx), before the probe-boot:
+`python tools/build_nginx.py sites`, and after the trial `python tools/build_nginx.py sites clean`.
+
 The clients run on this PC, through QEMU's forwarded ports. Nothing of an app's data is
 printed: counts, sizes, kinds and times only. No credentials are used and nobody signs in.
 
@@ -494,7 +497,13 @@ def loads(ports, mix, cloudreve_calls, cloudreve_files, stop):
             if wrong: raise AssertionError(f'answers not as wanted: {wrong}')
             if time.monotonic() >= state['next_save']:
                 state['next_save'] += 600
-                state['redis'].one(b'BGSAVE')
+                try:
+                    state['redis'].one(b'BGSAVE')
+                except Refused as e:
+                    # redis saves by its own rules too: one of those was running. (That
+                    # saves end is checked after the load: the last one's status.)
+                    if 'already in progress' not in str(e): raise
+                    return 'background saves refused, one was running'
                 return 'background saves asked'
         except OSError:
             state['redis'] = None

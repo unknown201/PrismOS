@@ -376,7 +376,9 @@ def sites(backend):
     real-bricktag) in place of 127.0.0.1:9090. The server listens on its own loopback
     only, so it is reached through that workload's port 80, where the Linux-layer nginx
     passes /ws, /api/status and /healthz on to it. Workloads site-lostintime and site-bricktag; their archives
-    hold the guests' files and stay under out/."""
+    hold the guests' files and stay under out/. After the trial:
+    `python tools/build_nginx.py sites clean` (a boot volume carries all of
+    out/sdk-programs into the guest's memory)."""
     real = Path(os.environ.get('APP_COMPAT_INPUTS', ROOT.parent / 'app-compat-inputs')) / 'real'
     release = next((real / 'bricktag/opt/bricktag/releases').iterdir())
     plan = {
@@ -410,6 +412,13 @@ def sites(backend):
 
 
 def main():
+    if sys.argv[1:] == ['sites', 'clean']:
+        # Every probe boot volume carries all of out/sdk-programs, and the ramdisk is the
+        # guest's memory: 400 MiB of site left there starves the other tests' guests.
+        for f in sorted((OUT / 'sdk-programs').glob('site-*')):
+            f.unlink()
+            print(f'build_nginx: removed {f.name}', flush=True)
+        return
     if sys.argv[1:2] == ['sites']:
         return sites(sys.argv[2] if len(sys.argv) > 2 else '10.0.2.20')
     if sys.argv[1:] == ['clean']:
