@@ -608,13 +608,18 @@ def main():
                 # Second, what a program's own output costs it and the beat (eighty lines at
                 # the console: 5.6 s when the console service scrolled the framebuffer in its
                 # server loop, at the services' priority).
+                # What linuxd says when a program's budget is used up: its own line where it
+                # populates the memory itself, the fault's line (the program gets SIGBUS)
+                # in a build with anonymous-object memory (PRISM_ANON_MEM=1, as line
+                # "oom-check" of --python has it).
+                oom = b'out of memory (anonymous page)' if os.environ.get('PRISM_ANON_MEM') == '1' else b'linuxd: out of memory populating'
                 cases = [('run isolation-beat', b'python-probe: isolation beat started'),
                          ('run python-probe -S -B /isolation.py console', b'python-probe: console lines OK'),
                          ('run isolation-load', b'python-probe: isolation load up'),
                          ('run python-probe -S -B /isolation.py outsider', b'python-probe: isolation outsider OK'),
                          # Its instance runs out of its principal's budget, not the node's
                          # (linuxd then faults the program, as Linux's OOM killer would end it).
-                         ('run isolation-hog', b'linuxd: out of memory populating'),
+                         ('run isolation-hog', oom),
                          ('stop isolation-hog', b'isolation-hog: stopping'),
                          # A program holding its budget full: the console's `stop` loads from
                          # the node's memory, not that budget, in both modes.
@@ -623,7 +628,7 @@ def main():
                          # ADR-018 step 3: a budget the manifest declares (`memory = "192M"`)
                          # is the instance's: it runs out there alone. One no node can cover
                          # is refused at start, in the audit trail.
-                         ('run isolation-budget', b'linuxd: out of memory populating'),
+                         ('run isolation-budget', oom),
                          ('stop isolation-budget', b'isolation-budget: stopping'),
                          ('run isolation-toobig', b'memory budget refused'),
                          ('stop isolation-toobig', b'isolation-toobig: stopping'),
