@@ -2200,6 +2200,12 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                     pages[0] / 256,
                     mm::SHARED_BYTES.load(Ordering::Relaxed) >> 20
                 );
+                let k = |i: usize| mm::SHARED_BY_KIND[i].load(Ordering::Relaxed) >> 20;
+                dprintln!(
+                    "linuxd: shared memory objects by kind: root file system files {} MiB ({} files read, {} MiB), /dev/shm and memory mounts {} MiB, shared file mappings {} MiB, program images {} MiB, other {} MiB; shared anonymous mappings {} MiB",
+                    k(mm::SHARED_STORED), crate::bytes::STORED_READ[1].load(Ordering::Relaxed), crate::bytes::STORED_READ[0].load(Ordering::Relaxed) >> 20,
+                    k(mm::SHARED_SHM), k(mm::SHARED_FILEMAP), k(mm::SHARED_IMAGE), k(mm::SHARED_OTHER), crate::sys::SHARED_ANON_BYTES.load(Ordering::Relaxed) >> 20
+                );
             }
             if option_env!("PRISM_MEMSCAN") == Some("1") {
                 memscan_report(now);

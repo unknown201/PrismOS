@@ -59,15 +59,36 @@ pub const MMAP_FLOOR: u64 = MMAP_TOP / 2;
 struct FrameRef(CapSlot, u64, u64);
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+/// `FrameRef.2` of a kernel anonymous object (no physical address of its own).
+const ANON_OBJECT: u64 = u64::MAX;
+
 impl FrameRef {
     fn new(cap: CapSlot) -> Self {
         let phys = mem::frame_info(cap).map(|(p, _)| p).unwrap_or(0);
         Self(cap, NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed), phys)
     }
 
+    /// A kernel anonymous object in a frame's place (shared anonymous memory, `map_shared_anon`):
+    /// mapped the same way, its pages filled by the kernel on first touch.
+    fn new_anon(cap: CapSlot) -> Self {
+        Self(cap, NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed), ANON_OBJECT)
+    }
+
+    fn is_anon(&self) -> bool {
+        self.2 == ANON_OBJECT
+    }
+
+    /// Pages it holds: a frame's all, an anonymous object's those touched so far.
+    fn pages_held(&self) -> u64 {
+        if self.is_anon() { mem::anon_stats(self.0).map_or(0, |s| s.present) } else { mem::frame_info(self.0).map_or(0, |(_, n)| n) }
+    }
+
     /// Does the slot still name the frame it was made for? A slot deleted by someone else
     /// and reused names another frame: every map through it maps the wrong memory.
     fn intact(&self) -> bool {
+        if self.is_anon() {
+            return mem::anon_stats(self.0).is_ok();
+        }
         mem::frame_info(self.0).is_ok_and(|(p, _)| p == self.2)
     }
 }
@@ -151,7 +172,18 @@ pub struct SharedFrame {
     frame: Arc<FrameRef>,
     va: u64,
     pub len: u64,
+    kind: usize,
 }
+
+/// What a SharedFrame holds, for SHARED_BY_KIND: other, a stored file's bytes (the root
+/// file system's page cache), a /dev/shm or memory-mount file, a shared file mapping's
+/// chunk, a cached program image.
+pub const SHARED_OTHER: usize = 0;
+pub const SHARED_STORED: usize = 1;
+pub const SHARED_SHM: usize = 2;
+pub const SHARED_FILEMAP: usize = 3;
+pub const SHARED_IMAGE: usize = 4;
+pub static SHARED_BY_KIND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Bytes of shared memory alive (SharedFrame backings: /dev/shm, memory mounts, MAP_SHARED
 /// anonymous memory): /proc/meminfo's Shmem.
@@ -159,6 +191,10 @@ pub static SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl SharedFrame {
     pub fn new(len: u64) -> Result<Self, i64> {
+        Self::new_for(len, SHARED_OTHER)
+    }
+
+    pub fn new_for(len: u64, kind: usize) -> Result<Self, i64> {
         let len = len.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
         if len == 0 { return Err(EINVAL); }
         let frame = mem::alloc_frames(len / PAGE_SIZE).map_err(|_| ENOMEM)?;
@@ -168,7 +204,8 @@ impl SharedFrame {
         // SAFETY: the newly allocated extent is mapped writable for its whole length.
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, len as usize); }
         SHARED_BYTES.fetch_add(len, Ordering::Relaxed);
-        Ok(Self { frame, va, len })
+        SHARED_BY_KIND[kind].fetch_add(len, Ordering::Relaxed);
+        Ok(Self { frame, va, len, kind })
     }
 
     pub fn mapped(&self) -> bool { Arc::strong_count(&self.frame) > 1 }
@@ -203,6 +240,7 @@ impl Drop for SharedFrame {
     fn drop(&mut self) {
         site(S_WINDOW_DROP);
         SHARED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        SHARED_BY_KIND[self.kind].fetch_sub(self.len, Ordering::Relaxed);
         let _ = mem::unmap_from(0, self.va, self.len / PAGE_SIZE);
     }
 }
@@ -491,6 +529,52 @@ impl Mm {
         Ok(start)
     }
 
+    /// MAP_SHARED anonymous memory filled on first touch: one kernel anonymous object for
+    /// the whole mapping, mapped into the process and linuxd's mirror as a frame would be
+    /// and shared, not cloned, by a fork. Linux fills such memory on touch as well:
+    /// nginx asks Frigate's VOD caches for 527 MiB this way and touches a few of them,
+    /// which up front cost VM 136 that much memory. Charged to the process's budget
+    /// page by page as the kernel fills it.
+    pub fn map_shared_anon(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
+        let _inside = self.enter("map_shared_anon");
+        if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 { return Err(EINVAL); }
+        let len = page_up(len);
+        if len == 0 {
+            return Err(EINVAL);
+        }
+        let start = match addr {
+            Some(a) => {
+                if !a.is_multiple_of(PAGE_SIZE) || a.checked_add(len).is_none_or(|end| end > USER_LIMIT) {
+                    return Err(EINVAL);
+                }
+                self.unmap(a, len);
+                a
+            }
+            None => self.find_free(0, len).ok_or(ENOMEM)?,
+        };
+        let pages = len / PAGE_SIZE;
+        let obj = mem::anon_create(self.pool, pages).map_err(|e| {
+            prism_rt::dprintln!("linuxd: shared anonymous memory of {pages} pages: {e:?}");
+            ENOMEM
+        })?;
+        let fr = Arc::new(FrameRef::new_anon(obj));
+        site(S_ANON);
+        if mem::map_into(0, obj, self.mirror + start, Rights::RW, 0, pages).is_err() {
+            return Err(ENOMEM);
+        }
+        site(S_ANON);
+        if prot != 0 && let Err(e) = mem::map_into(self.process, obj, start, rights_for(prot), 0, pages) {
+            site(S_ANON);
+            let _ = mem::unmap_from(0, self.mirror + start, pages);
+            prism_rt::dprintln!("linuxd: map shared anonymous memory into the process: {e:?}");
+            return Err(ENOMEM);
+        }
+        if prot != 0 { self.note("map shared anon", start, pages, 0, 0); }
+        let i = self.vmas.partition_point(|v| v.start <= start);
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(fr), frame_off: 0, shared: true, may_write: true, grows_down: false, cow: false, anon: false, image: None, last: ("new (shared anon)", seq()) });
+        Ok(start)
+    }
+
     /// Private anonymous memory that gets its frames on first touch: one VMA without a
     /// frame for the whole range (a small one is mapped up front). A fork copies it for
     /// nothing, and a thread's 8 MiB stack or a runtime's arena costs what it touches.
@@ -628,8 +712,11 @@ impl Mm {
         if self.vmas[i].prot == 0 && !internal {
             return Ok(false);
         }
-        if self.vmas[i].frame.is_some() {
-            return Ok(true);
+        if let Some(f) = &self.vmas[i].frame {
+            // Shared anonymous memory is the kernel's to fill, as private anonymous
+            // memory is: a fault that came here was one it could not serve (its budget
+            // spent). "Populated, run again" would fault for ever.
+            return Ok(!f.is_anon());
         }
         // The kernel fills anonymous pages; a fault that reaches linuxd there was one it
         // refused (rights) or could not serve (memory).
@@ -715,7 +802,7 @@ impl Mm {
     pub fn has_reservations(&self) -> bool { self.vmas.iter().any(|v| v.frame.is_none() && v.prot == 0) }
 
     /// Any anonymous-object memory (`ANON_MEM`)? The kernel does not move it yet.
-    pub fn has_anon(&self) -> bool { self.vmas.iter().any(|v| v.anon) }
+    pub fn has_anon(&self) -> bool { self.vmas.iter().any(|v| v.anon || v.frame.as_ref().is_some_and(|f| f.is_anon())) }
     pub fn shared_ids(&self, address: u64, length: u64) -> Vec<u64> {
         let end = address.saturating_add(length);
         self.vmas.iter().filter(|v| v.shared && v.start < end && v.end > address)
@@ -1557,7 +1644,7 @@ impl Mm {
             if !seen.insert(f.1) {
                 continue;
             }
-            let size = mem::frame_info(f.0).map(|(_, n)| n).unwrap_or(0);
+            let size = f.pages_held();
             let kind = if v.shared { 0 } else if v.cow || Arc::strong_count(f) > 1 { 1 } else { 2 };
             pages[kind] += size;
         }

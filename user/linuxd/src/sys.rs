@@ -532,7 +532,9 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     let lazy = flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED == 0 && flags & MAP_POPULATE == 0;
     // MAP_SHARED anonymous memory keeps frames (a fork shares them, `mark_shared`).
     let shared_anon = flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0;
-    let map = |m: &mut crate::mm::Mm, at: Option<u64>| if lazy { m.map_lazy(at, len, prot) } else if shared_anon { m.map_frames(at, len, prot) } else { m.map_anon(at, len, prot) };
+    // With ANON_MEM, shared anonymous memory is a kernel object filled on first touch too.
+    let shared_lazy = shared_anon && crate::mm::ANON_MEM && flags & MAP_POPULATE == 0;
+    let map = |m: &mut crate::mm::Mm, at: Option<u64>| if lazy { m.map_lazy(at, len, prot) } else if shared_lazy { m.map_shared_anon(at, len, prot) } else if shared_anon { m.map_frames(at, len, prot) } else { m.map_anon(at, len, prot) };
     let start = if !fixed && addr != 0 && addr.is_multiple_of(4096) && t.mm.range_free(addr, len) {
         // Honour the hint when free (only then: a map at an address replaces what is
         // there, as for MAP_FIXED, and a hint over live memory zeroed it).
@@ -558,10 +560,21 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
         let dst = t.mm.mapping_slice(start, n as u64)?;
         dst.copy_from_slice(&data[from..from + n]);
     }
-    if flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0 { t.mm.mark_shared(start, len); }
+    if flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0 {
+        t.mm.mark_shared(start, len);
+        // Mapped so far (not less what was unmapped since): a diagnostic of what
+        // programs ask for as shared anonymous memory, which has its frames up front.
+        let total = SHARED_ANON_BYTES.fetch_add(len, core::sync::atomic::Ordering::Relaxed) + len;
+        if len >= 4 << 20 {
+            prism_rt::dprintln!("linuxd: {} maps {} MiB of shared anonymous memory ({} MiB so far)", t.name, len >> 20, total >> 20);
+        }
+    }
     Ok(start as i64)
 }
 
+
+/// MAP_SHARED anonymous bytes mapped since start (`mmap`).
+pub static SHARED_ANON_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 // --- process info -------------------------------------------------------------------------
 
 fn put_str(dst: &mut [u8], s: &str) {

@@ -224,9 +224,9 @@ pub fn fill_image(data: Arc<Bytes>) -> Result<Arc<crate::mm::SharedFrame>, i64> 
     }
     if let Some(f) = cached_image(&data) { return Ok(f); }
     let len = data.len() as u64;
-    let frame = match crate::mm::SharedFrame::new(len) {
+    let frame = match crate::mm::SharedFrame::new_for(len, crate::mm::SHARED_IMAGE) {
         Ok(f) => f,
-        Err(_) if drop_unused_images() > 0 => crate::mm::SharedFrame::new(len)?,
+        Err(_) if drop_unused_images() > 0 => crate::mm::SharedFrame::new_for(len, crate::mm::SHARED_IMAGE)?,
         Err(e) => return Err(e),
     };
     frame.write(0, &data);
@@ -282,10 +282,10 @@ impl Node {
         }
         if let Some(frame) = cached_image(&self.data) { return Ok(frame); }
         let len = self.data.len() as u64;
-        let frame = match crate::mm::SharedFrame::new(len) {
+        let frame = match crate::mm::SharedFrame::new_for(len, crate::mm::SHARED_IMAGE) {
             Ok(f) => f,
             // Images no process maps any more give their frames back first.
-            Err(_) if drop_unused_images() > 0 => crate::mm::SharedFrame::new(len)?,
+            Err(_) if drop_unused_images() > 0 => crate::mm::SharedFrame::new_for(len, crate::mm::SHARED_IMAGE)?,
             Err(e) => return Err(e),
         };
         let frame = Arc::new(frame);

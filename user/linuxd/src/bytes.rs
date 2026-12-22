@@ -72,7 +72,7 @@ impl StoredFile {
     }
 
     fn load(&self) -> Option<Arc<crate::mm::SharedFrame>> {
-        let image = crate::mm::SharedFrame::new(self.len as u64).ok()?;
+        let image = crate::mm::SharedFrame::new_for(self.len as u64, crate::mm::SHARED_STORED).ok()?;
         let frame = image.frame_cap();
         // Read as the program's owner (the node-wide linuxd holds no store capability
         // of its own).

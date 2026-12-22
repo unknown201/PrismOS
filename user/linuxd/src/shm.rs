@@ -369,7 +369,7 @@ impl Data {
             if let Some(u) = usage {
                 u.charge(capacity - self.capacity)?;
             }
-            let extent = match SharedFrame::new(capacity - self.capacity) {
+            let extent = match SharedFrame::new_for(capacity - self.capacity, crate::mm::SHARED_SHM) {
                 Ok(e) => e,
                 Err(e) => {
                     if let Some(u) = usage {
@@ -410,7 +410,7 @@ impl Data {
                 u.charge(step)?;
             }
         }
-        let extent = match SharedFrame::new(step) {
+        let extent = match SharedFrame::new_for(step, crate::mm::SHARED_SHM) {
             Ok(e) => e,
             Err(e) => {
                 if let Some(u) = usage {

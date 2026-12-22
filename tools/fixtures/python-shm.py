@@ -35,6 +35,28 @@ shared.close()
 private.close()
 print('python-probe: anonymous shared/private fork OK', flush=True)
 
+# A large shared anonymous mapping (nginx's VOD caches are 512 MiB of them): its pages
+# stay shared across a fork wherever they are touched, and what it takes of free memory
+# is said (with linuxd's PRISM_ANON_MEM only the touched pages).
+def free_kib():
+    with open('/proc/meminfo') as m:
+        return next(int(l.split()[1]) for l in m if l.startswith('MemFree:'))
+before = free_kib()
+big = mmap.mmap(-1, 256 << 20, flags=mmap.MAP_SHARED)
+big[0] = 1
+big[200 << 20] = 2
+pid = os.fork()
+if pid == 0:
+    assert big[0] == 1 and big[200 << 20] == 2
+    big[100 << 20] = 3
+    big[(256 << 20) - 1] = 4
+    os._exit(0)
+assert os.waitpid(pid, 0)[1] == 0
+assert big[100 << 20] == 3 and big[(256 << 20) - 1] == 4 and big[50 << 20] == 0
+taken = (before - free_kib()) >> 10
+big.close()
+print(f'python-probe: large shared anonymous mapping OK ({taken} MiB taken)', flush=True)
+
 fd = _posixshmem.shm_open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
 assert name[1:] in os.listdir('/dev/shm')
 os.link('/dev/shm' + name, '/dev/shm/prism-shm-alias')

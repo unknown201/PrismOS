@@ -37,7 +37,7 @@ pub fn map(mm: &mut Mm, ino: u64, writable: bool, address: Option<u64>, offset: 
     while at < end {
         if !file.chunks.iter().any(|c| c.offset == at) {
             if used + CHUNK > BUDGET { return Err(ENOMEM); }
-            let frame = Arc::new(SharedFrame::new(CHUNK)?);
+            let frame = Arc::new(SharedFrame::new_for(CHUNK, crate::mm::SHARED_FILEMAP)?);
             let want = size.saturating_sub(at).min(CHUNK) as usize;
             let mut bytes = alloc::vec![0u8; want];
             let mut got = 0;
