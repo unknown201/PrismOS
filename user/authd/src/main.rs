@@ -68,13 +68,16 @@ const FABRIC: CapSlot = slots::ARG2;
 /// The token file of the web interface before accounts existed (`web token`); its hash
 /// becomes the `admin` account's token and the file goes.
 /// Services a person's program gets only through a rule an admin wrote.
-const CLOSED: [&str; 12] = [
+const CLOSED: [&str; 13] = [
     "service:gpu", "service:gpu-buffer", "service:gpu-detect", "service:svc", "service:ramdisk", "service:endpoint", "service:login",
     // The machine's own interfaces: running and stopping programs, installing packages,
     // reaching every node's services, asking about people and sessions, a second (internal)
     // address. A program that needs one says so and an admin allows it (audit 2026-11-21,
     // N13); the base package's gate has them built in (BUILT_IN).
     "service:procd", "service:pkgd", "service:fabric", "service:auth", "service:net-internal",
+    // No service but a grant asked in the same way: memory writable and executable at
+    // once (a manifest's `jit = "write-execute"`; procd's MACHINE_SERVICES has the why).
+    "service:jit-wx",
 ];
 
 /// What the base package's own services may use without a rule: the gate fronts every
