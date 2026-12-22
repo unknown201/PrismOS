@@ -121,6 +121,29 @@ Each line is one run of the committed scripts (redis's after a fix of its script
 reads `dir` before any override on its command line). What the trial does not show: load,
 a real client's session, or any of them as the app people use.
 
+**The longer trial (2026-12-22, head 0be5c60, one run in QEMU with WHPX, 4 CPUs, 8 GiB).**
+`tools/trial_real_apps.py --native-nginx --minutes 30`: a scripted client session for
+each app, then all five under load together for 30 minutes. lostintime and bricktag are
+served by the native nginx (`python tools/build_nginx.py sites`: the guest's own site
+file with its root folder changed, and for bricktag the server's address).
+
+| App | Session | 30 minutes of load | Memory (resident, each minute) |
+|---|---|---|---|
+| redis | 100,000 mixed commands in 1.7 s, every answer as the model wants; 119 of 120 sampled real keys read; SAVE | 9,006 steps of 10 commands; one BGSAVE the tool asked for was refused because a save was running (the tool counted that as a failure; it no longer does). After: SAVE, stop, start, 844 trial keys read back, none differ | 50 MiB throughout |
+| cloudreve | its page and the 7 files it names; the 4 API calls its script makes without a session; a call that needs one is refused with 401 | 3,603 steps, 0 failed, average 17 ms | 209 to 219 MiB |
+| ose | WebSocket handshake, ping and pong | 361 pings on one session, 0 failed; 3,603 client files compared with the copy, 0 failed | 94 to 102 MiB |
+| bricktag, behind the native nginx | WebSocket handshake through it; the server speaks first (a text frame and binary frames) | 361 pings on one session, 0 failed; 3,603 client files or `/api/status`, 0 failed, average 26 ms | the Linux workload 11 MiB; the native nginx: no figure of its own |
+| lostintime, on the native nginx | all 615 files (395.8 MB in 9 s), each the copy's size and SHA-256 | 7,206 files compared, 0 failed, average 9.8 ms; 15 whole build archives | no figure of its own |
+
+No workload ended, no system call was refused. Free memory of the guest: 5,019 MiB after
+the starts, 4,951 MiB at the end. CPU over the run: the native nginx's two workers 12.3 s
+for bricktag and 3.6 s for lostintime; bricktag's Linux workload 44 s.
+
+Limits of this run: bricktag's game server listens on its own loopback only, so the
+native nginx (another workload) reaches it through the Linux-layer nginx on that
+workload's port 80: two proxies for `/ws`, `/api/status` and `/healthz`. A native program
+has no per-process memory figure in `ps` or `top`. Nobody signed in to anything.
+
 # History
 
 The sections below are the record, oldest first, with the dates they were written.
