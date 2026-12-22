@@ -211,6 +211,7 @@ fn label_name(label: u64) -> &'static str {
         s::STAT => "stat",
         s::CREATE => "create",
         s::OPEN => "open",
+        s::AGENT => "agent",
         s::READ => "read",
         s::WRITE => "write",
         s::READ_FRAME => "read-frame",
@@ -277,6 +278,11 @@ impl Store {
     /// 2 adds `value` and returns what it was.
     pub fn pos(&self, h: u64, op: u64, value: u64) -> R<u64> {
         Ok(self.call(ipc::Message::new(s::POS).word(h).word(op).word(value))?.word(0))
+    }
+
+    /// procd's word that the node-wide linuxd opens files for a principal (`AGENT`).
+    pub fn agent(&self, kernel_pid: u64, principal: u32) -> R<()> {
+        self.call(ipc::Message::new(s::AGENT).word(kernel_pid).word(principal as u64)).map(|_| ())
     }
 
     /// procd's word that a process it started belongs to a workload (`HOLDER`).

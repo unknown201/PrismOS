@@ -1886,6 +1886,13 @@ pub mod store {
     /// 0 read it, 1 set it to data[2], 2 add data[2] to it. Reply data[0] = the position
     /// (for 2: what it was before).
     pub const POS: u64 = 58;
+    /// From procd only: the process with kernel pid data[0] is the node-wide linuxd, a
+    /// service of the machine's that opens files for the Linux programs of the principal
+    /// data[1] with that principal's capability (`linux::OWNER`) and names itself as the
+    /// holder. A holder that principal names may be that process from now on. (Each
+    /// Linux program in a linuxd of its own, the default, needs none of this: procd
+    /// names the instance as it names any process, `HOLDER`.)
+    pub const AGENT: u64 = 59;
     pub const CHANGE_CREATED: u64 = 1;
     pub const CHANGE_REMOVED: u64 = 2;
     /// Content written or cut.

@@ -1342,6 +1342,13 @@ impl Server<'_> {
                 self.acc.named(w[0], w[1], w[2], w[3] as u32);
                 Ok(Out::default())
             }
+            s::AGENT => {
+                if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
+                    return fail(EACCES, "only procd names the node-wide linuxd");
+                }
+                self.acc.agent(w[0], w[1] as u32);
+                Ok(Out::default())
+            }
             s::HOLDER_GONE => {
                 if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
                     return fail(EACCES, "only procd says that a process is gone");
