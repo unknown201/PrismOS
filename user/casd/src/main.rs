@@ -1914,7 +1914,8 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
             let f = pool.flow.since(&flow_at);
             let kib = |blocks: u64| blocks * 4;
             let (procs, workloads, open) = acc.held();
-            dprintln!("casd: open files: {open} open, {workloads} workload(s), {procs} process(es) named; casd's memory {} KiB", memory_kib());
+            let (heap_mapped, heap_free) = prism_rt::mem::heap::big_heap();
+            dprintln!("casd: open files: {open} open, {workloads} workload(s), {procs} process(es) named; casd's memory {} KiB (heap {} KiB mapped, {} KiB of it free)", memory_kib(), heap_mapped >> 10, heap_free >> 10);
             let (watches, queued) = watch::totals();
             if watches != 0 {
                 dprintln!("casd: watches: {watches} held, {} KiB of notices queued", queued / 1024);

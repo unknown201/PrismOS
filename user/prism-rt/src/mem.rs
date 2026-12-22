@@ -512,6 +512,13 @@ pub mod heap {
         mapped: 0,
     }))));
 
+    /// The big heap: (bytes mapped, bytes of them free). Mapped memory is never given
+    /// back, so the difference is what the process uses now and `mapped` its high mark.
+    pub fn big_heap() -> (u64, u64) {
+        let st = HEAP.0.backing().0.lock();
+        (st.mapped, if st.mapped == 0 { 0 } else { st.heap.free() as u64 })
+    }
+
     /// Slabs of small blocks mapped so far, per size (16, 32, ... 4096 bytes), 64 KiB each.
     pub fn small_slabs() -> [usize; crate::small::CLASSES] {
         HEAP.0.slabs_by_class()
