@@ -122,8 +122,11 @@ fn bounds(k: &mut Check) {
 
 fn handles(k: &mut Check) {
     let store = Store(slots::ARG6);
-    let _ = store.mkdir("/var/posix-hostile");
-    let id = match store.create(&[], Some("/var/posix-hostile/file"), true) {
+    // The service's own folder: this runs as a principal of its own (the console's `run`
+    // is the machine's, which the store asks nothing).
+    let dir = "/var/posix-hostile-handles";
+    let _ = store.mkdir(dir);
+    let id = match store.create(&[], Some(&format!("{dir}/file")), true) {
         Ok(id) => id,
         Err(e) => return k.step("a file to open", false, format!("errno {}: {}", e.errno, e.msg)),
     };
@@ -178,6 +181,13 @@ fn handles(k: &mut Check) {
     if let Ok(h) = mine {
         let join = ipc::Message::new(s::JOIN).word(h).word(1).call(slots::ARG6).map(|r| r.label());
         k.step("a handle is not joined by a process that is not the caller's", join == Ok(EINVAL), format!("{join:?}"));
+        let lend = ipc::Message::new(s::LEND).word(h).word(1).call(slots::ARG6).map(|r| r.label());
+        k.step("a handle is not lent to a process that is not the caller's", lend == Ok(EINVAL), format!("{lend:?}"));
+        if let Ok(ntf) = ipc::notification_create() {
+            let watch = ipc::Message::new(s::WATCH).word(1).word(1).bytes(dir.as_bytes()).cap(ntf).call(slots::ARG6).map(|r| r.label());
+            k.step("a folder is not watched in the name of a process that is not the caller's", watch == Ok(EINVAL), format!("{watch:?}"));
+            let _ = cap::delete(ntf);
+        }
         let close = ipc::Message::new(s::CLOSE).word(h).word(1).call(slots::ARG6).map(|r| r.label());
         k.step("a handle is not closed in the name of a process that is not the caller's", close == Ok(EINVAL), format!("{close:?}"));
         let _ = store.close(h);
