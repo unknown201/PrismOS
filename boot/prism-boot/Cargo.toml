@@ -1,0 +1,17 @@
+# The first stage of a measured start (docs/proposals/2026-12-23-tpm-measured-unlock.md).
+# Its own workspace: built for x86_64-unknown-uefi by `cargo xtask build` when
+# PRISM_BOOT_STUB=1, with no dependency at all.
+[package]
+name = "prism-boot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+
+[profile.dev]
+panic = "abort"

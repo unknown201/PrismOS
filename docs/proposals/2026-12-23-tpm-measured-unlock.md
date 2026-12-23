@@ -115,9 +115,11 @@ There are three ways the measured files change.
    Nobody has to unlock.
 2. **A new boot image written from outside** (a deploy that flashes the head of the disk:
    partition table and the whole boot partition). The machine cannot foresee it and is
-   usually off. As I read `tools/xtask/src/image.rs`, the head carries a `host` file of
-   zeros, so the slot is gone after such a flash already today. **A person unlocks once.**
-   The deploy thread should confirm that reading.
+   usually off. The image carries a `host` file of zeros (`tools/xtask/src/image.rs`),
+   so the slot is gone after such a flash already today; the deploy thread confirmed on
+   2026-12-23 that both VM deploys write the whole image over the boot disk. **A person
+   unlocks once.** The deploy is not to copy the old host record across: that would
+   carry a slot forward that nothing measured.
 3. **A change of the stub or the loader** (rare: a new `bootloader` release, a fix to the
    stub). PCR 4 changes, and PCR 4 after a change cannot be computed from the file alone
    (the firmware mixes in its own events). **A person unlocks once.** It can be avoided

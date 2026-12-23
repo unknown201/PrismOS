@@ -99,6 +99,31 @@ pub fn ensure_uefi_bootloader(out: &Path) -> PathBuf {
     efi
 }
 
+/// `PRISM_BOOT_STUB=1`: the disk image starts through `boot/prism-boot`.
+pub fn boot_stub_wanted() -> bool {
+    std::env::var("PRISM_BOOT_STUB").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `boot/prism-boot` built for UEFI (a workspace of its own, no dependency).
+pub fn ensure_boot_stub(out: &Path) -> PathBuf {
+    let root = out.parent().expect("the repository").join("boot").join("prism-boot");
+    let target = out.join("boot-stub");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let status = Command::new(cargo)
+        .args(["build", "--release", "--target", "x86_64-unknown-uefi", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .stdin(Stdio::null())
+        .status()
+        .expect("run cargo for prism-boot");
+    let efi = target.join("x86_64-unknown-uefi").join("release").join("prism-boot.efi");
+    assert!(status.success() && efi.exists(), "failed to build boot/prism-boot");
+    efi
+}
+
 const WCSLEN_SRC: &str = r#"#![no_std]
 core::arch::global_asm!(
     ".globl wcslen",
@@ -123,17 +148,18 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
     k.resize(KERNEL_SLOT as usize, 0);
     fs::write(&padded, &k).expect("write padded kernel");
     let unlock = unlock_file(out_img);
-    create_fat(
-        &[
-            ("efi/boot/bootx64.efi", efi_loader),
-            ("kernel-x86_64", &padded),
-            ("unlock", &unlock),
-            ("host", &host_file(out_img)),
-            ("ramdisk", ramdisk),
-        ],
-        &fat_path,
-        ESP_MIB * 1024 * 1024,
-    );
+    let host = host_file(out_img);
+    let mut files: Vec<(&str, &Path)> = vec![("efi/boot/bootx64.efi", efi_loader), ("kernel-x86_64", &padded), ("unlock", &unlock), ("host", &host), ("ramdisk", ramdisk)];
+    // A measured start (docs/proposals/2026-12-23-tpm-measured-unlock.md), only when asked
+    // for: the stub is what the firmware starts, and the loader stands beside it. Without
+    // PRISM_BOOT_STUB=1 the boot partition is laid out as it always was.
+    let stub = boot_stub_wanted().then(|| ensure_boot_stub(out_img.parent().expect("the image's folder")));
+    if let Some(stub) = &stub {
+        files[0] = ("efi/boot/bootx64.efi", stub);
+        files.push(("efi/boot/loader.efi", efi_loader));
+        println!("xtask: PRISM_BOOT_STUB=1: efi/boot/bootx64.efi is prism-boot (it measures, then starts efi/boot/loader.efi)");
+    }
+    create_fat(&files, &fat_path, ESP_MIB * 1024 * 1024);
     let meta_start = create_gpt(&fat_path, out_img);
     let _ = fs::remove_file(&fat_path);
     // The head a deploy flashes: everything before prism-meta (MBR, GPT, ESP). Not one byte
