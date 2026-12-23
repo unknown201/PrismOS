@@ -4860,12 +4860,8 @@ The rest were read, not attacked.
 | `MSG_PEEK`, a listener's turn among forked workers | Read without taking; share a listener | Both act on a socket the caller holds on its own interface | On the node's address "holds" is not checked: H3 |
 | `FaultLast` (kernel, K10) | Name code the kernel sends a thread to when its fault cannot be handed over | The address must be in the program's own half of memory; a fault in that code ends the thread; the kernel jumps, it maps nothing | None found |
 
-Open under M3 (to be recorded in the review's file when that is in master; it is not at
-306455b): the store needs an endpoint that only fabricd delivers to, so that it knows a
-request comes from another node, takes its handle with no local holder by rule and not by
-default, and releases it when the fabric says the other side is gone. Then an unknown
-holder in a local request can be refused again. A two-node QEMU test comes first; there
-is none today (`tools/test_cluster_setup.py` boots one node).
+Open under M3: the store endpoint that only fabricd delivers to. It is recorded in
+`docs/audits/2026-12-22-security-review-4.md`, section 5c.
 
 What this means for use: until H3 is fixed, native PostgreSQL and other new services
 belong on a workload interface (`network = "dhcp"`), which is how `pg-check`, the nginx
