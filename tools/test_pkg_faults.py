@@ -147,7 +147,9 @@ def main():
 
         def incoming(sl):
             text = said(sl, 'store find incoming').split('store find incoming', 1)[-1]
-            text = ' '.join(l.strip() for l in text.splitlines() if l.strip() and 'prism>' not in l)
+            # Other services' periodic lines (blkd's, casd's: "name: ...") can land in the
+            # reply; the store's answer is the count and the node lines, none of them so.
+            text = ' '.join(l.strip() for l in text.splitlines() if l.strip() and 'prism>' not in l and not re.match(r'[a-z]+: ', l.strip()))
             assert re.search(r'\d+ node\(s\)', text), f'`store find incoming` said: {text}'
             return '' if text == '0 node(s)' else text
 
