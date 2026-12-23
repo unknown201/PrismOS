@@ -168,6 +168,77 @@ extern "C" fn quiesce_thread(ntf: u64) -> ! {
     }
 }
 
+/// How long a restart or power-off waits for the programs to be ended, and then for the
+/// store to say everything is on the disk.
+const STOP_MS: u64 = 15_000;
+const DURABLE_MS: u64 = 30_000;
+const DOWN_DONE: u64 = 1;
+const DOWN_LATE: u64 = 2;
+/// What the helper thread found: programs ended, or 1 for a store made durable.
+static DOWN_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// One step of going down, from a thread of its own so that a service that never answers
+/// cannot keep the machine from restarting or turning off (as with the shares): `step` 0
+/// asks procd to end every program, 1 asks the store to commit and the disk to flush.
+extern "C" fn down_thread(arg: u64) -> ! {
+    let (ntf, step) = ((arg >> 8) as CapSlot, arg & 0xFF);
+    if step == 0 {
+        let procd = SUP.lock().as_ref().and_then(|s| s.procd);
+        if let Some(ep) = procd
+            && let Ok(r) = ipc::Message::new(prism_abi::procd::SHUTDOWN).call(ep)
+            && r.label() == 0
+        {
+            DOWN_RESULT.store(r.word(0), core::sync::atomic::Ordering::Relaxed);
+        }
+    } else {
+        let store = SUP.lock().as_ref().and_then(|s| s.store);
+        let committed = match store {
+            Some(ep) => matches!(ipc::Message::new(store::DURABLE).call(ep), Ok(r) if r.label() == 0),
+            None => false,
+        };
+        // What the store wrote is on the disk's own stable storage too.
+        let flushed = matches!(ipc::Message::new(blk::FLUSH).call(*BLOCK.lock()), Ok(r) if r.label() == 0);
+        DOWN_RESULT.store((committed as u64) | (flushed as u64) << 1, core::sync::atomic::Ordering::Relaxed);
+    }
+    let _ = ipc::signal(ntf, DOWN_DONE);
+    let idle = ipc::notification_create().unwrap_or(0);
+    loop {
+        if idle == 0 || ipc::wait(idle).is_err() {
+            prism_rt::sys::yield_now();
+        }
+    }
+}
+
+/// Run one step of `down_thread` and wait for it at most `ms`: its result, or None.
+fn down_step(step: u64, ms: u64) -> Option<u64> {
+    DOWN_RESULT.store(0, core::sync::atomic::Ordering::Relaxed);
+    let ntf = ipc::notification_create().ok()?;
+    thread::spawn(down_thread, (ntf as u64) << 8 | step).ok()?;
+    let _ = ipc::timer_set(ntf, ms, DOWN_LATE);
+    match ipc::wait(ntf) {
+        Ok(bits) if bits & DOWN_DONE != 0 => Some(DOWN_RESULT.load(core::sync::atomic::Ordering::Relaxed)),
+        _ => None,
+    }
+}
+
+/// Before the machine restarts or turns off, in this order: the programs are ended (so
+/// nothing writes any more and their files are closed), the shares hand their pools back,
+/// the store commits and the disk flushes. Each step has its time and the machine goes
+/// down whatever a step did: a restart that waits for ever is worse than one that does
+/// what a power cut does, which the store is built to take.
+fn wind_down() {
+    match down_step(0, STOP_MS) {
+        Some(n) => dprintln!("init: {n} program(s) ended"),
+        None => dprintln!("init: procd did not end the programs in {} s: going on", STOP_MS / 1000),
+    }
+    quiesce_shares();
+    match down_step(1, DURABLE_MS) {
+        Some(3) => dprintln!("init: the store is committed and the disk flushed"),
+        Some(r) => dprintln!("init: the store {} and the disk {}: going on", if r & 1 != 0 { "is committed" } else { "did not commit" }, if r & 2 != 0 { "is flushed" } else { "did not flush" }),
+        None => dprintln!("init: the store did not commit in {} s: going on", DURABLE_MS / 1000),
+    }
+}
+
 /// A moment for the last lines said to leave by the serial port.
 fn last_words() {
     let until = prism_rt::sys::uptime_ms() + 300;
@@ -179,7 +250,7 @@ fn last_words() {
 /// Turn the machine off (returns only where it cannot be), once the last lines said have
 /// had a moment to leave by the serial port.
 fn power_off() {
-    quiesce_shares();
+    wind_down();
     last_words();
     let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::POWER as u64, 1);
 }
@@ -1216,7 +1287,7 @@ fn serve(ep: CapSlot) -> ! {
             }
             svc::REBOOT => {
                 dprintln!("init: rebooting");
-                quiesce_shares();
+                wind_down();
                 last_words();
                 // 0: a restart (1 would turn it off, 2 only read the power button; the word
                 // was left unset, so whatever was in the register chose: review 3, L1).

@@ -2375,6 +2375,11 @@ pub mod procd {
     /// had, the interfaces of the processes it runs (net::VIF_RESTORE). Reply label 0:
     /// data[0] = interfaces restored, data[1] = refused.
     pub const NET_RESTARTED: u64 = 19;
+    /// From init, before the machine restarts or turns off: every program procd started
+    /// here is ended, and none is started until the machine is up again. What is to run
+    /// is not changed: the workloads start again at the next start (or, in a cluster, on
+    /// another node now). Machine-only. Reply label 0: data[0] = programs ended.
+    pub const SHUTDOWN: u64 = 20;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;

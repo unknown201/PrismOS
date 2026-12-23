@@ -461,6 +461,10 @@ fn backoff_ms(restarts: u64) -> u64 {
 
 /// One pass of the leader: start what should run, stop what should not.
 pub fn reconcile() {
+    // A node that is going down starts nothing and decides nothing more.
+    if crate::SHUTTING_DOWN.load(core::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let (me, leads) = leadership();
     if !leads {
         return;
