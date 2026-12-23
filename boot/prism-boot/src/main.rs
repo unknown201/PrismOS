@@ -35,6 +35,7 @@ struct Guid(u32, u16, u16, [u8; 8]);
 const LOADED_IMAGE: Guid = Guid(0x5B1B31A1, 0x9562, 0x11d2, [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B]);
 const FILE_SYSTEM: Guid = Guid(0x964E5B22, 0x6459, 0x11D2, [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B]);
 const FILE_INFO: Guid = Guid(0x09576e92, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+const DEVICE_PATH: Guid = Guid(0x09576e91, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 const TCG2: Guid = Guid(0x607f766c, 0x7455, 0x42be, [0x93, 0x0b, 0xe4, 0xd7, 0x6d, 0xb2, 0x72, 0x0f]);
 
 /// The PCR for what a boot loader starts (TCG PC Client Platform Firmware Profile: 8 and
@@ -150,6 +151,39 @@ fn serial(b: u8) {
     }
 }
 
+/// The device path of `name` on `device`: the device's own path, a file node, the end.
+/// LoadImage is given it with the loader's bytes: firmware (edk2 of 2026) refuses a
+/// program from memory that says nothing of where it came from (EFI_INVALID_PARAMETER).
+fn file_path(fw: &Firmware, device: Handle, name: &[u16]) -> Option<*mut c_void> {
+    let base = fw.protocol(device, &DEVICE_PATH)?;
+    // SAFETY: a device path is nodes of (type, subtype, 16-bit length) up to the end node
+    // (0x7F, 0xFF); the firmware's is well formed, and the walk stops at a node too short.
+    unsafe {
+        let mut at = 0usize;
+        loop {
+            let (kind, sub) = (*base.add(at), *base.add(at + 1));
+            let len = u16::from_le_bytes([*base.add(at + 2), *base.add(at + 3)]) as usize;
+            if kind == 0x7F && sub == 0xFF {
+                break;
+            }
+            if len < 4 || at > 4096 {
+                return None;
+            }
+            at += len;
+        }
+        let node = 4 + 2 * name.len();
+        let out = fw.alloc(at + node + 4)?;
+        core::ptr::copy_nonoverlapping(base, out, at);
+        // A media device path's file path node (type 4, subtype 4): the name, with its end.
+        *out.add(at) = 4;
+        *out.add(at + 1) = 4;
+        core::ptr::copy_nonoverlapping((node as u16).to_le_bytes().as_ptr(), out.add(at + 2), 2);
+        core::ptr::copy_nonoverlapping(name.as_ptr() as *const u8, out.add(at + 4), 2 * name.len());
+        core::ptr::copy_nonoverlapping([0x7Fu8, 0xFF, 4, 0].as_ptr(), out.add(at + node), 4);
+        Some(out as *mut c_void)
+    }
+}
+
 /// A file of the volume `root`, whole, in a buffer of the firmware's pool.
 fn read(fw: &Firmware, root: *mut u8, name: &[u16]) -> Option<(*mut u8, usize)> {
     // SAFETY: `root` is a file protocol (13.5): Open at 8, Close at 16, Read at 32,
@@ -257,10 +291,21 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *const u8) -> Status {
 
     // The loader, from the bytes that were measured; it finds its files on the volume
     // this program came from.
+    let path = file_path(&fw, device, w!("\\loader.efi")).unwrap_or(null_mut());
     let mut child: Handle = null_mut();
     // SAFETY: entry 22 is LoadImage(boot policy, parent, device path, source, size, image).
-    let s = unsafe { fw.service::<extern "efiapi" fn(u8, Handle, *mut c_void, *mut u8, usize, *mut Handle) -> Status>(22)(0, image, null_mut(), loader, loader_len, &mut child) };
+    let s = unsafe { fw.service::<extern "efiapi" fn(u8, Handle, *mut c_void, *mut u8, usize, *mut Handle) -> Status>(22)(0, image, path, loader, loader_len, &mut child) };
     if s != 0 || child.is_null() {
+        // The firmware's reason (the low byte of its status, the high bit apart).
+        let digits = b"0123456789abcdef";
+        let mut text = *b"prism-boot: LoadImage status 0x__ (high bit _), loader bytes 0x________";
+        text[31] = digits[(s >> 4 & 0xF) as usize];
+        text[32] = digits[(s & 0xF) as usize];
+        text[44] = digits[(s >> 63 & 1) as usize];
+        for i in 0..8 {
+            text[63 + i] = digits[(loader_len >> (28 - 4 * i) & 0xF) as usize];
+        }
+        fw.say(core::str::from_utf8(&text).unwrap_or("prism-boot: LoadImage failed"));
         return fail(&fw, "the firmware did not take loader.efi as a program");
     }
     let Some(theirs) = fw.protocol(child, &LOADED_IMAGE) else { return fail(&fw, "no loaded-image protocol for the loader") };

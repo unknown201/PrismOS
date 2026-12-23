@@ -27,7 +27,7 @@
 #   6. The restart: unlocks by itself from the slot sealed ahead, seals afresh, counter on.
 #   7. Once more: unlocks from the one slot that is left.
 #   8. The old boot partition put back: no unlock; the "older than the newest" line.
-ip link set eth0 up; udhcpc -i eth0 -q -n >/dev/null 2>&1; echo nameserver 10.0.2.3 > /etc/resolv.conf
+ip link set lo up; ip link set eth0 up; udhcpc -i eth0 -q -n >/dev/null 2>&1; echo nameserver 10.0.2.3 > /etc/resolv.conf
 echo https://dl-cdn.alpinelinux.org/alpine/v3.24/community >> /etc/apk/repositories; apk update >/dev/null 2>&1; apk add swtpm qemu-system-x86_64 qemu-img ovmf busybox-extras 2>&1 | tail -1
 qemu-img create -q -f qcow2 -F raw -b /dev/vdb /root/prism.qcow2 && cp /usr/share/OVMF/OVMF_VARS.fd /root/vars.fd && printf '%s' '@KEY@' > /root/pool.key && echo prepared
 mkdir -p /root/repo && tar -xf /dev/vdc -C /root/repo && ls -l /root/repo && httpd -p 127.0.0.1:8000 -h /root/repo && echo repository-up
