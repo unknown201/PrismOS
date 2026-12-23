@@ -1544,7 +1544,9 @@ impl Pool {
             return Ok(());
         }
         let d = self.dirty_for(node)?;
-        let end = off + data.len() as u64;
+        // (Review 4, M7: the sum wrapped for an offset near 2^64: an abort in a build
+        // that checks, an extent past the end in one that does not.)
+        let end = off.checked_add(data.len() as u64).ok_or(Error::Limit("a write past the largest file"))?;
         // Merge with every extent this one overlaps or touches.
         let mut start = off;
         let mut bytes = data.to_vec();
@@ -1621,7 +1623,7 @@ impl Pool {
         if off >= d.size {
             return Ok(Vec::new());
         }
-        let end = d.size.min(off + len as u64);
+        let end = d.size.min(off.saturating_add(len as u64));
         let (base, base_len) = (d.base, d.base_len);
         let mut out = Vec::with_capacity((end - off) as usize);
         if off < base_len {
@@ -2088,6 +2090,12 @@ impl Pool {
         self.handles.insert(h, Open { node: id, flags, wrote: false });
         *self.open_count.entry(id).or_insert(0) += 1;
         Ok(Handle(h))
+    }
+
+    /// Does a write through this handle go to the end of its file, whatever offset it
+    /// names (opened to append)?
+    pub fn appends(&self, h: Handle) -> bool {
+        self.handles.get(&h.0).is_some_and(|o| o.flags.append)
     }
 
     fn handle(&self, h: Handle) -> Result<&Open> {

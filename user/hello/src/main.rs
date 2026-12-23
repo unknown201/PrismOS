@@ -589,8 +589,52 @@ fn ro_frames() -> Result<alloc::string::String, alloc::string::String> {
     if s.read_frame(h, 0, 16, frame, 0).map_err(|e| alloc::format!("the store after the wrapping place: {}", e.msg))? != 16 {
         return Err(alloc::string::String::from("the store read short after the wrapping place"));
     }
+    // Review 4, M7: a write whose offset and length sum past 2^64 is refused (the pool
+    // added them unchecked: the store stopped in a build that checks), and the store
+    // writes and reads on.
+    match s.write(h, u64::MAX - 15, &[0u8; 32]) {
+        Ok(_) => return Err(alloc::string::String::from("the store took a write that ends past 2^64")),
+        Err(e) => out.push_str(&alloc::format!("store: a write past 2^64 refused ({}); ", e.msg)),
+    }
+    match s.write(h, 1 << 63, b"x") {
+        Ok(_) => return Err(alloc::string::String::from("the store took a write at 2^63")),
+        Err(e) if e.errno == 27 => {}
+        Err(e) => return Err(alloc::format!("a write at 2^63: {} ({}), want EFBIG", e.msg, e.errno)),
+    }
+    s.write(h, 16, b"!").map_err(|e| alloc::format!("the store after the write past 2^64: {}", e.msg))?;
+    if s.read_frame(h, 0, 17, frame, 0).map_err(|e| alloc::format!("the store after the write past 2^64: {}", e.msg))? != 17 {
+        return Err(alloc::string::String::from("the store read short after the write past 2^64"));
+    }
     let _ = s.close(h);
     let _ = s.delete(id);
+    // Review 4, M6: a handle opened to append writes at the end whatever offset the
+    // request names, and the quota is asked about the end too. (It was asked about the
+    // named offset: "at 0" of no more than the file held grew it past any quota.) Two
+    // MiB, offered at 0 each time: all of it under the default quota, and no more than
+    // the quota when the harness has set this account's to 1 MiB.
+    let log = s.create(&["ro-frames"], None, false).map_err(|e| alloc::format!("create: {}", e.msg))?;
+    let (lh, _) = s.open(log, store::OPEN_WRITE | store::OPEN_APPEND).map_err(|e| alloc::format!("open to append: {}", e.msg))?;
+    let piece = [0x61u8; store::MAX_BYTES];
+    let mut taken = 0u64;
+    let mut stopped = None;
+    while taken < 2 << 20 {
+        match s.write_small(lh, 0, &piece) {
+            Ok(_) => taken += piece.len() as u64,
+            Err(e) => {
+                stopped = Some(e);
+                break;
+            }
+        }
+    }
+    let size = s.stat(log).map(|n| n.size).unwrap_or(0);
+    let _ = s.close(lh);
+    let _ = s.delete(log);
+    match stopped {
+        _ if size != taken => return Err(alloc::format!("an appending handle took {taken} bytes and its file holds {size}")),
+        Some(e) if e.errno == 122 && taken <= 1 << 20 => out.push_str(&alloc::format!("store: an append stopped at its quota after {} KiB; ", taken >> 10)),
+        Some(e) => return Err(alloc::format!("an append of {taken} bytes: {} ({})", e.msg, e.errno)),
+        None => out.push_str("store: 2 MiB appended, no quota in the way; "),
+    }
     // procd.
     match ipc::Message::new(link::PIPE_SHARE).word(link::END_READ | link::END_WRITE).cap(view()?).call(slots::LINK) {
         Ok(r) if r.label() != 0 => out.push_str("procd: a read-only pipe frame refused; "),
