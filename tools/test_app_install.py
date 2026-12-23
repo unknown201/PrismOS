@@ -109,6 +109,9 @@ def boot(disk):
     # Rules that are logged only until named (opt/prism/strict; review 4, M9 and M10).
     if os.environ.get('PRISM_STRICT'):
         args += ['-fw_cfg', f"name=opt/prism/strict,string={os.environ['PRISM_STRICT'].replace(',', ',,')}"]
+    # init says what a measured start's first stage hashes (tools/test_boot_measure.py).
+    if os.environ.get('PRISM_BOOT_FILES'):
+        args += ['-fw_cfg', 'name=opt/prism/boot-files,string=1']
     p = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     end = time.monotonic() + 30

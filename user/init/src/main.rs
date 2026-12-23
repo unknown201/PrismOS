@@ -432,6 +432,9 @@ fn main(_arg: u64) {
     if fw_cfg_file("opt/prism/tpm-unseal-again").as_deref().map(|t| t.trim_ascii()) == Some(b"1") {
         tpm::unseal_again();
     }
+    if fw_cfg_file("opt/prism/boot-files").as_deref().map(|t| t.trim_ascii()) == Some(b"1") {
+        tpm::say_boot_files();
+    }
     {
         let mut g = SUP.lock();
         let s = g.as_mut().unwrap();

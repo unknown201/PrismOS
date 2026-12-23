@@ -168,6 +168,16 @@ fn boot_files() -> Option<[[u8; 32]; 4]> {
     Some([loader, kernel, ramdisk, settings])
 }
 
+/// For tests (the hypervisor's `opt/prism/boot-files` = 1, so never on a machine): say
+/// what the first stage of a measured start would have hashed on this boot partition,
+/// and the PCR 9 that gives. A test compares it with its own hashes of the image's files.
+pub fn say_boot_files() {
+    match boot_files() {
+        Some(files) => dprintln!("init: test: boot files: loader {} kernel {} ramdisk {} settings {} pcr9 {}", hex(&files[0..1]), hex(&files[1..2]), hex(&files[2..3]), hex(&files[3..4]), hex(&[prism_tpm::measured(&files)])),
+        None => dprintln!("init: test: boot files: this is not the image of a measured start (no loader.efi beside the kernel)"),
+    }
+}
+
 /// Was this start measured? Only this counts: PCR 9, as the TPM reports it, is what the
 /// first stage leaves for the files on the boot partition. A PCR 9 nothing extended, a
 /// missing `loader.efi`, or files that give another value: not measured. Asked before
