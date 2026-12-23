@@ -80,5 +80,12 @@ fn main() {
     for _ in 0..12 {
         assert_eq!(prism_tpm::unseal(&mut t, &again).expect("unseal repeatedly"), secret);
     }
+    // What init does after its one unseal of a start (security review 4, M5): closed
+    // until a reset, for every seal over those PCRs.
+    prism_tpm::close(&mut t, again.pcrs).expect("close");
+    match prism_tpm::unseal(&mut t, &again) {
+        Err(Error::Tpm(code)) => println!("tpm: closed: the secret is refused until a reset (response code {code:#x})"),
+        other => panic!("after close the secret was not refused: {other:?}"),
+    }
     println!("tpm: OK");
 }

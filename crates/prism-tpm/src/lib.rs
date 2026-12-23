@@ -330,6 +330,22 @@ pub fn extend(t: &mut dyn Transport, index: u32, digest: &[u8; 32]) -> Result<()
     c.run(t).map(|_| ())
 }
 
+/// What [`close`] extends a PCR with: nothing measured, a fixed word.
+pub const CLOSED: [u8; 32] = *b"PrismOS: unsealed, closed (M5 A)";
+
+/// Close what was sealed to `pcrs` until the machine is reset: extend the lowest of those
+/// PCRs, so that the policy of every such seal fails from here on (security review 4, M5:
+/// the secret is unsealed once a start, by init; what runs later, a driver that reaches
+/// the TPM's registers and reads the slot from the boot partition, gets a policy
+/// failure). A reset puts the PCRs back to what the firmware measures. To be called
+/// after the unseal, and after a seal (which is made over the values before this).
+pub fn close(t: &mut dyn Transport, pcrs: u32) -> Result<()> {
+    if pcrs == 0 {
+        return Ok(());
+    }
+    extend(t, pcrs.trailing_zeros(), &CLOSED)
+}
+
 impl Sealed {
     /// As text for the unlock record: `<pcrs hex> <public hex> <private hex>`.
     pub fn to_text(&self) -> String {
@@ -361,6 +377,29 @@ mod tests {
         assert_eq!(Sealed::from_text(&s.to_text()), Some(s));
         assert_eq!(Sealed::from_text("81 0102"), None);
         assert_eq!(Sealed::from_text("zz 01 02"), None);
+    }
+
+    /// `close` extends the lowest PCR of the set, once, with the fixed word (M5).
+    #[test]
+    fn close_extends_the_lowest_pcr_of_the_seal() {
+        struct Kept(Vec<Vec<u8>>);
+        impl Transport for Kept {
+            fn transact(&mut self, command: &[u8]) -> core::result::Result<Vec<u8>, String> {
+                self.0.push(command.to_vec());
+                // An answer with a session area: tag, size, code 0, parameter size 0, an empty acknowledgement.
+                Ok(alloc::vec![0x80, 2, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            }
+        }
+        let mut t = Kept(Vec::new());
+        assert_eq!(close(&mut t, 1 << 4 | 1 << 7), Ok(()));
+        assert_eq!(t.0.len(), 1);
+        let c = &t.0[0];
+        assert_eq!(&c[6..10], &CC_PCR_EXTEND.to_be_bytes(), "PCR_Extend");
+        assert_eq!(&c[10..14], &4u32.to_be_bytes(), "the lowest PCR of the set");
+        assert_eq!(&c[c.len() - 32..], &CLOSED);
+        // Nothing sealed to no PCR: nothing to close, nothing sent.
+        assert_eq!(close(&mut t, 0), Ok(()));
+        assert_eq!(t.0.len(), 1);
     }
 
     #[test]
