@@ -196,12 +196,16 @@ fn request_other(text: &str) -> Result<String, String> {
                 lines.push((String::from(name), value.clone()));
             }
             write(lines)?;
+            // (`unlock`: the store remembers `person`, review 4 M5. Said here: `tpm`, or
+            // the line removed at this console, is the owner's word; a line that is gone
+            // at the next start is not.)
+            let more = if name == "unlock" { crate::remember_unlock(value == "person") } else { "" };
             Ok(if value.is_empty() {
-                alloc::format!("{name}: removed from the host record; in effect at the next start")
+                alloc::format!("{name}: removed from the host record; in effect at the next start{more}")
             } else if host::weakens(name, &value) {
                 alloc::format!("{name} = {value}: in the host record, but it turns a security default off and is ignored there (only the hypervisor's opt/prism/{name} is taken for that)")
             } else {
-                alloc::format!("{name} = {value}: in the host record; in effect at the next start")
+                alloc::format!("{name} = {value}: in the host record; in effect at the next start{more}")
             })
         }
         // Share passwords (credentials.rs): kept encrypted under the cluster secret.

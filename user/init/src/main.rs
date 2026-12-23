@@ -401,10 +401,19 @@ fn main(_arg: u64) {
     };
     // A secret that came from a person (the setup or unlock page) is given to the TPM to
     // keep, so that the next start needs nobody; `unlock = person` keeps no slot.
+    // Whether a person unlocks is remembered inside the store too (review 4, M5): the
+    // host record is a plain file, and a deleted line there made the machine seal the
+    // secret to its TPM at the next unlock.
+    let by_person = unlock_by_person(fs_ep, by_person, from_tpm.is_some());
     if by_person {
         tpm::forget();
     } else if !from_host && !key.is_empty() && from_tpm.as_ref() != Some(&key) {
         tpm::keep(&key);
+    }
+    // The secret was unsealed, or sealed, for the one time of this start.
+    tpm::close();
+    if fw_cfg_file("opt/prism/tpm-unseal-again").as_deref().map(|t| t.trim_ascii()) == Some(b"1") {
+        tpm::unseal_again();
     }
     {
         let mut g = SUP.lock();
@@ -870,6 +879,63 @@ fn send_share_credentials(share_ep: CapSlot) {
             Ok(r) if r.label() == 0 => dprintln!("init: share credentials from {source} ({lines} entries)"),
             _ => dprintln!("init: sharefsd refused the share credentials"),
         }
+    }
+}
+
+/// The tag of the machine's own node that says "a person unlocks this machine" (review 4,
+/// M5). Inside the encrypted store: it is read only once the store is open, and nobody
+/// with the boot partition alone can remove it.
+const UNLOCK_PERSON: &str = "unlock-person";
+
+/// The machine's nodes with that tag (a person's node of that name says nothing).
+fn unlock_person_nodes(s: &prism_store::Store) -> Option<Vec<u64>> {
+    Some(s.find(UNLOCK_PERSON).ok()?.into_iter().filter(|&id| s.stat(id).is_ok_and(|st| st.owner_name == "system")).collect())
+}
+
+/// Does a person unlock this machine? What the host record says (`record`), and what the
+/// store remembers: `unlock = person` once set stays, whatever became of the record's
+/// line, until `svc host set unlock tpm` at the console of the unlocked machine. With the
+/// store closed there is only the record.
+fn unlock_by_person(fs_ep: CapSlot, record: bool, tpm_gave: bool) -> bool {
+    let s = prism_store::Store(fs_ep);
+    let Some(kept) = unlock_person_nodes(&s) else { return record };
+    if record {
+        if kept.is_empty() && s.create(&[UNLOCK_PERSON], None, false).is_ok() {
+            dprintln!("init: unlock = person is remembered in the store");
+        }
+        return true;
+    }
+    if kept.is_empty() {
+        return false;
+    }
+    dprintln!("init: this machine was set to be unlocked by a person, and the host record no longer says so: it still is (the line is put back; `svc host set unlock tpm` changes it)");
+    if tpm_gave {
+        dprintln!("init: WARNING: and the TPM unlocked it at this start, from a slot that had been removed: somebody put an older host record back. The slot is removed again");
+    }
+    if let Err(e) = host::set_internal("unlock", Some("person")) {
+        dprintln!("init: the line could not be put back ({e})");
+    }
+    true
+}
+
+/// `svc host set unlock <value>` on the running machine: the store's memory of it follows
+/// (see [`unlock_by_person`]). What it did, for the console.
+pub fn remember_unlock(person: bool) -> &'static str {
+    let Some(ep) = SUP.lock().as_ref().and_then(|s| s.store) else { return "" };
+    let s = prism_store::Store(ep);
+    let Some(kept) = unlock_person_nodes(&s) else { return "" };
+    match (person, kept.is_empty()) {
+        (true, true) => match s.create(&[UNLOCK_PERSON], None, false) {
+            Ok(_) => "; remembered in the store: removing this line later does not undo it",
+            Err(_) => "; the store did not take the note of it",
+        },
+        (false, false) => {
+            for id in kept {
+                let _ = s.delete(id);
+            }
+            "; the store no longer says that a person unlocks"
+        }
+        _ => "",
     }
 }
 

@@ -181,6 +181,45 @@ pub fn keep(secret: &[u8]) {
     }
 }
 
+/// Close the unseal for this start (review 4, M5): after the one unseal, or after the
+/// seal, a PCR of the slot's policy is extended, and nothing that runs later gets the
+/// secret from the TPM with the slot's text, until the machine is reset. Once a start;
+/// a machine with no slot has nothing to close.
+pub fn close() {
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let Some(sealed) = crate::host::internal(SLOT).and_then(|t| Sealed::from_text(&t)) else { return };
+    if DONE.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(mut tpm) = Crb::open() else { return };
+    match prism_tpm::close(&mut tpm, sealed.pcrs | PCRS) {
+        Ok(()) => dprintln!("init: the TPM gives the store's secret to nobody else until the next start (PCR {} extended)", (sealed.pcrs | PCRS).trailing_zeros()),
+        Err(e) => dprintln!("init: the TPM's unseal could not be closed for this start ({e:?}): a driver that reaches the TPM could unseal the slot again"),
+    }
+}
+
+/// For tests (the hypervisor's `opt/prism/tpm-unseal-again` = 1, so never on a machine):
+/// after `close`, ask the TPM for the slot's secret once more and say what it answered.
+/// What must come back is a policy failure: the slot's policy names a PCR that no longer
+/// has the value it was sealed to.
+pub fn unseal_again() {
+    let Some(sealed) = crate::host::internal(SLOT).and_then(|t| Sealed::from_text(&t)) else {
+        dprintln!("init: test: no TPM slot to unseal a second time");
+        return;
+    };
+    let Some(mut tpm) = Crb::open() else {
+        dprintln!("init: test: no TPM to unseal a second time");
+        return;
+    };
+    match prism_tpm::unseal(&mut tpm, &sealed) {
+        Ok(_) => dprintln!("init: test: A SECOND UNSEAL IN THIS START GAVE THE SECRET: the unseal is not closed"),
+        Err(prism_tpm::Error::Tpm(code)) if code & 0xFF == prism_tpm::RC_POLICY_FAIL & 0xFF || code == prism_tpm::RC_VALUE_PCR => {
+            dprintln!("init: test: a second unseal in this start is refused by the TPM: policy failure (TPM code {code:#x})")
+        }
+        Err(e) => dprintln!("init: test: a second unseal in this start failed otherwise ({e:?})"),
+    }
+}
+
 /// Forget the slot (`unlock = person`).
 pub fn forget() {
     if crate::host::internal(SLOT).is_some() {
