@@ -44,7 +44,12 @@ pub const RC_VALUE_PCR: u32 = 0x1C4;
 
 const ST_NO_SESSIONS: u16 = 0x8001;
 const ST_SESSIONS: u16 = 0x8002;
+const CC_NV_DEFINE_SPACE: u32 = 0x12A;
 const CC_CREATE_PRIMARY: u32 = 0x131;
+const CC_NV_INCREMENT: u32 = 0x134;
+const CC_POLICY_NV: u32 = 0x149;
+const CC_NV_READ: u32 = 0x14E;
+const CC_PCR_READ: u32 = 0x17E;
 const CC_STARTUP: u32 = 0x144;
 const CC_CREATE: u32 = 0x153;
 const CC_LOAD: u32 = 0x157;
@@ -78,6 +83,42 @@ pub struct Sealed {
     pub pcrs: u32,
     pub public: Vec<u8>,
     pub private: Vec<u8>,
+    /// The policy also says that the TPM's counter ([`COUNTER`]) reads this: a slot
+    /// older than the newest one the TPM was given is refused (a boot partition put
+    /// back from a copy). None: a slot from before there was a counter, or of a TPM
+    /// that let none be made.
+    pub counter: Option<u64>,
+}
+
+/// The PCR a measured start extends with what it starts (`boot/prism-boot`).
+pub const PCR_BOOT: u32 = 9;
+/// What the first stage measures in place of the loader's settings file when there is none.
+pub const NO_SETTINGS: &[u8] = b"PrismOS: no boot.json";
+/// The counter every slot is tied to: an NV index of the owner's range.
+pub const COUNTER: u32 = 0x0180_5052;
+/// NV_Read of an index nothing was written to yet (a counter never incremented).
+pub const RC_NV_UNINITIALIZED: u32 = 0x14A;
+
+pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().into()
+}
+
+/// PCR 9 after a measured start: from zero, extended with the SHA-256 of each thing the
+/// first stage measured, in its order (loader, kernel, ramdisk, settings). What init
+/// computes from the files on the boot partition, and compares with what the TPM reports.
+pub fn measured(digests: &[[u8; 32]]) -> [u8; 32] {
+    digests.iter().fold([0u8; 32], |pcr, d| sha256(&[&pcr, d]))
+}
+
+/// The digest a PCR policy names: SHA-256 over the selected PCRs' values, lowest first.
+pub fn pcr_digest(values: &[[u8; 32]]) -> [u8; 32] {
+    let parts: Vec<&[u8]> = values.iter().map(|v| &v[..]).collect();
+    sha256(&parts)
 }
 
 struct Command(Vec<u8>);
@@ -232,21 +273,123 @@ fn start_session(t: &mut dyn Transport, kind: u8) -> Result<u32> {
     c.run(t)?.u32()
 }
 
-/// Add "these PCRs have the values they have now" to a session's policy.
-fn policy_pcr(t: &mut dyn Transport, session: u32, pcrs: u32) -> Result<()> {
+/// Add "these PCRs have the values they have now" to a session's policy; or, with
+/// `values` (their digest, [`pcr_digest`]), "the values with this digest": checked in a
+/// policy session, taken as said in a trial one (how a policy for the next start's
+/// measurements is computed before they exist).
+fn policy_pcr(t: &mut dyn Transport, session: u32, pcrs: u32, values: Option<&[u8; 32]>) -> Result<()> {
     let mut c = Command::new(ST_NO_SESSIONS, CC_POLICY_PCR);
     c.u32(session);
-    c.u16(0);
+    match values {
+        Some(d) => c.sized(d),
+        None => c.u16(0),
+    }
     c.selection(pcrs);
     c.run(t).map(|_| ())
+}
+
+/// Add "the counter reads `value`" to a session's policy (compared in a policy session,
+/// taken as said in a trial one).
+fn policy_counter(t: &mut dyn Transport, session: u32, value: u64) -> Result<()> {
+    let mut c = Command::new(ST_SESSIONS, CC_POLICY_NV);
+    c.u32(COUNTER);
+    c.u32(COUNTER);
+    c.u32(session);
+    c.password();
+    c.sized(&value.to_be_bytes());
+    c.u16(0);
+    // TPM_EO_EQ.
+    c.u16(0);
+    c.run(t).map(|_| ())
+}
+
+/// The values of PCRs `pcrs` (SHA-256 bank), lowest first. At most eight a call.
+pub fn pcr_read(t: &mut dyn Transport, pcrs: u32) -> Result<Vec<[u8; 32]>> {
+    let mut c = Command::new(ST_NO_SESSIONS, CC_PCR_READ);
+    c.selection(pcrs);
+    let mut a = c.run(t)?;
+    let _update_counter = a.u32()?;
+    // The selection as the TPM took it: one bank, the same bits.
+    if a.u32()? != 1 || a.u16()? != ALG_SHA256 {
+        return Err(Error::Malformed);
+    }
+    let n = a.take(1)?[0] as usize;
+    let mut bits = [0u8; 4];
+    bits[..n.min(4)].copy_from_slice(&a.take(n)?[..n.min(4)]);
+    if u32::from_le_bytes(bits) != pcrs {
+        return Err(Error::Malformed);
+    }
+    let count = a.u32()? as usize;
+    if count != pcrs.count_ones() as usize {
+        return Err(Error::Malformed);
+    }
+    (0..count).map(|_| a.sized()?.try_into().map_err(|_| Error::Malformed)).collect()
+}
+
+/// What the counter reads; None when there is none on this TPM (never made, or made and
+/// never counted).
+pub fn counter_read(t: &mut dyn Transport) -> Result<Option<u64>> {
+    let mut c = Command::new(ST_SESSIONS, CC_NV_READ);
+    c.u32(COUNTER);
+    c.u32(COUNTER);
+    c.password();
+    c.u16(8);
+    c.u16(0);
+    match c.run(t) {
+        Ok(mut a) => {
+            let _parameters = a.u32()?;
+            let v = a.sized()?;
+            Ok(Some(u64::from_be_bytes(v.try_into().map_err(|_| Error::Malformed)?)))
+        }
+        // No such index (a handle error on the first handle), or one never written.
+        Err(Error::Tpm(code)) if code & 0xFF == 0x8B || code == RC_NV_UNINITIALIZED => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Move the counter on by one; what it reads then. Made first if the TPM has none (which
+/// needs the owner's authorization to be empty: an `Error::Tpm` otherwise). A counter
+/// only counts up, and a new one starts above every value a counter of this TPM ever had.
+pub fn counter_increment(t: &mut dyn Transport) -> Result<u64> {
+    let increment = |t: &mut dyn Transport| {
+        let mut c = Command::new(ST_SESSIONS, CC_NV_INCREMENT);
+        c.u32(COUNTER);
+        c.u32(COUNTER);
+        c.password();
+        c.run(t).map(|_| ())
+    };
+    if let Err(first) = increment(t) {
+        let mut c = Command::new(ST_SESSIONS, CC_NV_DEFINE_SPACE);
+        c.u32(RH_OWNER);
+        c.password();
+        // No authorization value: reading and counting are open, a counter gives nothing away.
+        c.u16(0);
+        let mut public = Command(Vec::new());
+        public.u32(COUNTER);
+        public.u16(ALG_SHA256);
+        // AUTHWRITE, a counter (type 1 in bits 4..7), AUTHREAD, NO_DA.
+        public.u32(1 << 2 | 1 << 4 | 1 << 18 | 1 << 25);
+        public.u16(0);
+        public.u16(8);
+        c.sized(&public.0);
+        c.run(t).map_err(|_| first)?;
+        increment(t)?;
+    }
+    counter_read(t)?.ok_or(Error::Malformed)
 }
 
 /// Seal `secret` (at most 128 bytes) to this TPM while PCRs `pcrs` (a bit per PCR of the
 /// SHA-256 bank) have the values they have now.
 pub fn seal(t: &mut dyn Transport, secret: &[u8], pcrs: u32) -> Result<Sealed> {
-    // The policy's digest, from a trial session over the current values.
+    seal_to(t, secret, pcrs, None, None)
+}
+
+/// [`seal`], to the PCR values with digest `values` instead of the current ones (the next
+/// start's, [`pcr_digest`]), and, with `counter`, only while the TPM's counter reads that.
+pub fn seal_to(t: &mut dyn Transport, secret: &[u8], pcrs: u32, values: Option<&[u8; 32]>, counter: Option<u64>) -> Result<Sealed> {
+    // The policy's digest, from a trial session (over the current values, or those said).
     let trial = start_session(t, SE_TRIAL)?;
-    let digest = policy_pcr(t, trial, pcrs).and_then(|_| {
+    let digest = policy_pcr(t, trial, pcrs, values).and_then(|_| counter.map_or(Ok(()), |n| policy_counter(t, trial, n))).and_then(|_| {
         let mut c = Command::new(ST_NO_SESSIONS, CC_POLICY_GET_DIGEST);
         c.u32(trial);
         c.run(t)?.sized()
@@ -278,7 +421,7 @@ pub fn seal(t: &mut dyn Transport, secret: &[u8], pcrs: u32) -> Result<Sealed> {
         let _parameters = a.u32()?;
         let private = a.sized()?;
         let public = a.sized()?;
-        Ok(Sealed { pcrs, public, private })
+        Ok(Sealed { pcrs, public, private, counter })
     })();
     flush(t, parent);
     made
@@ -300,7 +443,7 @@ pub fn unseal(t: &mut dyn Transport, sealed: &Sealed) -> Result<Vec<u8>> {
     let object = loaded?;
     let secret = (|| {
         let session = start_session(t, SE_POLICY)?;
-        let got = policy_pcr(t, session, sealed.pcrs).and_then(|_| {
+        let got = policy_pcr(t, session, sealed.pcrs, None).and_then(|_| sealed.counter.map_or(Ok(()), |n| policy_counter(t, session, n))).and_then(|_| {
             let mut c = Command::new(ST_SESSIONS, CC_UNSEAL);
             c.u32(object);
             c.session(session);
@@ -347,10 +490,12 @@ pub fn close(t: &mut dyn Transport, pcrs: u32) -> Result<()> {
 }
 
 impl Sealed {
-    /// As text for the unlock record: `<pcrs hex> <public hex> <private hex>`.
+    /// As text for the unlock record: `<pcrs hex> <public hex> <private hex>`, and
+    /// `n<counter>` when the policy names the counter.
     pub fn to_text(&self) -> String {
         let hex = |b: &[u8]| b.iter().map(|x| alloc::format!("{x:02x}")).collect::<String>();
-        alloc::format!("{:x} {} {}", self.pcrs, hex(&self.public), hex(&self.private))
+        let counter = self.counter.map(|n| alloc::format!(" n{n}")).unwrap_or_default();
+        alloc::format!("{:x} {} {}{counter}", self.pcrs, hex(&self.public), hex(&self.private))
     }
 
     pub fn from_text(text: &str) -> Option<Sealed> {
@@ -363,7 +508,11 @@ impl Sealed {
         let mut words = text.split_whitespace();
         let pcrs = u32::from_str_radix(words.next()?, 16).ok()?;
         let (public, private) = (unhex(words.next()?)?, unhex(words.next()?)?);
-        (words.next().is_none() && !public.is_empty() && !private.is_empty()).then_some(Sealed { pcrs, public, private })
+        let counter = match words.next() {
+            Some(w) => Some(w.strip_prefix('n')?.parse().ok()?),
+            None => None,
+        };
+        (words.next().is_none() && !public.is_empty() && !private.is_empty()).then_some(Sealed { pcrs, public, private, counter })
     }
 }
 
@@ -373,10 +522,85 @@ mod tests {
 
     #[test]
     fn text_round_trip() {
-        let s = Sealed { pcrs: 1 << 7 | 1, public: alloc::vec![1, 2, 0xFE], private: alloc::vec![9; 40] };
-        assert_eq!(Sealed::from_text(&s.to_text()), Some(s));
+        let s = Sealed { pcrs: 1 << 7 | 1, public: alloc::vec![1, 2, 0xFE], private: alloc::vec![9; 40], counter: None };
+        assert_eq!(s.to_text().split_whitespace().count(), 3, "a slot without a counter reads as it always did");
+        assert_eq!(Sealed::from_text(&s.to_text()), Some(s.clone()));
+        let n = Sealed { counter: Some(41), ..s };
+        assert!(n.to_text().ends_with(" n41"));
+        assert_eq!(Sealed::from_text(&n.to_text()), Some(n));
+        assert_eq!(Sealed::from_text("81 0102 03 41"), None);
+        assert_eq!(Sealed::from_text("81 0102 03 n41 x"), None);
         assert_eq!(Sealed::from_text("81 0102"), None);
         assert_eq!(Sealed::from_text("zz 01 02"), None);
+    }
+
+    /// PCR 9 of a measured start and the digest a policy names, against values worked
+    /// out by hand with another SHA-256 (Python's hashlib).
+    #[test]
+    fn measurements_are_the_extends_of_the_files_digests() {
+        let d = |s: &[u8]| sha256(&[s]);
+        assert_eq!(sha256(&[b"abc"])[..4], [0xba, 0x78, 0x16, 0xbf]);
+        // extend(0, H("loader")) then H("kernel"): each step is SHA-256(pcr || digest).
+        let one = sha256(&[&[0u8; 32], &d(b"loader")]);
+        let two = sha256(&[&one, &d(b"kernel")]);
+        assert_eq!(measured(&[d(b"loader"), d(b"kernel")]), two);
+        assert_eq!(measured(&[]), [0u8; 32], "nothing measured: the PCR as the firmware left it");
+        assert_ne!(measured(&[d(b"loader"), d(b"kernel")]), measured(&[d(b"kernel"), d(b"loader")]), "the order counts");
+        assert_eq!(pcr_digest(&[[1; 32], [2; 32]]), sha256(&[&[1; 32], &[2; 32]]));
+    }
+
+    /// The commands of the counter and of a PCR read, byte for byte (TPM 2.0 Part 3).
+    #[test]
+    fn counter_and_pcr_commands() {
+        struct Script(Vec<Vec<u8>>, Vec<Vec<u8>>);
+        impl Transport for Script {
+            fn transact(&mut self, command: &[u8]) -> core::result::Result<Vec<u8>, String> {
+                self.1.push(command.to_vec());
+                Ok(self.0.remove(0))
+            }
+        }
+        let ok = |body: &[u8], sessions: bool| {
+            let mut a = alloc::vec![0x80, if sessions { 2 } else { 1 }, 0, 0, 0, 0, 0, 0, 0, 0];
+            a.extend_from_slice(body);
+            let n = a.len() as u32;
+            a[2..6].copy_from_slice(&n.to_be_bytes());
+            a
+        };
+        // PCR_Read of 0 and 9: update counter, one selection (SHA-256, 3 bytes), two digests.
+        let mut body = alloc::vec![0, 0, 0, 7, 0, 0, 0, 1, 0, 0x0B, 3, 0x01, 0x02, 0x00, 0, 0, 0, 2];
+        for v in [0xAAu8, 0xBB] {
+            body.extend_from_slice(&[0, 32]);
+            body.extend_from_slice(&[v; 32]);
+        }
+        let mut t = Script(alloc::vec![ok(&body, false)], Vec::new());
+        assert_eq!(pcr_read(&mut t, 1 | 1 << 9), Ok(alloc::vec![[0xAA; 32], [0xBB; 32]]));
+        assert_eq!(t.1[0], [0x80, 1, 0, 0, 0, 20, 0, 0, 1, 0x7E, 0, 0, 0, 1, 0, 0x0B, 3, 0x01, 0x02, 0x00]);
+        // NV_Read: parameter size, then the eight bytes.
+        let mut t = Script(alloc::vec![ok(&[0, 0, 0, 10, 0, 8, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 1, 0, 0], true)], Vec::new());
+        assert_eq!(counter_read(&mut t), Ok(Some(42)));
+        let c = &t.1[0];
+        assert_eq!(&c[6..10], &CC_NV_READ.to_be_bytes());
+        assert_eq!(&c[10..18], &[0x01, 0x80, 0x50, 0x52, 0x01, 0x80, 0x50, 0x52], "authorized by the index itself");
+        assert_eq!(&c[c.len() - 4..], &[0, 8, 0, 0], "eight bytes from offset 0");
+        // No counter yet: a handle error (0x18B), or made and never counted.
+        for code in [0x18Bu32, RC_NV_UNINITIALIZED] {
+            let mut refusal = alloc::vec![0x80, 1, 0, 0, 0, 10];
+            refusal.extend_from_slice(&code.to_be_bytes());
+            let mut t = Script(alloc::vec![refusal], Vec::new());
+            assert_eq!(counter_read(&mut t), Ok(None));
+        }
+        // An increment that finds no counter makes one, counts, and reads it.
+        let no = alloc::vec![0x80, 1, 0, 0, 0, 10, 0, 0, 1, 0x8B];
+        let empty = ok(&[0, 0, 0, 0, 0, 0, 1, 0, 0], true);
+        let mut t = Script(alloc::vec![no, empty.clone(), empty, ok(&[0, 0, 0, 10, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0], true)], Vec::new());
+        assert_eq!(counter_increment(&mut t), Ok(1));
+        let codes: Vec<u32> = t.1.iter().map(|c| u32::from_be_bytes(c[6..10].try_into().unwrap())).collect();
+        assert_eq!(codes, [CC_NV_INCREMENT, CC_NV_DEFINE_SPACE, CC_NV_INCREMENT, CC_NV_READ]);
+        // The definition: the owner authorizes; the public area names the index, SHA-256,
+        // a counter that anyone reads and counts, eight bytes.
+        let define = &t.1[1];
+        assert_eq!(&define[10..14], &RH_OWNER.to_be_bytes());
+        assert_eq!(&define[define.len() - 16..], &[0, 14, 0x01, 0x80, 0x50, 0x52, 0, 0x0B, 0x02, 0x04, 0x00, 0x14, 0, 0, 0, 8]);
     }
 
     /// `close` extends the lowest PCR of the set, once, with the fixed word (M5).
