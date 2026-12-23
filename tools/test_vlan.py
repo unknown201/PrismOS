@@ -135,6 +135,9 @@ def main():
     # build's default): Linux programs reach the network and the store only as declared.
     if os.environ.get('PRISM_LINUX_DECLARED') in ('0', '1'):
         args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
+    # Rules that are logged only until named (opt/prism/strict; review 4, M9 and M10).
+    if os.environ.get('PRISM_STRICT'):
+        args += ['-fw_cfg', f"name=opt/prism/strict,string={os.environ['PRISM_STRICT'].replace(',', ',,')}"]
     log = open(OUT / 'vlan-serial.log', 'wb')
     errors = open(OUT / 'vlan-qemu.log', 'wb')
     process = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
@@ -293,6 +296,18 @@ def main():
             check('vlan-mix again: the LAN through the first', wait_for_after(mark, 'vlan-probe mix-lan: 10.0.2.51 answered', 60), seen[mark:])
         else:
             print('vlan: no out/linux/python-probe: the Linux (V4) checks are skipped', flush=True)
+        # Security review 4, M10: a workload network's sockets have a limit (512). Without
+        # `strict = sockets` netd says what it would refuse and refuses nothing; with it
+        # (PRISM_STRICT=sockets, the hypervisor's opt/prism/strict) the 513th is refused.
+        mark = len(seen)
+        command('run vlan-many')
+        check('vlan-many opened its sockets', wait_for_after(mark, 'vlan-probe m: many: closed', 90), seen[mark:])
+        if 'sockets' in os.environ.get('PRISM_STRICT', ''):
+            check('strict = sockets: the 513th socket of a workload network is refused',
+                  'many: 512 sockets, the next was refused (24)' in seen[mark:] and 'one more is refused' in seen[mark:], seen[mark:])
+        else:
+            check('no strict: 520 sockets, none refused, and netd says what it would refuse',
+                  'many: 520 sockets, none refused' in seen[mark:] and 'would be refused with strict = sockets' in seen[mark:], seen[mark:])
         check('net undefine cameras', 'undefined' in command('net undefine cameras'))
     finally:
         if serial:

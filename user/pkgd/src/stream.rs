@@ -270,6 +270,17 @@ impl Install {
         }
         // The file's node, with what an installed file carries but `installed`.
         let (ident, what, alias, extra) = tags_of(fname, &self.kind);
+        // Review 4, M9: a program the boot image carries (the system's services among
+        // them: init runs the installed `program:netd` at the next start) is replaced by
+        // the package of its own name only, which for a service goes through the trial
+        // of the service path. Any other package carrying one is refused once `strict`
+        // names `packages`; until then pkgd says what it would have refused.
+        if ident.starts_with("program:") && ident.strip_prefix("program:") != Some(self.name.as_str()) && store().find(&alloc::format!("{ident} ramdisk")).is_ok_and(|n| !n.is_empty()) {
+            if crate::strict_packages() {
+                return Err(alloc::format!("{}: its file {fname} would replace the boot image's program of that name: only the package named {fname} does that", self.name));
+            }
+            dprintln!("pkgd: {} carries {fname}, which replaces the boot image's program of that name: allowed; it would be refused with strict = packages", self.name);
+        }
         let origin = alloc::format!("origin:{}", self.name);
         let v = crate::store::version_tag(&self.version);
         let mut tags = alloc::vec![ident.as_str(), what, origin.as_str()];

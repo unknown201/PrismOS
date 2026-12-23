@@ -185,6 +185,33 @@ fn main(_: u64) {
     if rest.contains(&"listen") {
         LISTENER.store(open_listener(tag, ntf), core::sync::atomic::Ordering::Relaxed);
     }
+    // `many`: datagram sockets until netd refuses one, 520 at most (review 4, M10: a
+    // workload network's sockets have a limit, 512, refused only with `strict = sockets`);
+    // said, and all of them closed again.
+    if rest.contains(&"many") {
+        // (Its interface first: asked until netd answers.)
+        pause(ntf, 2000);
+        let mut held: Vec<u64> = Vec::new();
+        let mut refused = None;
+        while held.len() < 520 {
+            match call(ipc::Message::new(net::UDP_OPEN).word(0).word(0)) {
+                Some(r) if r.label() == 0 => held.push(r.word(0)),
+                Some(r) => {
+                    refused = Some(r.label());
+                    break;
+                }
+                None => break,
+            }
+        }
+        match refused {
+            Some(e) => dprintln!("vlan-probe {tag}: many: {} sockets, the next was refused ({e})", held.len()),
+            None => dprintln!("vlan-probe {tag}: many: {} sockets, none refused", held.len()),
+        }
+        for h in held {
+            let _ = call(ipc::Message::new(net::UDP_CLOSE).word(h));
+        }
+        dprintln!("vlan-probe {tag}: many: closed");
+    }
     let targets: Vec<(&str, u64)> = rest
         .iter()
         .skip_while(|w| **w != "connect")

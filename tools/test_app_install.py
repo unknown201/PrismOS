@@ -27,6 +27,7 @@ It passes when
   qcow2 overlay on out/prismos.img made for the run with qemu-img and removed after it:
   the image itself is not written.)
 """
+import os
 import http.server
 import io
 import re
@@ -105,6 +106,9 @@ def boot(disk):
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{vm.SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    # Rules that are logged only until named (opt/prism/strict; review 4, M9 and M10).
+    if os.environ.get('PRISM_STRICT'):
+        args += ['-fw_cfg', f"name=opt/prism/strict,string={os.environ['PRISM_STRICT'].replace(',', ',,')}"]
     p = qemu_tmp.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     end = time.monotonic() + 30

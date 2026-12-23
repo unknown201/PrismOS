@@ -335,6 +335,11 @@ fn parse_repo(s: &str) -> Option<(u32, u16)> {
 
 // --- repository ---------------------------------------------------------------------------------
 
+/// `strict=...packages...` among the start arguments (init passes the host's `strict`).
+pub(crate) fn strict_packages() -> bool {
+    prism_abi::ProgramInfo::current().args().split_whitespace().filter_map(|a| a.strip_prefix("strict=")).any(|v| v.split(',').any(|w| w.trim() == "packages"))
+}
+
 fn refresh_index() -> Result<Vec<IndexEntry>, String> {
     let (ip, port) = STATE.lock().repo.ok_or("no repository configured (pkg repo <ip[:port]>)")?;
     let body = http_get(ip, port, &ipv4_str(ip), "/index.txt")?;

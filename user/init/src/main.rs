@@ -295,7 +295,10 @@ fn main(_arg: u64) {
         Grant(slots::FRAMEBUFFER, slots::FRAMEBUFFER, Rights::RW | Rights::MAP),
         Grant(console_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
     ]);
-    start_service(&archive, "netd", "", &[
+    // Rules that are logged only until `strict` names them (review 4, M9 and M10). netd
+    // starts before the disks do: for it the word is the hypervisor's alone.
+    let strict_early = fw_cfg_file("opt/prism/strict").and_then(|v| String::from_utf8(v).ok()).map(|v| alloc::format!("strict={}", v.trim())).unwrap_or_default();
+    start_service(&archive, "netd", &strict_early, &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         // DERIVE: netd mints badged copies (outbound-only, one per workload interface).
         Grant(net_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
@@ -448,7 +451,8 @@ fn main(_arg: u64) {
         Grant(authd_svc, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
-    start_service(&archive, "pkgd", "", &[
+    let strict = host::setting("strict").and_then(|v| String::from_utf8(v).ok()).map(|v| alloc::format!("strict={}", v.trim())).unwrap_or_default();
+    start_service(&archive, "pkgd", &strict, &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),

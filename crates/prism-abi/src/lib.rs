@@ -2646,10 +2646,11 @@ pub mod host {
     pub const MAGIC: &str = "PrismOS host 1";
     pub const BYTES: usize = 16 * 1024;
     /// The settings and what each is.
-    pub const NAMES: [(&str, &str); 8] = [
+    pub const NAMES: [(&str, &str); 9] = [
         ("unlock", "tpm (the default): the machine unlocks its store itself through its TPM; person: someone unlocks it at every start"),
         ("zfs-writable", "the ZFS pools and datasets this machine may write (none: all read-only)"),
         ("zfs-takeover", "from a hypervisor only, <guid>@<host>/<txg>: a ZFS pool to take, once, from a host that left it in use and is gone. On a machine: the web interface, Storage"),
+        ("strict", "rules that are only logged until they are named here, comma separated: packages (a program of the boot image is replaced by the package of its own name only), sockets (a limit of sockets for each workload network; from a hypervisor only)"),
         ("linux-instance", "0: one node-wide linuxd (the fallback)"),
         ("linux-declared", "0: every Linux program gets both store and shares (the fallback)"),
         ("shares-legacy", "1: share:// mounts without a declared share (the fallback)"),
