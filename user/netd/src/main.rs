@@ -474,6 +474,38 @@ fn new_udp_socket() -> udp::Socket<'static> {
     udp::Socket::new(rx, tx)
 }
 
+/// Review 4, M10: what one workload network may hold of netd's memory. A caller on an
+/// interface of its own carries no person, so the limit per person never applied to it,
+/// and a listener's waiting connections were counted nowhere: a workload connecting to
+/// itself in a loop with 1 MiB buffers took all of netd's memory, and everyone's network
+/// with it. Until `strict` names `sockets` (init passes the hypervisor's word) nothing is
+/// refused: netd says what it would have refused, so the figures can be set from what
+/// real workloads use.
+const NET_SOCKETS: usize = 512;
+const NET_BUFFER_BYTES: usize = 128 << 20;
+static STRICT_SOCKETS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// May the workload network `id` have one more socket? (Its sockets and listeners, the
+/// connections waiting at them, and the bytes of all their buffers.)
+fn net_room(net: &Net, id: u64) -> bool {
+    let count = net.tcp.iter().flatten().count() + net.udp.iter().flatten().count();
+    let bytes = net.tcp.iter().flatten().map(|c| {
+        let s = net.sockets.get::<tcp::Socket>(c.handle);
+        s.recv_capacity() + s.send_capacity()
+    }).sum::<usize>() + net.udp.iter().flatten().count() * (96 * 1536);
+    if count < NET_SOCKETS && bytes < NET_BUFFER_BYTES {
+        return true;
+    }
+    let strict = STRICT_SOCKETS.load(core::sync::atomic::Ordering::Relaxed);
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let now = sys::uptime_ms();
+    if LAST.load(core::sync::atomic::Ordering::Relaxed) == 0 || now.saturating_sub(LAST.load(core::sync::atomic::Ordering::Relaxed)) > 60_000 {
+        LAST.store(now.max(1), core::sync::atomic::Ordering::Relaxed);
+        dprintln!("netd: network {id} holds {count} socket(s) with {} KiB of buffers (the limit for a workload network is {NET_SOCKETS} and {} KiB): one more {}", bytes >> 10, NET_BUFFER_BYTES >> 10, if strict { "is refused" } else { "would be refused with strict = sockets; it is allowed" });
+    }
+    !strict
+}
+
 /// Sockets a person holds on every network of this node (closing ones still hold buffers).
 fn sockets_of(st: &Stack, person: u32) -> usize {
     let count = |n: &Net| n.tcp.iter().flatten().filter(|c| c.owner == person).count() + n.udp.iter().flatten().filter(|c| c.owner == person).count();
@@ -1676,6 +1708,10 @@ fn main(_arg: u64) {
     // `generation=N` from init when it restarts netd (the first one has none): ids from
     // N << 24, below 2^32 with the badge's VIF offset (BADGE_VIF + id is the badge's low half).
     let generation = prism_abi::ProgramInfo::current().args().split_whitespace().find_map(|a| a.strip_prefix("generation=")?.parse::<u64>().ok()).unwrap_or(1);
+    if prism_abi::ProgramInfo::current().args().split_whitespace().filter_map(|a| a.strip_prefix("strict=")).any(|v| v.split(',').any(|w| w.trim() == "sockets")) {
+        STRICT_SOCKETS.store(true, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("netd: strict = sockets: a workload network holds at most {NET_SOCKETS} sockets and {} KiB of buffers", NET_BUFFER_BYTES >> 10);
+    }
     if generation > 1 {
         let base = (generation & 0xff).max(1) << 24;
         let mut st = STACK.lock();
@@ -2386,6 +2422,9 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     let Stack { node, vifs, next_port, .. } = &mut *st;
                     let net = net_of(node, vifs, my_net).ok_or(2u64)?;
+                    if my_net != NODE && !net_room(net, my_net) {
+                        return Err(net::E_LIMIT);
+                    }
                     let port = if port != 0 {
                         port
                     } else {
@@ -2580,6 +2619,9 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     let Stack { node, vifs, next_port, .. } = &mut *st;
                     let net = net_of(node, vifs, my_net).ok_or(2u64)?;
+                    if my_net != NODE && !net_room(net, my_net) {
+                        return Err(net::E_LIMIT);
+                    }
                     if net.ip.is_none() && ip != 0x7f00_0001 {
                         return Err(2);
                     }
@@ -2860,6 +2902,9 @@ fn serve(ep: CapSlot) -> ! {
                 let mut st = STACK.lock();
                 let result = (|| {
                     let Stack { node, vifs, next_port, .. } = &mut *st;
+                    if my_net != NODE && !net_of(node, vifs, my_net).is_some_and(|n| net_room(n, my_net)) {
+                        return Err(net::E_LIMIT);
+                    }
                     let Net { tcp, sockets, iface, .. } = net_of(node, vifs, my_net).ok_or(1u64)?;
                     if bind_ip != 0 && !iface.has_ip_addr(Ipv4Address::from_bits(bind_ip)) { return Err(1); }
                     // No address yet is fine (a workload's DHCP lease follows its start).

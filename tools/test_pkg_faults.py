@@ -192,6 +192,26 @@ def main():
             assert b'pkgd: index row' in sl.data and b'is left out' in sl.data, 'the row with a digest of 3 characters was not left out'
             assert 'installed badrow' not in text, text
             print('pkg-faults: an index row whose digest is no digest is left out:', next((l for l in text.splitlines() if 'badrow' in l and 'pkg install' not in l), '(no line)'), flush=True)
+            # Review 4, M9: a package that is not the service's own carries a file named for
+            # a boot-image service (init would run it as netd at the next start). Without
+            # `strict = packages` pkgd installs it and says what it would refuse; with it
+            # (PRISM_STRICT=packages) the archive is refused and nothing of it stays.
+            sneak = package(folder, 'sneak', '1.0.0', {'netd': b'not netd at all\n'})
+            index(v1, huge, sneak)
+            text = said(sl, 'pkg install sneak', 120)
+            sl.read_for(2)
+            if 'packages' in os.environ.get('PRISM_STRICT', ''):
+                line = next((l for l in text.splitlines() if 'would replace the boot image' in l), None)
+                print('pkg-faults: strict = packages:', line, flush=True)
+                assert line, 'a package carrying a boot-image service was not refused:\n' + text
+                assert '0 node(s)' in said(sl, 'store find origin:sneak'), 'nodes of the refused package are in the store'
+            else:
+                assert b'it would be refused with strict = packages' in sl.data, 'pkgd did not say what it would refuse:\n' + text
+                assert 'installed sneak' in text, text
+                print('pkg-faults: no strict: installed, and pkgd says it would be refused with strict = packages', flush=True)
+                said(sl, 'pkg remove sneak', 60)
+                assert '0 node(s)' in said(sl, 'store find origin:sneak installed'), 'the removed package is still installed'
+                assert '1 node(s)' in said(sl, 'store find program:netd installed'), "the boot image's netd is not the installed one again"
 
             # The connection ends half way through version 2.
             index(v2, huge)

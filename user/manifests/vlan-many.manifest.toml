@@ -1,0 +1,16 @@
+# Socket-limit test workload (tools/test_vlan.py; security review 4, M10): opens datagram
+# sockets on its own interface until netd refuses one. Explicitly started, never autostarted.
+[program]
+name = "vlan-many"
+kind = "service"
+singleton = true
+
+[[network]]
+name = "lan"
+address = "static 10.0.2.54/24"
+
+[[component]]
+name = "probe"
+binary = "vlan-probe"
+args = "m many"
+services = ["net"]
