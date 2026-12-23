@@ -4,8 +4,9 @@ Security review 4, M5, option C. The owner's decision of 2026-12-23: an edited k
 the boot partition must stop the TPM from unlocking the disks; a person unlocks once after
 tampering, and after an OS update the machine cannot foresee.
 
-Status: design. Nothing here is built yet. Two points at the end need a decision before
-the parts they concern are built.
+Status: design, with the coordinator's answers of 2026-12-23 worked in (the stub behind a
+build switch that is off; a person unlocks once to move a TPM-unlocking machine over; the
+counter moves on at the new kernel's first start).
 
 ## What holds today
 
@@ -59,6 +60,33 @@ make the TPM refuse, never give.
 
 PCR 9 after the stub is `extend(extend(extend(extend(0, H(loader)), H(kernel)), H(ramdisk)),
 H(boot.json or the word))` with SHA-256: a value init can compute from four files.
+
+## The stub is behind a build switch, off
+
+Until it is verified on a TPM and on metal, the image builder places the stub only when
+`PRISM_BOOT_STUB=1` is set for `cargo xtask build`. Without it the image is laid out as
+today, byte for byte: the rust-osdev loader is `efi/boot/bootx64.efi`, there is no
+`loader.efi`, nothing extends PCR 9.
+
+How init tells the two apart, and why that cannot be turned against a machine:
+
+- **Measured** means: PCR 9 as the TPM reports it equals what init computes from the four
+  files on the boot partition. Nothing else counts: not a file's presence, not a line in
+  the host record. An all-zero PCR 9, or one that does not match, is "not measured".
+- **Unsealing** needs no such test. A slot's policy is inside the sealed object; no text
+  beside it can make the TPM honour a weaker one.
+- **Sealing** is where a downgrade could happen: someone takes the stub off the boot
+  partition, waits for a person to unlock, and init, seeing no measurement, seals a slot
+  of the old kind (PCRs 0, 4, 7), which an edited kernel then opens. So the first time
+  init seals a measured slot it leaves a note inside the store (a machine-owned node
+  tagged `unlock-measured`, like `unlock-person`). From then on init seals measured slots
+  only: with that note and no measurement it seals nothing, says "the boot partition has
+  no measuring first stage any more: a person unlocks at every start until the image is
+  put right", and the machine waits for a person each time. Putting the stub image back
+  and unlocking once heals it. Going back on purpose is the owner's word at the console
+  of the unlocked machine (`svc host set unlock tpm-unmeasured`, which removes the note).
+- A machine that never sealed a measured slot has no note: without a measurement it seals
+  as today (PCRs 0, 4, 7, and the close after the unseal).
 
 ## What the slot is sealed to
 
@@ -114,7 +142,9 @@ ownership of). Every slot's policy says "PCRs are these **and** the counter read
 - `tpm-slot-next` (case 1 above) is sealed to the current N: it must open at the next
   start, before anything is incremented. That start then seals afresh and increments.
   Until then the old kernel with the old slot still opens: one update back, for one
-  start. I think that is acceptable; say if it is not (see the open points).
+  start. **A known window, accepted 2026-12-23.** The alternative is to increment before
+  the restart; then a power cut between the increment and the restart, or a kernel write
+  that failed after it, costs one unlock by a person.
 - `unlock = person`: the slot is removed and the counter incremented.
 - A power cut between "write the slot" and "increment" leaves either the old slot valid
   or the new one; between "increment" and nothing leaves none: a person unlocks once.
@@ -148,10 +178,9 @@ start needs nobody.
 ## Machines that exist today
 
 - **No TPM slot** (VMs 136 and 137: the key comes from the host): init does nothing new.
-  The one change they see is the stub in front of the loader, which measures nothing
-  without a TPM and starts the loader. That is a new first stage of every start, so it
-  gets a QEMU start test on its own before anything else is built on it, and the
-  regression set runs through it.
+  Their image has no stub while the build switch is off. With it on, the stub in front
+  of the loader measures nothing without a TPM and starts the loader; it gets a QEMU
+  start test of its own, and the regression set runs with and without it.
 - **A machine that unlocks by TPM today** (slot sealed to 0, 4, 7). The update that
   brings the stub changes `bootx64.efi`, so PCR 4 changes, and the old slot is refused at
   the next start whatever else is done: that is case 3. Two ways to move such a machine:
@@ -163,9 +192,7 @@ start needs nobody.
     machine comes back by itself. For the time between the update and that start, a
     different boot loader that extends PCR 9 with the expected values would get the
     secret: weaker than today for that window.
-  I recommend (a) unless a machine that unlocks by TPM is somewhere nobody can reach its
-  unlock page; I know of none (the roadmap thread's test machines can be unlocked by
-  hand). Until this is decided I build (a) and leave (b) out.
+  Decided: (a). (b) is not built.
 - **A machine set to `unlock = person`**: no slot, nothing changes.
 
 ## Whose code
@@ -201,11 +228,11 @@ For the roadmap thread, added to `tools/fixtures/tpm-unlock.sh`:
    slot" line;
 6. the second unseal in one start is still refused (the existing hook).
 
-## Open points
+## Decided (coordinator, 2026-12-23)
 
-1. Moving a machine that unlocks by TPM today: (a) a person once, or (b) the bridge slot.
-   I build (a).
-2. After a kernel package, the old kernel with the old slot still opens until the first
-   start of the new one. Closing that means incrementing the counter before the restart,
-   and then a power cut at the wrong moment costs one unlock by a person. I build it as
-   written (increment at the next start).
+1. A machine that unlocks by TPM today moves over by a person unlocking it once after the
+   update that brings the stub. No bridge slot.
+2. The counter moves on at the new kernel's first start, not before the restart (the
+   window above).
+3. The stub is placed only with `PRISM_BOOT_STUB=1`; the regression set runs with and
+   without it.
