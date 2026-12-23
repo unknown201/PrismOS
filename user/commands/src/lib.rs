@@ -322,6 +322,37 @@ pub fn svc_cmd(con: &Console, rest: &str) {
     if label == prism_abi::svc::POWEROFF {
         con.write("turning this node off...\r\n");
     }
+    // `host show` comes a page at a time (the listing is longer than one message): each
+    // reply ends with "\u{1}more <line>" while there is more.
+    if label == prism_abi::svc::HOST && matches!(arg.split_whitespace().next(), None | Some("show")) {
+        let mut from = 0;
+        loop {
+            let ask = alloc::format!("show {from}");
+            match ipc::Message::new(label).bytes(ask.as_bytes()).call(slots::ARG5) {
+                Ok(r) => {
+                    let mut b = [0u8; 936];
+                    let n = r.bytes_at(0, &mut b);
+                    let text = core::str::from_utf8(&b[..n]).unwrap_or("?");
+                    let (page, more) = match text.rsplit_once("\u{1}more ") {
+                        Some((page, next)) => (page, next.trim().parse::<usize>().ok()),
+                        None => (text, None),
+                    };
+                    let mut o = Out(con, String::new());
+                    let _ = write!(o, "{}\r\n", page.trim_end().replace('\n', "\r\n"));
+                    drop(o);
+                    match more {
+                        Some(next) if next > from && r.label() == 0 => from = next,
+                        _ => break,
+                    }
+                }
+                Err(e) => {
+                    cprint!(con, "init: {e:?}\r\n");
+                    break;
+                }
+            }
+        }
+        return;
+    }
     let mut m = ipc::Message::new(label);
     if label == prism_abi::svc::START || label == prism_abi::svc::HOST {
         m = m.bytes(arg.as_bytes());

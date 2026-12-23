@@ -114,33 +114,67 @@ pub fn set_internal(name: &str, value: Option<&str>) -> Result<(), String> {
     write(lines)
 }
 
-/// The console's request: `show`, or `set <name> <value>` (no value: the line is removed).
+/// Bytes of the listing one reply carries (a message holds 936).
+const SHOW_PAGE: usize = 880;
+
+/// The console's request: `show [<line>]`, or `set <name> <value>` (no value: the line is
+/// removed). The listing is longer than one message: a reply holds the lines from
+/// `<line>` that fit, and ends with "\u{1}more <next line>" when there are more.
 pub fn request(text: &str) -> Result<String, String> {
     let mut words = text.split_whitespace();
     match words.next() {
         Some("show") | None => {
-            let lines = record();
+            let from: usize = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+            let all = listing();
             let mut out = String::new();
-            for (name, what) in host::NAMES {
-                let from_host = crate::fw_cfg_file(&alloc::format!("opt/prism/{name}")).map(|v| String::from_utf8_lossy(v.trim_ascii()).into_owned());
-                let recorded = lines.iter().find(|l| l.0 == name).map(|l| l.1.clone());
-                let (value, source) = match (from_host, recorded) {
-                    (Some(v), Some(r)) => (v, alloc::format!("the hypervisor; the host record's {r:?} is not used")),
-                    (Some(v), None) => (v, String::from("the hypervisor")),
-                    (None, Some(r)) if name == "zfs-takeover" && host::weakens(name, &r) => (String::from("-"), alloc::format!("the host record's {r:?} is ignored: a pool is taken over in the web interface (Storage)")),
-                    (None, Some(r)) if host::weakens(name, &r) => (String::from("-"), alloc::format!("the host record's {r:?} is ignored: it turns a security default off")),
-                    (None, Some(r)) => (r, String::from("the host record")),
-                    (None, None) => (String::from("-"), String::from("not set")),
-                };
-                out.push_str(&alloc::format!("{name} = {value}   [{source}]   {what}\n"));
+            for (i, line) in all.lines().enumerate().skip(from) {
+                if !out.is_empty() && out.len() + line.len() + 1 > SHOW_PAGE {
+                    out.push_str(&alloc::format!("\u{1}more {i}\n"));
+                    return Ok(out);
+                }
+                // A line longer than a page is cut (it would never fit).
+                let mut end = line.len().min(SHOW_PAGE - 16);
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&line[..end]);
+                out.push('\n');
             }
-            out.push_str(if internal(crate::tpm::SLOT).is_some() {
-                "the store's secret is sealed to this machine's TPM (a slot in the host record)\n"
-            } else {
-                "no TPM slot: the store's secret is not kept by a TPM here\n"
-            });
             Ok(out)
         }
+        _ => request_other(text),
+    }
+}
+
+/// Every setting, where its value comes from and what it does, one a line.
+fn listing() -> String {
+    let lines = record();
+    let mut out = String::new();
+    for (name, what) in host::NAMES {
+        let from_host = crate::fw_cfg_file(&alloc::format!("opt/prism/{name}")).map(|v| String::from_utf8_lossy(v.trim_ascii()).into_owned());
+        let recorded = lines.iter().find(|l| l.0 == name).map(|l| l.1.clone());
+        let (value, source) = match (from_host, recorded) {
+            (Some(v), Some(r)) => (v, alloc::format!("the hypervisor; the host record's {r:?} is not used")),
+            (Some(v), None) => (v, String::from("the hypervisor")),
+            (None, Some(r)) if name == "zfs-takeover" && host::weakens(name, &r) => (String::from("-"), alloc::format!("the host record's {r:?} is ignored: a pool is taken over in the web interface (Storage)")),
+            (None, Some(r)) if host::weakens(name, &r) => (String::from("-"), alloc::format!("the host record's {r:?} is ignored: it turns a security default off")),
+            (None, Some(r)) => (r, String::from("the host record")),
+            (None, None) => (String::from("-"), String::from("not set")),
+        };
+        out.push_str(&alloc::format!("{name} = {value}   [{source}]   {what}\n"));
+    }
+    out.push_str(if internal(crate::tpm::SLOT).is_some() {
+        "the store's secret is sealed to this machine's TPM (a slot in the host record)\n"
+    } else {
+        "no TPM slot: the store's secret is not kept by a TPM here\n"
+    });
+    out
+}
+
+fn request_other(text: &str) -> Result<String, String> {
+    let mut words = text.split_whitespace();
+    match words.next() {
+        Some("show") | None => Ok(listing()),
         Some("set") => {
             let name = words.next().ok_or("usage: svc host set <name> [<value>]")?;
             if !host::NAMES.iter().any(|n| n.0 == name) {
