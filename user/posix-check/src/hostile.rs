@@ -124,7 +124,7 @@ fn handles(k: &mut Check) {
     let store = Store(slots::ARG6);
     // The service's own folder: this runs as a principal of its own (the console's `run`
     // is the machine's, which the store asks nothing).
-    let dir = "/var/posix-hostile-handles";
+    let dir = "~";
     let _ = store.mkdir(dir);
     let id = match store.create(&[], Some(&format!("{dir}/file")), true) {
         Ok(id) => id,
