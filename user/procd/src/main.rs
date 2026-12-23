@@ -2134,6 +2134,24 @@ fn main(_arg: u64) {
 
 /// Requests only the machine makes (node-to-node starts and moves): refused for anyone
 /// else, since they carry who a program runs as.
+/// The machine is restarting or turning off (`procd::SHUTDOWN`): nothing is started here.
+pub static SHUTTING_DOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// End every program running here, for a restart or power-off: the count. Their files
+/// in the store are closed by it, which is what lets the store be made durable after.
+fn shutdown() -> u64 {
+    SHUTTING_DOWN.store(true, core::sync::atomic::Ordering::SeqCst);
+    let pids: Vec<u64> = TABLE.lock().procs.iter().filter(|p| p.state == procd::STATE_RUNNING).map(|p| p.pid).collect();
+    let mut ended = 0;
+    for pid in pids {
+        // (One of a workload's components takes the others with it: not counted twice.)
+        if kill_local(pid) {
+            ended += 1;
+        }
+    }
+    ended
+}
+
 fn machine_only(caller: u64) -> Option<ipc::Message<'static>> {
     (caller != 0).then(|| ipc::Message::new(1).bytes(b"not allowed: node-to-node request"))
 }
@@ -2146,6 +2164,15 @@ fn serve(ep: CapSlot) -> ! {
         // other IPC reuses the buffer).
         let caller = msg.badge();
         let reply = match msg.label() {
+            procd::SHUTDOWN if caller != 0 => machine_only(caller).unwrap(),
+            procd::SHUTDOWN => {
+                let ended = shutdown();
+                dprintln!("procd: the machine is going down: {ended} program(s) ended, none is started from here on");
+                ipc::Message::new(0).word(ended)
+            }
+            procd::RUN | procd::SPAWN | procd::MIGRATE_BEGIN if SHUTTING_DOWN.load(core::sync::atomic::Ordering::SeqCst) => {
+                ipc::Message::new(1).bytes(b"this node is restarting or turning off: nothing is started on it")
+            }
             procd::RUN => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
