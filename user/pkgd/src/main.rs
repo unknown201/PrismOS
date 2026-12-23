@@ -345,6 +345,14 @@ fn refresh_index() -> Result<Vec<IndexEntry>, String> {
         if f.len() < 6 || line.starts_with('#') {
             continue;
         }
+        // Review 4, M8 and L11: every field becomes a tag or is sliced; a row with a
+        // control character in a name, a kind that is none, or a digest that is not one
+        // is left out, and said.
+        let word = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_graphic());
+        if !f[..4].iter().all(|t| word(t)) || !store::KINDS.contains(&f[2]) || f[5].len() != 64 || !f[5].bytes().all(|b| b.is_ascii_hexdigit()) {
+            dprintln!("pkgd: index row {:?} is left out: a name with a character that is not printable ASCII, an unknown kind, or a digest that is not 64 hex digits", line.chars().filter(|c| !c.is_control()).take(80).collect::<String>());
+            continue;
+        }
         entries.push(IndexEntry {
             name: f[0].into(),
             version: f[1].into(),

@@ -15,6 +15,8 @@ first start
 - version 1 installs, and its note reads as version 1;
 - a package the index says is larger than the store is refused before anything is asked
   of the repository for it;
+- an archive with a line end in a file's name is refused and leaves no node, and an index
+  row whose digest is not one is left out (security review 4, M8);
 - an update to version 2 whose connection ends half way fails, and then the note is
   still version 1, nothing is tagged `incoming`, and no more of the store is in use than
   before the try (within two segments, after `store clean`);
@@ -172,6 +174,24 @@ def main():
             print('pkg-faults: too large:', line, flush=True)
             assert line, 'a package larger than the store was not refused for its size:\n' + text
             assert not any('hugepkg' in a for a in asked[before:]), 'its archive was asked of the repository'
+
+            # Review 4, M8: a file's name in an archive is one word. A line end in it gave
+            # its node tags of the sender's choosing (`installed` among them); the archive
+            # is refused whole and nothing of it stays. An index row whose digest is no
+            # digest is left out.
+            evil = package(folder, 'evilpkg', '1.0.0', {'evil-tool\ninstalled': b'never installed\n'})
+            index(v1, huge, evil, ['badrow', '1.0.0', 'program', 'badrow-1.0.0.tar', '10', 'abc'])
+            text = said(sl, 'pkg install evilpkg', 120)
+            line = next((l for l in text.splitlines() if 'control character' in l), None)
+            print('pkg-faults: a name with a line end in it:', line, flush=True)
+            assert line, 'an archive with a line end in a file name was not refused for it:\n' + text
+            sl.read_for(2)
+            assert '0 node(s)' in said(sl, 'store find origin:evilpkg'), 'nodes of the refused archive are in the store'
+            assert not incoming(sl), 'the refused archive left nodes tagged incoming'
+            text = said(sl, 'pkg install badrow', 60)
+            assert b'pkgd: index row' in sl.data and b'is left out' in sl.data, 'the row with a digest of 3 characters was not left out'
+            assert 'installed badrow' not in text, text
+            print('pkg-faults: an index row whose digest is no digest is left out:', next((l for l in text.splitlines() if 'badrow' in l and 'pkg install' not in l), '(no line)'), flush=True)
 
             # The connection ends half way through version 2.
             index(v2, huge)

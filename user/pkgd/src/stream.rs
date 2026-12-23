@@ -263,6 +263,12 @@ impl Install {
         let short_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
         let raw = if long.is_empty() { &hdr[..short_end] } else { &long[..long.iter().position(|&b| b == 0).unwrap_or(long.len())] };
         let fname = core::str::from_utf8(raw).map_err(|_| bad())?.trim_start_matches("./");
+        // A name is one printable word (review 4, M8): the store splits a node's tags at
+        // line ends, and a name with one in it (`netd\ninstalled`) gave its node tags of
+        // the sender's choosing, `installed` among them, before a byte was verified.
+        if fname.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(alloc::format!("{}: a file's name in the archive has a space or a control character in it", self.name));
+        }
         let regular = typeflag == b'0' || typeflag == 0;
         if !regular || fname.is_empty() || fname == "package.toml" || size == 0 {
             self.at = if size + pad == 0 { At::Header } else { At::Skip { left: size + pad } };
@@ -299,6 +305,10 @@ impl Install {
             return Err(alloc::format!("{}: the archive ends inside a file", self.name));
         }
         let got = crate::hex(self.hasher.finalize().as_bytes());
+        // (A digest of another length is no digest: it was sliced below, review 4 L11.)
+        if digest.len() != 64 {
+            return Err(alloc::format!("{}: the index's digest is not 64 hex digits", self.name));
+        }
         if got != digest {
             return Err(alloc::format!("{}: BLAKE3 mismatch (got {}.., index {}..)", self.name, &got[..12], &digest[..12]));
         }
