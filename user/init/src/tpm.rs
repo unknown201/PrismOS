@@ -198,6 +198,28 @@ pub fn close() {
     }
 }
 
+/// For tests (the hypervisor's `opt/prism/tpm-unseal-again` = 1, so never on a machine):
+/// after `close`, ask the TPM for the slot's secret once more and say what it answered.
+/// What must come back is a policy failure: the slot's policy names a PCR that no longer
+/// has the value it was sealed to.
+pub fn unseal_again() {
+    let Some(sealed) = crate::host::internal(SLOT).and_then(|t| Sealed::from_text(&t)) else {
+        dprintln!("init: test: no TPM slot to unseal a second time");
+        return;
+    };
+    let Some(mut tpm) = Crb::open() else {
+        dprintln!("init: test: no TPM to unseal a second time");
+        return;
+    };
+    match prism_tpm::unseal(&mut tpm, &sealed) {
+        Ok(_) => dprintln!("init: test: A SECOND UNSEAL IN THIS START GAVE THE SECRET: the unseal is not closed"),
+        Err(prism_tpm::Error::Tpm(code)) if code & 0xFF == prism_tpm::RC_POLICY_FAIL & 0xFF || code == prism_tpm::RC_VALUE_PCR => {
+            dprintln!("init: test: a second unseal in this start is refused by the TPM: policy failure (TPM code {code:#x})")
+        }
+        Err(e) => dprintln!("init: test: a second unseal in this start failed otherwise ({e:?})"),
+    }
+}
+
 /// Forget the slot (`unlock = person`).
 pub fn forget() {
     if crate::host::internal(SLOT).is_some() {

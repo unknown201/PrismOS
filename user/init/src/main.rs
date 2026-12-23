@@ -409,6 +409,9 @@ fn main(_arg: u64) {
     }
     // The secret was unsealed, or sealed, for the one time of this start.
     tpm::close();
+    if fw_cfg_file("opt/prism/tpm-unseal-again").as_deref().map(|t| t.trim_ascii()) == Some(b"1") {
+        tpm::unseal_again();
+    }
     {
         let mut g = SUP.lock();
         let s = g.as_mut().unwrap();
