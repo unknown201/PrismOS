@@ -4,7 +4,9 @@ Security review 4, M5, option C. The owner's decision of 2026-12-23: an edited k
 the boot partition must stop the TPM from unlocking the disks; a person unlocks once after
 tampering, and after an OS update the machine cannot foresee.
 
-Status: design, with the coordinator's answers of 2026-12-23 worked in (the stub behind a
+Status: built on branch `sec5-tpm-measured`, behind the build switch; proven here as
+far as a PC without a software TPM can (see "What was run"), and not yet run on a TPM.
+The design has the coordinator's answers of 2026-12-23 worked in (the stub behind a
 build switch that is off; a person unlocks once to move a TPM-unlocking machine over; the
 counter moves on at the new kernel's first start).
 
@@ -101,18 +103,20 @@ slot is sealed ahead for an update. For a slot of the old kind it extends as tod
 
 There are three ways the measured files change.
 
-1. **A kernel package** (`pkg update`, the machine running and unlocked: pkgd writes the
-   new kernel into its slot on the boot partition, `user/pkgd/src/main.rs:73`). Before it
-   writes, pkgd tells init the new kernel's digest. init computes the PCR 9 the next start
-   will have (new kernel, the other three files as they are), reads PCRs 0, 4 and 7, and
-   seals the secret to those values: a second slot, `tpm-slot-next`, beside the first.
-   The policy for values other than the current ones is computed in init, not by the TPM
-   (`prism-tpm`: the policy digest is a SHA-256 over the PCR selection and the digest of
-   the PCR values; a unit test compares it with what a TPM computes for the current
-   values). At the next start init tries each slot it has; the one that opens is kept,
-   sealed afresh under what the TPM now reports, and the others are dropped. If the
-   kernel write fails the first slot is still good.
-   Nobody has to unlock.
+1. **A kernel package** (`pkg install kernel`, `pkg update`, the machine running and
+   unlocked: pkgd writes the new kernel into its slot on the boot partition,
+   `user/pkgd/src/main.rs`). Right after the write pkgd tells init (`svc::BOOT_CHANGED`,
+   taken from the machine's services only). init hashes the four files as they now are
+   on the boot partition, works out the PCR 9 the next start will have, reads PCRs 0, 4
+   and 7 from the TPM, and seals the secret to those values: a second slot,
+   `tpm-slot-next`, beside the first. pkgd hands init no digest: init reads the disk
+   itself. The policy for values that are not the current ones needs no arithmetic of
+   our own: a trial session's PolicyPCR takes the digest it is given. At the next start
+   init tries the slot, then the one sealed ahead; the one that opens is sealed afresh
+   under what the TPM now reports and the other is dropped. If the new kernel is never
+   started the first slot is still good. A power cut between the kernel's write and the
+   seal (some seconds: init reads 35 MiB of the boot partition) costs one unlock by a
+   person. Nobody has to unlock otherwise.
 2. **A new boot image written from outside** (a deploy that flashes the head of the disk:
    partition table and the whole boot partition). The machine cannot foresee it and is
    usually off. The image carries a `host` file of zeros (`tools/xtask/src/image.rs`),
@@ -134,6 +138,9 @@ Found while building E: someone who copied the boot partition earlier puts the c
 slot included, and the TPM honours it. The same replay would undo this work: put back the
 old kernel and its old slot.
 
+Measured slots only: a machine whose image has no first stage seals as it did, with no
+counter (the switch is off: nothing changes there).
+
 A TPM has counters that only count up and survive everything but a TPM clear. init
 defines one (an NV index of the counter kind; reading and incrementing need no secret,
 defining needs the TPM owner's authorization, which is empty on a TPM nobody has taken
@@ -148,13 +155,15 @@ ownership of). Every slot's policy says "PCRs are these **and** the counter read
   the restart; then a power cut between the increment and the restart, or a kernel write
   that failed after it, costs one unlock by a person.
 - `unlock = person`: the slot is removed and the counter incremented.
-- A power cut between "write the slot" and "increment" leaves either the old slot valid
-  or the new one; between "increment" and nothing leaves none: a person unlocks once.
+- A power cut between "write the slot" and "increment" leaves a slot that names a value
+  the counter never reached: a person unlocks once. (The window is two TPM commands.)
 - Deleting the counter and making a new one does not help an attacker: a TPM starts a new
   counter at the highest value any counter on it ever had.
 - A TPM whose owner authorization is set (the counter cannot be defined): the slot is
   sealed without the counter and init says once that an older slot would still be
   honoured.
+- Whatever reaches the TPM on the running machine can move the counter on. That opens
+  nothing: it costs one unlock by a person.
 
 ## What the owner sees when the TPM refuses
 
@@ -170,9 +179,15 @@ answer), and a refusal ends in the unlock page.
   - "this slot is older than the newest one this TPM was given: the boot partition was
     put back from a copy" (the counter is ahead);
   - "another TPM, or it was cleared" (as today).
-- On the unlock page: the same sentence above the unlock form. (webd's setup page shows
-  a state today; a reason line is new.)
-- In the audit trail once the store is open: that the TPM refused, and why.
+- On the unlock page: the same sentence above the unlock form, for the passkey unlock
+  and for the join key (setup mode's `why`).
+- Not built: an entry in the audit trail. When init knows the reason authd is not
+  running, and init cannot wait on authd later without a risk of each waiting on the
+  other. The console line is in the serial log and on the screen.
+
+To say which measurement changed, init keeps the PCR values the slot was sealed to in
+the host record (`tpm-sealed-to`). It is used for the sentence only; a changed line
+there changes what is said, not what opens.
 
 After the person unlocks, init seals a new slot (unless `unlock = person`), and the next
 start needs nobody.
@@ -204,31 +219,72 @@ start needs nobody.
 | the stub | `boot/prism-boot` (new) | written here (security thread); tested on swtpm and on metal by the roadmap thread |
 | the loader | rust-osdev `bootloader`, unchanged, now at `loader.efi` | third party |
 | the image: stub as `bootx64.efi`, loader beside it | `tools/xtask/src/image.rs` | written here; the merge owner and the deploy thread should look at it, since every image changes |
-| policy digest in software, PCR read, the counter (define, read, increment, PolicyNV) | `crates/prism-tpm` | here |
+| PCR read, the counter (define, read, increment, PolicyNV), a policy for PCR values given | `crates/prism-tpm` | here |
 | slots, re-seal, messages | `user/init/src/tpm.rs`, `main.rs` | here |
-| "a kernel is about to be written" | `user/pkgd/src/main.rs`, one request to init | here |
+| "the kernel on the boot partition was replaced" | `user/pkgd/src/main.rs`, one request to init (`svc::BOOT_CHANGED`) | here |
 | the reason on the unlock page | `user/webd` setup page | here |
-| swtpm scenario | `tools/fixtures/tpm-unlock.sh` | the roadmap thread runs it; the steps are written here |
+| swtpm scenario | `tools/fixtures/tpm-measured.sh`, `tools/tpm_measured_prepare.py` | written here and never run; the roadmap thread runs it |
 
-## Tests
+## What was run, and what was not
 
-Here (no TPM on this PC):
-- unit tests: PCR 9 from four files; the policy digest for given PCR values and a counter
-  value against vectors (and against a TPM's own answer in the swtpm example);
-  the slot's text with a counter; which slot is tried and what is said for each refusal,
-  with a simulated transport.
-- QEMU: every image starts through the stub; the regression set in both linuxd modes;
-  no TPM line and no change for a machine without a slot.
+On this PC (QEMU with WHPX, no TPM), both with and without `PRISM_BOOT_STUB=1`:
 
-For the roadmap thread, added to `tools/fixtures/tpm-unlock.sh`:
-1. unchanged image: unlocks by itself;
-2. one byte of `kernel-x86_64` changed on the boot partition: no unlock, the "kernel or
-   boot image" line, the unlock page; a person unlocks, the next start unlocks by itself;
-3. the same for `ramdisk`;
-4. a kernel package installed, restart: unlocks by itself, one slot left;
-5. the boot partition put back from a copy taken before step 4: no unlock, the "older
-   slot" line;
-6. the second unseal in one start is still refused (the existing hook).
+- `cargo test -p prism-tpm`: PCR 9 from digests; the PCR read, counter read, define and
+  increment commands byte for byte; a slot's text with and without a counter.
+- `tools/test_boot_measure.py`: init's hashes of the loader, the kernel's slot, the
+  ramdisk and the settings, and its PCR 9, are the ones Python gets from the files the
+  image was made of; after a kernel package, the kernel's hash and PCR 9 are the new
+  kernel's. init takes 8 s for it (it reads the boot partition a sector a request); it
+  does so only when it seals: after a person unlocked, at a kernel package, and at the
+  start after one. An ordinary start by the TPM reads no file.
+- `tools/test_kernel_package.py`: a kernel package on a machine without a TPM slot: init
+  is told, does nothing, no slot appears, the machine restarts from the new kernel.
+- `tools/test_unlock_person.py` and the regression set: no change without a slot.
+- Every start with the switch on goes through the first stage ("no TPM: nothing is
+  measured").
+
+Not run by anyone yet, because it needs a TPM:
+
+- the first stage's measuring (`HashLogExtendEvent`), and that the firmware's hashes
+  through it are the ones init works out;
+- every new TPM command against a TPM (PCR read, the counter, PolicyNV, PolicyPCR with
+  a given digest). `cargo run -p prism-tpm --example swtpm` checks them alone, in a
+  minute, before the long scenario;
+- init's slots: sealing, opening, sealing ahead, the refusal sentences.
+
+For the roadmap thread: `tools/fixtures/tpm-measured.sh` (a scenario of its own beside
+`tpm-unlock.sh`, which stays as it is for images without the first stage);
+`tools/tpm_measured_prepare.py` gives it the two offsets and the package repository.
+
+1. key from the host, kept: measured, sealed to PCRs 0, 4, 7, 9 and the counter, closed;
+2. unchanged image: unlocks by itself;
+3. one byte of `kernel-x86_64` changed: no unlock, the "kernel or boot image" line;
+4. the same for `ramdisk`;
+5. put right: unlocks again; a kernel package is installed: sealed ahead;
+6. restart: unlocks from the slot sealed ahead, seals afresh, the counter moves on;
+7. once more: unlocks from the one slot left;
+8. the boot partition put back from the copy taken in 5: no unlock, the "older slot" line.
+
+To watch there: the firmware must offer the TCG2 protocol (else the first stage says
+"no TPM"); PCR 9 must be zero when the first stage starts (init works it out from zero;
+a firmware that extends PCR 9 itself makes every start "not measured", which is said
+and safe, and would need the event log read); how long hashing takes without
+acceleration.
+
+## A copy of the boot partition from before the move
+
+A machine that unlocked by TPM before it had the first stage has had a slot that names
+no kernel and no counter. The TPM cannot be told to forget it. Someone who copied the
+boot partition then, and puts that copy back (old loader, old slot, any kernel), still
+gets the secret from the TPM: for that copy nothing has changed.
+
+- A machine installed with the first stage from its first seal never had such a slot.
+- If the machine's own init starts from such a copy, it says so loudly and removes the
+  slot (the store remembers that this machine seals measured slots only). An edited
+  kernel would not.
+- What ends it: clearing the TPM in the firmware's setup once the machine has moved
+  over (every slot of before dies with the TPM's old seed), then a person unlocks once.
+  init does not clear a TPM by itself.
 
 ## Decided (coordinator, 2026-12-23)
 
@@ -238,3 +294,10 @@ For the roadmap thread, added to `tools/fixtures/tpm-unlock.sh`:
    window above).
 3. The stub is placed only with `PRISM_BOOT_STUB=1`; the regression set runs with and
    without it.
+
+## Open
+
+1. Machines that unlocked by TPM before the move: clear the TPM by hand afterwards
+   (section above), or accept that a boot partition copied before the move still opens.
+   Today that is the roadmap thread's test machines only, as far as I know.
+2. The audit trail entry for a refusal (not built, see above).
