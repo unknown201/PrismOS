@@ -193,7 +193,11 @@ pub fn step(step: &str, code: &str, rest: &str) -> Option<Result<String, String>
         "unlock-options" => unlock_options(),
         "unlock-passkey" => unlock_passkey(code, rest),
         // Where the node stands: `blank`, `locked`, `nodisk <sectors>` (or `ready`).
-        "node" => check_current(code).and_then(|_| init_call("state")).map(|s| alloc::format!("state: {}\n", s.trim())),
+        // And, on a machine whose TPM was asked and kept the secret back, why (`why: ...`).
+        "node" => check_current(code).and_then(|_| init_call("state")).map(|s| {
+            let why = tpm_refusal();
+            alloc::format!("state: {}\n{}", s.trim(), if why.is_empty() { String::new() } else { alloc::format!("why: {why}\n") })
+        }),
         "install" => check_current(code).and_then(|_| {
             if rest.trim() != "erase" { return Err("confirm erasing the target disk first".into()); }
             init_call("install")
@@ -407,7 +411,13 @@ fn unlock_options() -> Result<String, String> {
         return Err(String::from("this node is unlocked"));
     }
     let slots: Vec<String> = r.slots.iter().map(|(_, id, salt, _)| alloc::format!("{{\"id\":\"{}\",\"salt\":\"{}\"}}", http::b64url(id), http::b64url(salt))).collect();
-    Ok(alloc::format!("{{\"rpId\":\"{}\",\"slots\":[{}]}}", r.site, slots.join(",")))
+    Ok(alloc::format!("{{\"rpId\":\"{}\",\"slots\":[{}],\"why\":\"{}\"}}", r.site, slots.join(","), tpm_refusal()))
+}
+
+/// Why this machine's TPM did not unlock it by itself (init's sentence), if it was asked:
+/// one line of plain characters, so it stands in a JSON string as it is.
+fn tpm_refusal() -> String {
+    init_call("why").unwrap_or_default().trim().chars().filter(|c| (' '..='~').contains(c) && !matches!(c, '"' | '\\')).take(300).collect()
 }
 
 /// The passkey's credential id and its PRF output for the slot's salt: the slot opens, and
