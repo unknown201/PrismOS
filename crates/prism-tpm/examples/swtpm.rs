@@ -10,7 +10,9 @@
 //!
 //! Seals a secret to PCRs 0, 4 and 7, unseals it, checks that a changed PCR refuses it,
 //! that the sealed parts survive as text, and that damaged parts are refused. Prints
-//! `tpm: OK` or panics.
+//! Then the measured kind (security review 4, M5 C): a slot tied to the TPM's counter
+//! opens only while the counter reads what it names, and a slot sealed ahead to a PCR 9
+//! that does not exist yet opens once PCR 9 gets there. Prints `tpm: OK` or panics.
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
@@ -31,6 +33,48 @@ impl Transport for Socket {
         s.read_exact(&mut answer[10..]).map_err(|e| e.to_string())?;
         Ok(answer)
     }
+}
+
+/// The measured kind of slot: PCRs 0, 4, 7 and 9, and the counter.
+fn measured(t: &mut Socket, secret: &[u8]) {
+    let refused = |r: prism_tpm::Result<Vec<u8>>, when: &str| match r {
+        Err(Error::Tpm(code)) => code,
+        other => panic!("{when}: not refused: {other:?}"),
+    };
+    let pcrs = 1 << 0 | 1 << 4 | 1 << 7 | 1 << prism_tpm::PCR_BOOT;
+    let now = prism_tpm::pcr_read(t, pcrs).expect("read PCRs 0, 4, 7, 9");
+    assert_eq!(now.len(), 4);
+    println!("tpm: PCRs read; PCR 9 is {:02x}{:02x}..", now[3][0], now[3][1]);
+    // The counter: made at its first use, and from then on only counting up.
+    let n = match prism_tpm::counter_read(t).expect("read the counter") {
+        Some(n) => n,
+        None => prism_tpm::counter_increment(t).expect("make the counter"),
+    };
+    assert_eq!(prism_tpm::counter_read(t).expect("read the counter again"), Some(n));
+    println!("tpm: the counter reads {n}");
+    // A slot for the counter's next value: dead until the counter is there.
+    let slot = prism_tpm::seal_to(t, secret, pcrs, None, Some(n + 1)).expect("seal for the counter's next value");
+    assert_eq!(Sealed::from_text(&slot.to_text()).as_ref(), Some(&slot));
+    let code = refused(prism_tpm::unseal(t, &slot), "a slot for a counter value not reached");
+    assert_eq!(code, prism_tpm::RC_POLICY, "the counter's refusal is the policy command's own");
+    assert_eq!(prism_tpm::counter_increment(t).expect("count"), n + 1);
+    assert_eq!(prism_tpm::unseal(t, &slot).expect("unseal with the counter there"), secret);
+    println!("tpm: a slot tied to counter {} is refused before ({code:#x}) and opens once the counter is there", n + 1);
+    // Sealed ahead: to the PCR 9 one more measurement will give, the others as they are.
+    let more = [0x33u8; 32];
+    let next = prism_tpm::sha256(&[&now[3], &more]);
+    let ahead = prism_tpm::seal_to(t, secret, pcrs, Some(&prism_tpm::pcr_digest(&[now[0], now[1], now[2], next])), Some(n + 1)).expect("seal ahead");
+    let code = refused(prism_tpm::unseal(t, &ahead), "a slot sealed ahead, before its measurement exists");
+    prism_tpm::extend(t, prism_tpm::PCR_BOOT, &more).expect("extend PCR 9");
+    assert_eq!(prism_tpm::pcr_read(t, 1 << prism_tpm::PCR_BOOT).expect("read PCR 9"), vec![next], "PCR 9 is not what was worked out for it");
+    assert_eq!(prism_tpm::unseal(t, &ahead).expect("unseal the slot sealed ahead"), secret);
+    let old = refused(prism_tpm::unseal(t, &slot), "the slot of the measurement before");
+    println!("tpm: a slot sealed ahead is refused before ({code:#x}), opens once PCR 9 is what was worked out, and the earlier slot is refused then ({old:#x})");
+    // The counter moves on: every slot that names an earlier value is dead for good.
+    assert_eq!(prism_tpm::counter_increment(t).expect("count on"), n + 2);
+    let code = refused(prism_tpm::unseal(t, &ahead), "a slot older than the counter");
+    assert_eq!(code, prism_tpm::RC_POLICY);
+    println!("tpm: after the counter moved on, the slot is refused ({code:#x})");
 }
 
 fn main() {
@@ -87,5 +131,6 @@ fn main() {
         Err(Error::Tpm(code)) => println!("tpm: closed: the secret is refused until a reset (response code {code:#x})"),
         other => panic!("after close the secret was not refused: {other:?}"),
     }
+    measured(&mut t, &secret);
     println!("tpm: OK");
 }
