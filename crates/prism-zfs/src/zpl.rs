@@ -1084,7 +1084,7 @@ impl Writer {
                 let (object, offset, length) = (w(0)?, w(1)?, w(2)? as usize);
                 let pointer = crate::blkptr::BlkPtr::parse(record.body.get(32..160).ok_or(Error::Corrupt("intent log: a write record cut short"))?)?;
                 // The data is in the record, or (a large write) in a block of its own.
-                let data = if pointer.is_hole() { record.body.get(160..160 + length).ok_or(Error::Corrupt("intent log: a write without its data"))?.to_vec() } else { pointer.read(&mut *disks)? };
+                let data = if pointer.is_hole() { 160usize.checked_add(length).and_then(|end| record.body.get(160..end)).ok_or(Error::Corrupt("intent log: a write without its data"))?.to_vec() } else { pointer.read(&mut *disks)? };
                 if data.len() < length {
                     return Err(Error::Corrupt("intent log: a write longer than its data"));
                 }

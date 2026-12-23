@@ -139,7 +139,16 @@ pub fn read(disks: &mut dyn Disks, header: &[u8], synced: u64) -> Result<Log> {
     let (claim_txg, replayed) = (le64(header, 0), le64(header, 8));
     let mut log = Log::default();
     let mut bp = BlkPtr::parse(&header[16..])?;
+    // Where the chain's blocks are: a block that points at itself, or back at an earlier
+    // one, verifies like any other and would be read again without end (review 4, L1).
+    let mut seen = alloc::collections::BTreeSet::new();
     while let Some(block) = block(disks, &bp)? {
+        if let Kind::Stored(dvas) = &bp.kind
+            && let Some(dva) = dvas.first()
+            && !seen.insert((dva.vdev, dva.offset))
+        {
+            return Err(Error::Corrupt("intent log: a chain that comes back to one of its blocks"));
+        }
         // A log that OpenZFS claimed at an import and did not finish replaying ends at
         // the marks it left; that state is not handled here.
         if claim_txg != 0 {
@@ -192,4 +201,57 @@ pub fn describe(record: &Record) -> String {
         other => format!("kind {other}"),
     };
     format!("seq {} txg {} {} {what}", record.seq, record.txg, record.name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blkptr::Dva;
+
+    struct OneBlock(Vec<u8>, usize);
+
+    impl Disks for OneBlock {
+        fn read(&mut self, _vdev: u64, _offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.1 += 1;
+            buf.copy_from_slice(&self.0);
+            Ok(())
+        }
+    }
+
+    /// A log block whose pointer to the next block is the pointer to itself: it verifies,
+    /// and the chain is refused at its second visit, not read 2^20 times (review 4, L1).
+    #[test]
+    fn a_chain_that_points_at_itself_is_refused() {
+        let salt = [7u64, 8, 9, 10];
+        let bp = BlkPtr {
+            kind: Kind::Stored(vec![Dva { vdev: 0, offset: 0x10000, asize: 4096, gang: false }]),
+            lsize: 4096,
+            psize: 4096,
+            compression: blkptr::COMPRESS_OFF,
+            checksum_kind: CHECKSUM_ZILOG2,
+            object_type: 0,
+            level: 0,
+            birth: 5,
+            fill: 0,
+            checksum: salt,
+            dedup: false,
+        };
+        let mut block = vec![0u8; 4096];
+        block[8..136].copy_from_slice(&bp.encode().unwrap());
+        block[136..144].copy_from_slice(&(CHAIN_HEADER as u64).to_le_bytes());
+        block[144..152].copy_from_slice(&TAIL_MAGIC.to_le_bytes());
+        for (i, w) in salt.iter().enumerate() {
+            block[152 + i * 8..160 + i * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let sum = fletcher::fletcher4(&block);
+        for (i, w) in sum.iter().enumerate() {
+            block[152 + i * 8..160 + i * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut header = vec![0u8; HEADER_BYTES];
+        header[16..144].copy_from_slice(&bp.encode().unwrap());
+        let mut disk = OneBlock(block, 0);
+        let r = read(&mut disk, &header, 0);
+        assert!(matches!(r, Err(Error::Corrupt(m)) if m.contains("comes back")), "{:?}", r.map(|l| l.blocks.len()));
+        assert_eq!(disk.1, 2, "the block is read twice, then the chain is refused");
+    }
 }

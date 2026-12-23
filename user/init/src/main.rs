@@ -1111,6 +1111,9 @@ fn serve(ep: CapSlot) -> ! {
         let label = msg.label();
         // (ZFS_TAKEOVER's words and host name likewise.)
         let (word0, word1) = (msg.word(0), msg.word(1));
+        // HOST's text longer than what is read below would be kept cut short and
+        // reported as kept (review 4, L12).
+        let host_long = label == svc::HOST && word0 as usize > scratch.len();
         let start_name = if label == svc::ZFS_TAKEOVER {
             let n = msg.bytes_at(2, &mut scratch);
             String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim())
@@ -1246,6 +1249,7 @@ fn serve(ep: CapSlot) -> ! {
                     _ => ipc::Message::new(1).bytes(b"the share service did not list the pools"),
                 }
             }
+            svc::HOST if host_long => ipc::Message::new(1).bytes(b"too long: a setting's line is 256 bytes at most; nothing was changed"),
             svc::HOST => {
                 match host::request(&start_name) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),

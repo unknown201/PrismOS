@@ -3114,7 +3114,10 @@ fn serve(ep: CapSlot) -> ! {
                 }
             }
             net::TCP_KEEPALIVE => {
+                // An idle time is a second at least: a probe a millisecond a connection is a
+                // flood of the caller's making (review 4, L13). Linux counts in seconds.
                 let (h, idle, timeout) = (msg.word(0) as usize, msg.word(1).min(u32::MAX as u64), msg.word(2).min(u32::MAX as u64));
+                let idle = if idle != 0 { idle.max(1000) } else { 0 };
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
                 match net_of(node, vifs, my_net) {

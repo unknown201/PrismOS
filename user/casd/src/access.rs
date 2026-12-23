@@ -607,6 +607,10 @@ impl Access {
 
     pub fn set_usage(&mut self, all: Vec<(u32, u64, u64)>) {
         self.usage = all.into_iter().map(|(o, b, n)| (o, (b, n))).collect();
+        // The count leaves out nodes removed while open (and a restored snapshot may have
+        // brought one back as a live node): their last close has nothing to give back
+        // any more, or the owner would be credited twice (review 4, L14).
+        self.removed_open.clear();
     }
 
     /// (bytes, nodes) an owner keeps here.
