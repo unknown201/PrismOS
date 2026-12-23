@@ -886,7 +886,9 @@ impl Store {
     pub fn rollback(&self, ident: &str) -> R<Option<u64>> {
         let current = self.installed(ident)?;
         let mut best: Option<(u64, u64)> = None;
-        for id in self.find(&alloc::format!("{ident} -installed"))? {
+        // (Not one that is still arriving: review 4, M8. A rollback during a download
+        // made the half-received file the installed one.)
+        for id in self.find(&alloc::format!("{ident} -installed -incoming"))? {
             let st = self.stat(id)?;
             if Some(id) != current && best.is_none_or(|(c, _)| st.created > c) {
                 best = Some((st.created, id));

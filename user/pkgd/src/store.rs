@@ -42,7 +42,7 @@ pub struct Record {
     pub files: usize,
 }
 
-const KINDS: [&str; 9] = ["program", "command", "service", "linux", "ui", "kernel", "manifest", "firmware", "cuda"];
+pub(crate) const KINDS: [&str; 9] = ["program", "command", "service", "linux", "ui", "kernel", "manifest", "firmware", "cuda"];
 
 pub(crate) fn version_tag(v: &str) -> Option<String> {
     (v != "-" && !v.is_empty()).then(|| alloc::format!("version:{v}"))
