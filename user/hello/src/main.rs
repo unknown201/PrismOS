@@ -1470,8 +1470,9 @@ fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
 
 const ANON_PAGES: u64 = 256;
 /// What an object's page tree costs its pool besides its pages (D4), for one of up to 1024
-/// pages: the top table 2 frames, a middle one 2, a leaf 1.
-const ANON_TABLES: u64 = 5;
+/// pages: a middle table 2 frames, a leaf 1 (the top level is a short list on the kernel
+/// heap, not a table of frames).
+const ANON_TABLES: u64 = 3;
 const ANON_ROUNDS: u64 = 4;
 static ANON_VA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static ANON_DONE: AtomicU64 = AtomicU64::new(0);
