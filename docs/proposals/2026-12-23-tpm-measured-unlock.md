@@ -28,7 +28,7 @@ counter moves on at the new kernel's first start).
 |---|---|---|---|
 | firmware, its settings | 0, 7 | the firmware | as today |
 | `bootx64.efi` (new: our stub, below) | 4 | the firmware | as today: the firmware measures what it starts |
-| the rust-osdev loader (`efi/boot/loader.efi`) | 9 | the stub | the stub is in PCR 4 |
+| the rust-osdev loader (`loader.efi`, beside the kernel) | 9 | the stub | the stub is in PCR 4 |
 | `kernel-x86_64` (the whole 4 MiB slot) | 9 | the stub | |
 | `ramdisk` | 9 | the stub | |
 | `boot.json` (the loader's optional settings), or a fixed word when there is none | 9 | the stub | |
@@ -52,7 +52,7 @@ fork of a third-party crate; a stub in front of it does not.
 which the toolchain already has): it is `efi/boot/bootx64.efi`. It reads the four files
 from the volume it was started from, measures each with the firmware's TCG2 protocol
 (`HashLogExtendEvent` into PCR 9, in the order above, one event each), then starts
-`efi/boot/loader.efi` with `LoadImage` and `StartImage`. The loader reads the same files
+`loader.efi` with `LoadImage` and `StartImage`, from the bytes it measured. The loader reads the same files
 again a moment later; nothing can change them in between. With no TPM (no TCG2 protocol)
 it measures nothing and starts the loader. If it cannot read a file it says so on the
 screen and the serial line and starts the loader anyway: a missing measurement can only
@@ -202,7 +202,7 @@ start needs nobody.
 | Part | Where | Owner |
 |---|---|---|
 | the stub | `boot/prism-boot` (new) | written here (security thread); tested on swtpm and on metal by the roadmap thread |
-| the loader | rust-osdev `bootloader`, unchanged, now at `efi/boot/loader.efi` | third party |
+| the loader | rust-osdev `bootloader`, unchanged, now at `loader.efi` | third party |
 | the image: stub as `bootx64.efi`, loader beside it | `tools/xtask/src/image.rs` | written here; the merge owner and the deploy thread should look at it, since every image changes |
 | policy digest in software, PCR read, the counter (define, read, increment, PolicyNV) | `crates/prism-tpm` | here |
 | slots, re-seal, messages | `user/init/src/tpm.rs`, `main.rs` | here |

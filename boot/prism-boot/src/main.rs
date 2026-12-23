@@ -4,7 +4,7 @@
 //! The firmware measures this program into PCR 4. It measures what starts next into PCR 9
 //! through the firmware's TCG2 protocol, one event each and in this order:
 //!
-//! 1. `efi/boot/loader.efi`: the boot loader proper (rust-osdev `bootloader`, unchanged);
+//! 1. `loader.efi`: the boot loader proper (rust-osdev `bootloader`, unchanged);
 //! 2. `kernel-x86_64`: the kernel's whole slot;
 //! 3. `ramdisk`: init and every service that runs before the store is open;
 //! 4. `boot.json`, the loader's optional settings, or [`NO_SETTINGS`] when there is none.
@@ -225,12 +225,12 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *const u8) -> Status {
     if opened != 0 || root.is_null() {
         return fail(&fw, "the boot volume could not be opened");
     }
-    let Some((loader, loader_len)) = read(&fw, root, w!("efi\\boot\\loader.efi")) else { return fail(&fw, "efi/boot/loader.efi could not be read") };
+    let Some((loader, loader_len)) = read(&fw, root, w!("loader.efi")) else { return fail(&fw, "loader.efi could not be read") };
 
     match fw.locate(&TCG2) {
         None => fw.say("prism-boot: no TPM: nothing is measured"),
         Some(tcg) => {
-            let mut done = measure(tcg, loader, loader_len, b"efi/boot/loader.efi");
+            let mut done = measure(tcg, loader, loader_len, b"loader.efi");
             for (name, label) in [(&w!("kernel-x86_64")[..], &b"kernel-x86_64"[..]), (&w!("ramdisk")[..], &b"ramdisk"[..])] {
                 match read(&fw, root, name) {
                     Some((data, len)) => {
@@ -261,7 +261,7 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *const u8) -> Status {
     // SAFETY: entry 22 is LoadImage(boot policy, parent, device path, source, size, image).
     let s = unsafe { fw.service::<extern "efiapi" fn(u8, Handle, *mut c_void, *mut u8, usize, *mut Handle) -> Status>(22)(0, image, null_mut(), loader, loader_len, &mut child) };
     if s != 0 || child.is_null() {
-        return fail(&fw, "the firmware did not take efi/boot/loader.efi as a program");
+        return fail(&fw, "the firmware did not take loader.efi as a program");
     }
     let Some(theirs) = fw.protocol(child, &LOADED_IMAGE) else { return fail(&fw, "no loaded-image protocol for the loader") };
     // SAFETY: as above; an image loaded from memory has no device, and is given ours.

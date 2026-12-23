@@ -156,8 +156,8 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
     let stub = boot_stub_wanted().then(|| ensure_boot_stub(out_img.parent().expect("the image's folder")));
     if let Some(stub) = &stub {
         files[0] = ("efi/boot/bootx64.efi", stub);
-        files.push(("efi/boot/loader.efi", efi_loader));
-        println!("xtask: PRISM_BOOT_STUB=1: efi/boot/bootx64.efi is prism-boot (it measures, then starts efi/boot/loader.efi)");
+        files.push(("loader.efi", efi_loader));
+        println!("xtask: PRISM_BOOT_STUB=1: efi/boot/bootx64.efi is prism-boot (it measures, then starts loader.efi)");
     }
     create_fat(&files, &fat_path, ESP_MIB * 1024 * 1024);
     let meta_start = create_gpt(&fat_path, out_img);

@@ -36,7 +36,7 @@ impl prism_esp::Sectors for Esp {
 }
 
 /// Lines init keeps for itself: not settings, not shown, not set from the console.
-const INTERNAL: [&str; 2] = [crate::tpm::SLOT, crate::credentials::LINE];
+const INTERNAL: [&str; 4] = [crate::tpm::SLOT, crate::tpm::NEXT, crate::tpm::SEALED_TO, crate::credentials::LINE];
 
 /// The lines of a record's bytes; nothing when it was never written (zeros) or is not one.
 fn parse(raw: &[u8]) -> Vec<(String, String)> {
@@ -62,6 +62,24 @@ fn record() -> Vec<(String, String)> {
         *r = Some(read.map(|raw| parse(&raw)).unwrap_or_default());
     }
     r.clone().unwrap()
+}
+
+/// The SHA-256 of the boot partition's file `name` as it is on the disk now (what a
+/// measured start's first stage hashes: tpm.rs). Read a sector at a time, never whole.
+pub fn esp_digest(name: &str) -> Result<[u8; 32], String> {
+    let fat = prism_esp::Fat::open(&mut Esp)?;
+    let file = fat.find(&mut Esp, name)?;
+    let (mut hash, mut left) = (prism_tpm::Hash::new(), file.size as usize);
+    for lba in fat.sectors(&mut Esp, file)? {
+        let sector = prism_esp::Sectors::read(&mut Esp, lba)?;
+        let n = left.min(512);
+        hash.update(&sector[..n]);
+        left -= n;
+    }
+    if left != 0 {
+        return Err(alloc::format!("{name}: the boot partition has fewer sectors of it than its size says"));
+    }
+    Ok(hash.finish())
 }
 
 /// Setting `name`: the hypervisor's, else the host record's, else None. A value in the
@@ -181,8 +199,8 @@ fn request_other(text: &str) -> Result<String, String> {
                 return Err(alloc::format!("{name} is not a host setting (svc host show lists them)"));
             }
             let value = words.collect::<Vec<_>>().join(" ");
-            if name == "unlock" && !matches!(value.as_str(), "" | "tpm" | "person") {
-                return Err(String::from("unlock is tpm (the machine unlocks itself, the default) or person (someone unlocks it at every start)"));
+            if name == "unlock" && !matches!(value.as_str(), "" | "tpm" | "person" | "tpm-unmeasured") {
+                return Err(String::from("unlock is tpm (the machine unlocks itself, the default), person (someone unlocks it at every start) or tpm-unmeasured (as tpm, and the slot may name no kernel again)"));
             }
             if name == "zfs-takeover" && !value.is_empty() {
                 return Err(String::from("zfs-takeover is not kept in the host record: a pool is taken over by an admin in the web interface (Storage, Take over), once, for the pool as its labels then say. Without a value this removes an old line"));
@@ -199,7 +217,7 @@ fn request_other(text: &str) -> Result<String, String> {
             // (`unlock`: the store remembers `person`, review 4 M5. Said here: `tpm`, or
             // the line removed at this console, is the owner's word; a line that is gone
             // at the next start is not.)
-            let more = if name == "unlock" { crate::remember_unlock(value == "person") } else { "" };
+            let more = if name == "unlock" { crate::remember_unlock(&value) } else { String::new() };
             Ok(if value.is_empty() {
                 alloc::format!("{name}: removed from the host record; in effect at the next start{more}")
             } else if host::weakens(name, &value) {

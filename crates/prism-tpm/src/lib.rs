@@ -41,6 +41,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 pub const RC_POLICY_FAIL: u32 = 0x99D;
 /// The PCR values changed (same meaning, raised by PolicyPCR itself in a real session).
 pub const RC_VALUE_PCR: u32 = 0x1C4;
+/// A policy command's own check failed: the counter does not read what the slot names.
+pub const RC_POLICY: u32 = 0x126;
 
 const ST_NO_SESSIONS: u16 = 0x8001;
 const ST_SESSIONS: u16 = 0x8002;
@@ -98,6 +100,22 @@ pub const NO_SETTINGS: &[u8] = b"PrismOS: no boot.json";
 pub const COUNTER: u32 = 0x0180_5052;
 /// NV_Read of an index nothing was written to yet (a counter never incremented).
 pub const RC_NV_UNINITIALIZED: u32 = 0x14A;
+
+/// A SHA-256 over what is given piece by piece (a file read sector by sector).
+pub struct Hash(sha2::Sha256);
+
+impl Hash {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Hash {
+        Hash(sha2::Digest::new())
+    }
+    pub fn update(&mut self, bytes: &[u8]) {
+        sha2::Digest::update(&mut self.0, bytes);
+    }
+    pub fn finish(self) -> [u8; 32] {
+        sha2::Digest::finalize(self.0).into()
+    }
+}
 
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     use sha2::Digest;

@@ -488,6 +488,13 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
     if e.kind == "kernel" {
         let kernel = files.iter().find(|(f, _)| f == "kernel-x86_64").map(|(_, d)| d.clone()).ok_or("kernel package has no kernel-x86_64")?;
         let (slot, clusters) = esp::write_kernel(&kernel)?;
+        // A machine whose TPM slot names the kernel seals ahead for this one (init reads
+        // what is on the boot partition now; review 4, M5 C). Others answer at once.
+        if let Ok(r) = ipc::Message::new(prism_abi::svc::BOOT_CHANGED).call(SVC) {
+            let mut said = [0u8; 200];
+            let n = r.bytes_at(0, &mut said);
+            dprintln!("pkgd: init: {}", core::str::from_utf8(&said[..n]).unwrap_or(""));
+        }
         dprintln!("pkgd: kernel {} written to the ESP ({} bytes, {clusters} sectors, slot {slot} bytes); reboot to run it", e.version, kernel.len());
         if let Err(err) = store::put_package(&e.name, &e.version, &e.kind, digest, &data) {
             dprintln!("pkgd: kernel package not stored: {err}");

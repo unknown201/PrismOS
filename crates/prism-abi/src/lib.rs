@@ -1497,6 +1497,9 @@ pub mod svc {
     /// capability's badge. Reply 0 and a sentence, or 1 and why not; either way an audit
     /// note (docs/proposals/2026-12-22-zfs-takeover.md).
     pub const ZFS_TAKEOVER: u64 = 10;
+    /// From a service of the machine: the kernel on the boot partition was replaced. A
+    /// machine whose TPM slot names the kernel seals ahead for the new one (review 4, M5 C).
+    pub const BOOT_CHANGED: u64 = 11;
     /// The machine's own settings ([`crate::host`]): bytes = `show`, or `set <name> <value>`
     /// (an empty value removes the line). Only the console's. Reply label 0 bytes = text;
     /// label 1 bytes = why not.
@@ -2647,7 +2650,7 @@ pub mod host {
     pub const BYTES: usize = 16 * 1024;
     /// The settings and what each is.
     pub const NAMES: [(&str, &str); 9] = [
-        ("unlock", "tpm (the default): the machine unlocks its store itself through its TPM; person: someone unlocks it at every start"),
+        ("unlock", "tpm (the default): the machine unlocks its store itself through its TPM; person: someone unlocks it at every start; tpm-unmeasured: as tpm, and a machine that sealed to a measured kernel goes back to a slot that names none"),
         ("zfs-writable", "the ZFS pools and datasets this machine may write (none: all read-only)"),
         ("zfs-takeover", "from a hypervisor only, <guid>@<host>/<txg>: a ZFS pool to take, once, from a host that left it in use and is gone. On a machine: the web interface, Storage"),
         ("strict", "rules that are only logged until they are named here, comma separated: packages (a program of the boot image is replaced by the package of its own name only), sockets (a limit of sockets for each workload network; from a hypervisor only)"),

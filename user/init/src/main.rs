@@ -405,10 +405,27 @@ fn main(_arg: u64) {
     // host record is a plain file, and a deleted line there made the machine seal the
     // secret to its TPM at the next unlock.
     let by_person = unlock_by_person(fs_ep, by_person, from_tpm.is_some());
+    // And whether this machine ever sealed its secret to a measured kernel (review 4, M5
+    // C): from then on it seals no slot that names no kernel, and one that opened is
+    // somebody's older boot partition put back.
+    let measured_only = !key.is_empty() && unlock_measured(fs_ep);
+    let downgraded = measured_only && from_tpm.is_some() && tpm::opened_unmeasured();
+    if downgraded {
+        dprintln!("init: WARNING: the TPM unlocked this machine from a slot that names no kernel, and this machine seals its secret only to a measured kernel: somebody put an older boot partition back. Nothing vouches for the kernel that is running");
+    }
     if by_person {
-        tpm::forget();
-    } else if !from_host && !key.is_empty() && from_tpm.as_ref() != Some(&key) {
-        tpm::keep(&key);
+        tpm::forget("unlock = person");
+    } else if downgraded {
+        tpm::forget("a slot that names no kernel");
+    } else if !from_host && !key.is_empty() && (from_tpm.as_ref() != Some(&key) || tpm::opened_ahead()) {
+        // (A slot sealed ahead opened: sealed afresh to what the TPM now reports, and the
+        // counter moves on.)
+        if tpm::keep(&key, measured_only) == tpm::Kept::Measured && !measured_only {
+            match prism_store::Store(fs_ep).create(&[UNLOCK_MEASURED], None, false) {
+                Ok(_) => dprintln!("init: from now on this machine seals its secret only to a measured kernel (remembered in the store)"),
+                Err(e) => dprintln!("init: the store did not take the note that this machine seals to a measured kernel ({e}): a boot partition without the first stage would get the first kind of slot again"),
+            }
+        }
     }
     // The secret was unsealed, or sealed, for the one time of this start.
     tpm::close();
@@ -892,6 +909,19 @@ fn unlock_person_nodes(s: &prism_store::Store) -> Option<Vec<u64>> {
     Some(s.find(UNLOCK_PERSON).ok()?.into_iter().filter(|&id| s.stat(id).is_ok_and(|st| st.owner_name == "system")).collect())
 }
 
+/// The tag of the machine's own node that says "this machine sealed its secret to a
+/// measured kernel" (review 4, M5 C). From then on a start that is not measured gets no
+/// slot: see `tpm::keep`. Inside the store for the reason `unlock-person` is.
+const UNLOCK_MEASURED: &str = "unlock-measured";
+
+fn unlock_measured_nodes(s: &prism_store::Store) -> Vec<u64> {
+    s.find(UNLOCK_MEASURED).map(|ids| ids.into_iter().filter(|&id| s.stat(id).is_ok_and(|st| st.owner_name == "system")).collect()).unwrap_or_default()
+}
+
+fn unlock_measured(fs_ep: CapSlot) -> bool {
+    !unlock_measured_nodes(&prism_store::Store(fs_ep)).is_empty()
+}
+
 /// Does a person unlock this machine? What the host record says (`record`), and what the
 /// store remembers: `unlock = person` once set stays, whatever became of the record's
 /// line, until `svc host set unlock tpm` at the console of the unlocked machine. With the
@@ -920,11 +950,23 @@ fn unlock_by_person(fs_ep: CapSlot, record: bool, tpm_gave: bool) -> bool {
 
 /// `svc host set unlock <value>` on the running machine: the store's memory of it follows
 /// (see [`unlock_by_person`]). What it did, for the console.
-pub fn remember_unlock(person: bool) -> &'static str {
-    let Some(ep) = SUP.lock().as_ref().and_then(|s| s.store) else { return "" };
+pub fn remember_unlock(value: &str) -> String {
+    let Some(ep) = SUP.lock().as_ref().and_then(|s| s.store) else { return String::new() };
     let s = prism_store::Store(ep);
-    let Some(kept) = unlock_person_nodes(&s) else { return "" };
-    match (person, kept.is_empty()) {
+    // `tpm-unmeasured`: the owner goes back to a slot that names no kernel, on purpose.
+    let mut more = String::new();
+    if value == "tpm-unmeasured" {
+        let noted = unlock_measured_nodes(&s);
+        if !noted.is_empty() {
+            for id in noted {
+                let _ = s.delete(id);
+            }
+            more.push_str("; the store no longer says that this machine seals only to a measured kernel");
+        }
+    }
+    let person = value == "person";
+    let Some(kept) = unlock_person_nodes(&s) else { return more };
+    more + match (person, kept.is_empty()) {
         (true, true) => match s.create(&[UNLOCK_PERSON], None, false) {
             Ok(_) => "; remembered in the store: removing this line later does not undo it",
             Err(_) => "; the store did not take the note of it",
@@ -1178,6 +1220,14 @@ fn serve(ep: CapSlot) -> ! {
                 let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::POWER as u64, 0);
                 ipc::Message::new(1).bytes(b"reboot failed")
             }
+            // A service replaced the kernel on the boot partition (pkgd, a kernel package):
+            // a machine whose TPM slot names the kernel seals ahead for the new one.
+            svc::BOOT_CHANGED if caller == 0 => {
+                let secret = SUP.lock().as_ref().unwrap().casd.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+                let said = tpm::seal_ahead(&secret);
+                dprintln!("init: the kernel on the boot partition changed: {said}");
+                ipc::Message::new(0).bytes(said.as_bytes())
+            }
             svc::ZFS_TAKEOVER => {
                 let (ok, said) = zfs_takeover(caller, word0, word1, &start_name);
                 ipc::Message::new(if ok { 0 } else { 1 }).bytes(said.as_bytes())
@@ -1258,6 +1308,8 @@ fn setup_mode(ep: CapSlot, fs_ep: CapSlot, blk_ep: CapSlot, archive: &prism_tar:
             let arg = arg.trim().as_bytes().to_vec();
             let r = match (verb, state) {
                 ("state", _) => Ok(state.text(blk_ep)),
+                // Why the TPM did not unlock this machine by itself, if it was asked.
+                ("why", _) => Ok(tpm::reason().unwrap_or_default()),
                 ("create" | "join", State::Blank) | ("unlock", State::Locked) if arg.len() < 16 => Err(String::from("the key is too short")),
                 ("create" | "join", State::Blank) | ("unlock", State::Locked) => match prism_store::Store(fs_ep).unlock(&arg) {
                     Ok(()) => {
