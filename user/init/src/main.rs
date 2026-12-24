@@ -170,7 +170,7 @@ extern "C" fn quiesce_thread(ntf: u64) -> ! {
 
 /// How long a restart or power-off waits for the programs to be ended, and then for the
 /// store to say everything is on the disk.
-const STOP_MS: u64 = 15_000;
+const STOP_MS: u64 = 25_000;
 const DURABLE_MS: u64 = 30_000;
 const DOWN_DONE: u64 = 1;
 const DOWN_LATE: u64 = 2;

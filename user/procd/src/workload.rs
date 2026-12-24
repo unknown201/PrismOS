@@ -564,6 +564,11 @@ pub fn reconcile() {
             }
             (false, true) => {
                 if let Some((n, p)) = &r.instance {
+                    // A workload that is stopped is asked first (a Linux program gets
+                    // SIGTERM and its time); on another node it is ended as before.
+                    if *n == me {
+                        crate::ask_to_stop(&[*p], crate::STOP_GRACE_MS);
+                    }
                     kill(n, *p, &me);
                     let _ = s.del_attr(r.id, "instance");
                     note(&s, r.id, &alloc::format!("{} s: stopped on {n}", now / 1000));

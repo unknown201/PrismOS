@@ -1459,6 +1459,14 @@ pub mod linux {
     /// names, NUL separated; caps = the n endpoints, in manifest order. Repeated for more
     /// than six. The first network is also EXEC's network endpoint. Reply label 0.
     pub const NETWORKS: u64 = 0x105;
+    /// From procd, before it ends a program (a workload stopped, the machine going down):
+    /// the program is asked to stop as Linux asks, with a signal to each of its processes,
+    /// which may then save what they hold and exit. data[0] = the kernel pid of its first
+    /// process, or 0 for the one program of a linuxd instance; data[1] = the signal (15,
+    /// SIGTERM, when 0). Reply label 0: data[0] = 1 when a process was signalled (it has a
+    /// handler, or ended by the signal's default), 0 when there was none; procd waits for
+    /// the program to end and ends it itself when it has not after its grace period.
+    pub const TERMINATE: u64 = 0x107;
     /// To the node-wide linuxd (the host's fallback), before EXEC or IMPORT of a program:
     /// data[0] = the owner's badge (as EXEC's data[4]); caps = [store, fabric, the
     /// program's memory budget, sharefsd (when the program mounts a share)], the services'

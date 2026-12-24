@@ -323,7 +323,11 @@ def main():
             port = connect(base, 60)
             keys = redis_cases(port, options.seconds, report)
             # A restart reads the snapshot back from the store mount.
-            shell('stop redis', timeout=30, need=False)
+            # Stopped, Redis is asked first (SIGTERM): it writes its snapshot and exits by
+            # itself, instead of being ended in the middle of whatever it was doing.
+            serial_text = shell('stop redis', b'Linux program(s) stopped when asked', 40).decode(errors='replace')
+            assert 'Redis is now ready to exit' in serial_text and 'redis killed' not in serial_text, serial_text[-2000:]
+            report('stopped, Redis saves and exits by itself when asked (SIGTERM)')
             time.sleep(2)
             shell('run redis', b'Ready to accept connections', 120)
             r = Resp(connect(base, 60))
@@ -342,6 +346,15 @@ def main():
                     shell('top prof stop', timeout=10, need=False)
                     until(b'no such marker', 8, need=False)
             print(shell('ps', timeout=10, need=False).decode(errors='replace'))
+            # Turned off, the machine asks Redis the same way before the store commits.
+            down = shell('svc poweroff', b'init: the store is committed and the disk flushed', 60).decode(errors='replace')
+            asked, done = down.find('are asked to stop'), down.find('Linux program(s) stopped when asked')
+            assert 0 <= asked < done and 'Redis is now ready to exit' in down, down[-2500:]
+            for _ in range(100):
+                if process.poll() is not None: break
+                time.sleep(.2)
+            assert process.poll() is not None, 'the machine is still on'
+            report('turned off, the machine asks Redis to stop, waits for it, then commits the store')
             print('redis: OK')
         except BaseException:
             # What the guest said meanwhile (the serial port is read only while a marker is awaited).
