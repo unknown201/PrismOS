@@ -279,6 +279,19 @@ def main():
                 # Its interface lines only: the probes' `served <ip>` lines may be among them.
                 interfaces = ' | '.join(l for l in listing.splitlines() if l.lstrip().startswith('workload '))
                 check('after the restart: one interface per network for vlan-mix', interfaces.count('10.9.125.21') == 1 and interfaces.count('10.0.2.61') == 1, listing)
+                # That first restart was at once. netd faults twice more within two minutes:
+                # init waits before each restart, longer the second time (0.5 s, 1 s), says
+                # so, and the networks come back as after the first.
+                check('the first restart did not wait', 'init: netd ended' not in seen[mark:], seen[mark:])
+                for n, delay in ((2, 500), (3, 1000)):
+                    mark = len(seen)
+                    command('run vlan-probe f frames connect 10.0.2.51')
+                    check(f'netd faults again ({n})', wait_for_after(mark, 'the whole process ends', 30), seen[mark:])
+                    said = f'init: netd ended {n} times, each within 120 s of the one before: started again in {delay} ms'
+                    check(f'init waits {delay} ms before restart {n}, and says so', wait_for_after(mark, said, 10), seen[mark:])
+                    check(f'then restarts it ({n})', wait_for_after(mark, 'init: netd restarted', 20) and seen[mark:].index(said) < seen[mark:].index('init: netd restarted'), seen[mark:])
+                    check(f'procd brings the interfaces up again ({n})', wait_for_after(mark, 'init: procd restored', 20) and 'not restored' not in seen[mark:], seen[mark:])
+                    check(f'vlan-c listens and is reached again ({n})', wait_for_after(mark, 'vlan-probe c: served 10.0.2.61 after listening again', 90), seen[mark:])
             # Stopped, the interfaces go when the last component does; started again, they
             # come back for all of them.
             mark = len(seen)

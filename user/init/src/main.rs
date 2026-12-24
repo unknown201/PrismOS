@@ -81,7 +81,30 @@ struct Service {
     previous: Option<Vec<u8>>,
     trial_until: u64,
     generation: u32,
+    /// "running", "trial" (a new version, rolled back if it ends), "dead" (ended, being
+    /// started again), "waiting" (ended again soon after a restart: started at `restart_at`).
     state: &'static str,
+    /// Times it ended without being asked to, the last at `last_crash` (uptime ms); the
+    /// count starts again after `CRASH_QUIET_MS` without one.
+    crashes: u32,
+    last_crash: u64,
+    restart_at: u64,
+}
+
+/// A service that ends is started again at once. One that ends again within this time of
+/// its last end waits first, longer each time (`restart_delay`): a service that cannot
+/// start (a bad disk, a device that faults it) was started again as fast as init could,
+/// each time with a new process, its log lines and a turn for every client waiting on it
+/// (review 3; open since).
+const CRASH_QUIET_MS: u64 = 120_000;
+
+/// How long the `n`th end in a row waits before the restart: nothing the first time, then
+/// 0.5 s doubling to 30 s at most.
+fn restart_delay(n: u32) -> u64 {
+    match n {
+        0 | 1 => 0,
+        n => (500u64 << (n - 2).min(6)).min(30_000),
+    }
 }
 
 struct Supervisor {
@@ -784,6 +807,9 @@ fn launch_service(name: &str, args: &str, grants: &[Grant], bytes: Vec<u8>, from
         trial_until: 0,
         generation: 1,
         state: "running",
+        crashes: 0,
+        last_crash: 0,
+        restart_at: 0,
     });
     if name == "sharefsd" {
         send_share_credentials(*SHARE.lock());
@@ -1070,7 +1096,24 @@ extern "C" fn watch_thread(ntf: u64) -> ! {
                         let prev = svc.previous.take().unwrap();
                         svc.state = "dead";
                         actions.push((svc.name.clone(), prev, "rolled back: new version died on trial"));
-                    } else {
+                    } else if svc.state != "waiting" {
+                        if now.saturating_sub(svc.last_crash) > CRASH_QUIET_MS {
+                            svc.crashes = 0;
+                        }
+                        svc.crashes += 1;
+                        svc.last_crash = now;
+                        let delay = restart_delay(svc.crashes);
+                        if delay == 0 {
+                            svc.state = "dead";
+                            actions.push((svc.name.clone(), svc.current.clone(), "restarted after a crash"));
+                        } else {
+                            svc.state = "waiting";
+                            svc.restart_at = now + delay;
+                            dprintln!("init: {} ended {} times, each within {} s of the one before: started again in {delay} ms", svc.name, svc.crashes, CRASH_QUIET_MS / 1000);
+                            let _ = ipc::timer_set(ntf, delay + 5, BIT_TIMER);
+                        }
+                    } else if now >= svc.restart_at {
+                        // Waited: started again now.
                         svc.state = "dead";
                         actions.push((svc.name.clone(), svc.current.clone(), "restarted after a crash"));
                     }
