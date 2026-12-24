@@ -72,6 +72,33 @@ mod esp {
         let fat = prism_esp::Fat::open(&mut Esp)?;
         fat.write(&mut Esp, "kernel-x86_64", data, false).map_err(|e| if e.contains("do not fit") { alloc::format!("new kernel: {e}") } else { e })
     }
+
+    /// The start of a boot partition held in memory (the boot image's installer template).
+    struct Template<'a>(&'a [u8]);
+
+    impl prism_esp::Sectors for Template<'_> {
+        fn read(&mut self, lba: u64) -> Result<[u8; 512], String> {
+            let at = usize::try_from(lba).ok().and_then(|l| l.checked_mul(512)).ok_or("sector out of range")?;
+            // (Past the template's end is an error, never zeros: a kernel cut short
+            // must not be written.)
+            let b = self.0.get(at..at + 512).ok_or("the installer template ends before the kernel does")?;
+            let mut s = [0u8; 512];
+            s.copy_from_slice(b);
+            Ok(s)
+        }
+
+        fn write(&mut self, _lba: u64, _data: &[u8; 512]) -> Result<(), String> {
+            Err(String::from("the template is read only"))
+        }
+    }
+
+    /// The kernel the boot image came with: the kernel file in its installer template
+    /// (`install/esp-head`, the head of the boot partition an installation writes).
+    pub fn template_kernel(head: &[u8]) -> Result<alloc::vec::Vec<u8>, String> {
+        let mut t = Template(head);
+        let fat = prism_esp::Fat::open(&mut t)?;
+        fat.read(&mut t, "kernel-x86_64")
+    }
 }
 mod updates;
 const BIT_TCP: u64 = 1 << 0;
@@ -389,9 +416,53 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-fn install(name: &str) -> Result<String, String> {
+/// A kernel, or a program the boot image carries, is not put back to an older build by a
+/// repository: by mistake (a repository nobody published to for months; found when a
+/// test installed a kernel far older than the image it ran on) or by someone who answers
+/// in the repository's place with a genuine old package whose holes are known. `e` is
+/// about to be installed; `said` is the admin's own word for it (`pkg install <name>
+/// --older`). Refused once `strict` names `packages`; until then pkgd says what it would
+/// have refused. `pkg rollback` does not come here: it is the admin's word already.
+fn not_older(e: &IndexEntry, said: bool) -> Result<(), String> {
+    let boot_program = matches!(e.kind.as_str(), "program" | "service" | "command") && ramdisk_has(&e.name);
+    if e.kind != "kernel" && !boot_program {
+        return Ok(());
+    }
+    let (image, installed) = {
+        let st = STATE.lock();
+        (alloc::format!("0.1.0-{}", st.ramdisk_build), st.installed.iter().find(|i| i.name == e.name).map(|i| i.version.clone()).unwrap_or_default())
+    };
+    let Some(why) = updates::older(&e.version, &[&image, &installed]) else { return Ok(()) };
+    let what = if e.kind == "kernel" { "kernel" } else { "program of the boot image" };
+    let has = if updates::built(&installed) > updates::built(&image) { &installed } else { &image };
+    if said {
+        dprintln!("pkgd: {} {} is {why} (this machine's {what}: {has}): installed on the admin's word (--older)", e.name, e.version);
+        Ok(())
+    } else if strict_packages() {
+        Err(alloc::format!("{} {} is {why} (this machine's {what}: {has}): refused; `pkg install {} --older` installs it all the same", e.name, e.version, e.name))
+    } else {
+        dprintln!("pkgd: {} {} is {why} (this machine's {what}: {has}): allowed; it would be refused with strict = packages (`pkg install {} --older` says so explicitly)", e.name, e.version, e.name);
+        Ok(())
+    }
+}
+
+/// Write a kernel to the boot partition and tell init, which seals ahead for it on a
+/// machine whose TPM slot names the kernel (review 4, M5 C). (slot bytes, sectors).
+fn place_kernel(kernel: &[u8], version: &str) -> Result<(u32, usize), String> {
+    let (slot, clusters) = esp::write_kernel(kernel)?;
+    if let Ok(r) = ipc::Message::new(prism_abi::svc::BOOT_CHANGED).call(SVC) {
+        let mut said = [0u8; 200];
+        let n = r.bytes_at(0, &mut said);
+        dprintln!("pkgd: init: {}", core::str::from_utf8(&said[..n]).unwrap_or(""));
+    }
+    dprintln!("pkgd: kernel {version} written to the ESP ({} bytes, {clusters} sectors, slot {slot} bytes); reboot to run it", kernel.len());
+    Ok((slot, clusters))
+}
+
+fn install(name: &str, older: bool) -> Result<String, String> {
     let entries = refresh_index()?;
     let e = entries.iter().find(|e| e.name == name).ok_or_else(|| alloc::format!("{name}: not in the repository"))?.clone();
+    not_older(&e, older)?;
     if streamed(&e) {
         return install_streamed(&e);
     }
@@ -487,15 +558,7 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
     // Kernel packages go to the ESP, not the process store.
     if e.kind == "kernel" {
         let kernel = files.iter().find(|(f, _)| f == "kernel-x86_64").map(|(_, d)| d.clone()).ok_or("kernel package has no kernel-x86_64")?;
-        let (slot, clusters) = esp::write_kernel(&kernel)?;
-        // A machine whose TPM slot names the kernel seals ahead for this one (init reads
-        // what is on the boot partition now; review 4, M5 C). Others answer at once.
-        if let Ok(r) = ipc::Message::new(prism_abi::svc::BOOT_CHANGED).call(SVC) {
-            let mut said = [0u8; 200];
-            let n = r.bytes_at(0, &mut said);
-            dprintln!("pkgd: init: {}", core::str::from_utf8(&said[..n]).unwrap_or(""));
-        }
-        dprintln!("pkgd: kernel {} written to the ESP ({} bytes, {clusters} sectors, slot {slot} bytes); reboot to run it", e.version, kernel.len());
+        place_kernel(&kernel, &e.version)?;
         if let Err(err) = store::put_package(&e.name, &e.version, &e.kind, digest, &data) {
             dprintln!("pkgd: kernel package not stored: {err}");
         }
@@ -595,11 +658,22 @@ fn ramdisk_file(name: &str) -> Option<Vec<u8>> {
 /// `pkg rollback <name>`: the previous version from the store, or the boot image's copy.
 fn rollback(name: &str) -> Result<String, String> {
     let was_service = STATE.lock().installed.iter().any(|i| i.name == name && i.kind == "service");
+    let was_kernel = STATE.lock().installed.iter().any(|i| i.name == name && i.kind == "kernel");
     let prev = store::rollback_package(name)?;
     let mut st = STATE.lock();
     st.installed.retain(|i| i.name != name);
     let Some((version, kind, digest, files, binary)) = prev else {
         drop(st);
+        // A kernel is on the boot partition, not in the store: the boot image's own goes
+        // back there (from its installer template), or the list and the disk disagree.
+        if was_kernel {
+            let kernel = ramdisk_file("install/esp-head").ok_or_else(|| String::from("this boot image carries no copy of its kernel"))
+                .and_then(|head| esp::template_kernel(&head));
+            return match kernel.and_then(|k| place_kernel(&k, "of the boot image")) {
+                Ok(_) => Ok(alloc::format!("{name}: no previous version kept; removed, and the boot image's kernel is written to the ESP (`svc reboot` to boot it)")),
+                Err(e) => Err(alloc::format!("{name}: no previous version kept and the package is removed, but the boot partition still holds its kernel: {e}")),
+            };
+        }
         let mut out = alloc::format!("{name}: no previous version kept; removed, the boot image's copy is installed");
         if was_service && let Some(b) = ramdisk_file(name) {
             out.push_str(&alloc::format!(" ({})", restart_service(name, &b)?));
@@ -608,6 +682,18 @@ fn rollback(name: &str) -> Result<String, String> {
     };
     st.installed.push(Installed { name: String::from(name), version: version.clone(), kind: kind.clone(), digest, files });
     drop(st);
+    // A kernel is on the boot partition: the one installed again is written there, the
+    // way an install writes it (init is told, and seals ahead where a TPM slot names
+    // the kernel). Before this the list said one kernel and the next start ran another.
+    if kind == "kernel" {
+        let kernel = store::store().installed_bytes(&alloc::format!("package:{name}")).map_err(|e| e.to_string())
+            .and_then(|a| a.ok_or_else(|| String::from("its archive is not in the store")))
+            .and_then(|a| unpack(&a).into_iter().find(|(f, _)| f == "kernel-x86_64").map(|(_, d)| d).ok_or_else(|| String::from("its archive has no kernel-x86_64")));
+        return match kernel.and_then(|k| place_kernel(&k, &version)) {
+            Ok(_) => Ok(alloc::format!("{name}: version {version} installed again (written to the ESP; `svc reboot` to boot it)")),
+            Err(e) => Err(alloc::format!("{name}: version {version} is the installed one again, but its kernel is not on the boot partition: {e}")),
+        };
+    }
     let mut out = alloc::format!("{name}: version {version} installed again");
     if kind == "service"
         && let Some(b) = binary
@@ -670,6 +756,10 @@ fn update_all() -> Result<String, String> {
     let mut failed = Vec::new();
     let mut updated = Vec::new();
     for e in stale {
+        if let Err(err) = not_older(&e, false) {
+            failed.push(err);
+            continue;
+        }
         // A package that goes straight into the store restarts nothing: it is installed here.
         if streamed(&e) {
             match install_streamed(&e) {
@@ -846,9 +936,15 @@ fn serve(ep: CapSlot) -> ! {
             },
             pkg::INSTALL => {
                 let n = msg.bytes_at(0, &mut scratch);
-                let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                let text = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
+                // `<name> --older`: the admin's word for a kernel or a boot-image program
+                // older than what the machine has (`not_older`).
+                let (name, older) = match text.strip_suffix("--older") {
+                    Some(rest) if rest.ends_with(char::is_whitespace) => (rest.trim().to_string(), true),
+                    _ => (text.to_string(), false),
+                };
                 // A package group (linux, gpu, busybox, ...) before a repository package.
-                let r = if install::is_group(&name) { install::install_group(&name) } else { install(&name) };
+                let r = if install::is_group(&name) { install::install_group(&name) } else { install(&name, older) };
                 match r {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),

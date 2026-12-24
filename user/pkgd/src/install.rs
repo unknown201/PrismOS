@@ -87,7 +87,7 @@ fn install_one(p: &Package) -> Result<String, String> {
         if present(&file).is_some() || fetched.contains(&repo) {
             continue;
         }
-        match crate::install(repo) {
+        match crate::install(repo, false) {
             Ok(_) => fetched.push(repo),
             // A package's extra manifests are its check workloads: a production volume
             // carries none and its repository need not offer them. The package works
@@ -99,7 +99,7 @@ fn install_one(p: &Package) -> Result<String, String> {
     // Repository-only programs (Frigate's optional application): when offered.
     for x in p.repo {
         if present(&alloc::format!("{x}.manifest.toml")).is_none() {
-            match crate::install(x) {
+            match crate::install(x, false) {
                 Ok(_) => fetched.push(x),
                 Err(e) => dprintln!("pkgd: {}: {x} not installed ({e})", p.name),
             }

@@ -471,7 +471,7 @@ fn main() {
             cert_ensure(&root, &out, true);
         }
         "publish" => {
-            let build = build_id(&root);
+            let build = package_build(&root);
             let bins: Vec<(String, PathBuf)> = PACKAGED_PROGRAMS
                 .iter()
                 .map(|p| (p.to_string(), build_target_pkg(&root, p, &opts)))
@@ -531,6 +531,24 @@ fn build_id(root: &Path) -> String {
         .map(|o| !o.stdout.is_empty())
         .unwrap_or(false);
     if dirty { format!("{sha}+") } else { sha }
+}
+
+/// The build as packages and the boot image name it: `<commit time>.<build id>`, the
+/// commit's time in seconds first. A package's version is `0.1.0-<that>`, and the boot
+/// image's `build.txt` holds it: pkgd tells an older kernel or boot-image program from
+/// a newer one by the time (a build id alone, a commit's hash, has no order). The time
+/// is the commit's, not the clock's: the same tree gives the same version.
+fn package_build(root: &Path) -> String {
+    let time = Command::new("git")
+        .args(["show", "-s", "--format=%ct", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| "0".into());
+    format!("{time}.{}", build_id(root))
 }
 
 /// The cargo package a program is built from: a command's, a second binary's, or its own.
@@ -691,7 +709,7 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
         pack_rootfs(root, out);
     }
     let mut tar = prism_tar::write::Builder::new();
-    for (name, src) in ramdisk::plan(root, out, USER_PROGRAMS, &build_id(root), &sel) {
+    for (name, src) in ramdisk::plan(root, out, USER_PROGRAMS, &package_build(root), &sel) {
         if !ui && name.starts_with("ui/") {
             continue;
         }

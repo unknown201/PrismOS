@@ -423,7 +423,7 @@ pub fn pkg_cmd(con: &Console, rest: &str) {
         "repo" => (pkg::SET_REPO, arg.trim()),
         "info" => (pkg::INFO, ""),
         _ => {
-            cprint!(con, "usage: pkg list | install <name|group> | apply <store path> | update | remove <name> | rollback <name> | repo <ip[:port]> | info\r\n");
+            cprint!(con, "usage: pkg list | install <name|group> [--older] | apply <store path> | update | remove <name> | rollback <name> | repo <ip[:port]> | info\r\n");
             return;
         }
     };
