@@ -125,3 +125,10 @@ use `cargo xtask test`, which talks to the serial port over TCP, or press Enter 
 `run nginx|hello-linux|echo-linux|fork-linux|busybox [@node]` (Linux programs under `linuxd`),
 `clear`, `yield`, `fault` (null dereference: the kernel kills the shell thread and the
 console stays up), `panic`.
+
+## License
+
+PrismOS is free to use, change and share for noncommercial purposes under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md). Commercial use is not permitted.
+See [NOTICE.md](NOTICE.md) for the copyright notice. The code under `third_party/smoltcp`
+keeps its own license, [0BSD](third_party/smoltcp/LICENSE-0BSD.txt).
