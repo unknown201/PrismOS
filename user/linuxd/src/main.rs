@@ -523,6 +523,54 @@ fn reclaim_dead(st: &mut State) {
 
 /// End a task with signal `sig` (its default action, or SIGKILL): destroy the kernel process
 /// and account for it.
+/// `linux::TERMINATE`: ask a program to stop, from outside (procd, before it ends the
+/// program): the signal goes to every process of it, the first one first, as a service
+/// manager stops a service. To the first alone is not enough: a shell that started the
+/// others and waits for them takes its signal only when they have ended. `kpid` 0: the
+/// program of this instance (every process here); else the process with that kernel pid
+/// and its descendants. True when a process was signalled.
+fn terminate_request(st: &mut State, kpid: u64, sig: u64) -> bool {
+    let sig = if sig == 0 { signal::SIGTERM } else { sig };
+    // (Linux pid, parent's pid, slot) of every process, lowest pid first.
+    let mut all: Vec<(u32, u32, usize)> =
+        st.tasks.iter().enumerate().filter_map(|(i, c)| c.as_ref().map(|c| (c.pid, c.ppid.load(core::sync::atomic::Ordering::Relaxed), i))).collect();
+    all.sort();
+    let slots: Vec<usize> = if kpid == 0 {
+        all.iter().map(|p| p.2).collect()
+    } else {
+        let Some(root) = st.tasks.iter().flatten().find(|c| c.kpid == kpid).map(|c| c.pid) else { return false };
+        let mut family = alloc::vec![root];
+        // Children have higher pids than their parents here, so one pass in order finds
+        // every descendant.
+        for (pid, ppid, _) in &all {
+            if family.contains(ppid) && !family.contains(pid) {
+                family.push(*pid);
+            }
+        }
+        all.iter().filter(|p| family.contains(&p.0)).map(|p| p.2).collect()
+    };
+    let mut signalled = 0;
+    for slot in slots {
+        let Some(cell) = st.at(slot) else { continue };
+        let outcome = {
+            let mut t = cell.lock();
+            if t.exited {
+                continue;
+            }
+            if signalled == 0 {
+                dprintln!("linuxd: {} (pid {}) and its processes are asked to stop (signal {sig})", t.name, t.pid);
+            }
+            signalled += 1;
+            signal::send(&mut t, None, sig, SigInfo { code: signal::SI_USER, ..SigInfo::default() })
+        };
+        // No handler: the signal's default ends it, as it would under Linux.
+        if let signal::Outcome::Terminate(sig) = outcome {
+            terminate(st, slot, sig);
+        }
+    }
+    signalled != 0
+}
+
 pub fn terminate(st: &mut State, slot: usize, sig: u64) {
     if let Some(cell) = st.at(slot) {
         {
@@ -1370,6 +1418,10 @@ fn serve(ep: CapSlot) -> ! {
                     Err(e) if e.starts_with("busy") => ipc::Message::new(2),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
+            }
+            proto::TERMINATE => {
+                let signalled = terminate_request(&mut write_state(), msg.word(0), msg.word(1));
+                ipc::Message::new(0).word(signalled as u64)
             }
             proto::EXPORT_END => {
                 let found = migrate::export_end(&mut write_state(), msg.word(0), msg.word(1) != 0);

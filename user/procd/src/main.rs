@@ -1835,7 +1835,7 @@ pub(crate) fn replaced_local(old: u64, new: u64) {
 }
 
 /// Kills a process of this node.
-fn kill_local(pid: u64) -> bool {
+pub fn kill_local(pid: u64) -> bool {
     let mut t = TABLE.lock();
     let node = t.node.clone();
     let group = match t.procs.iter_mut().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING) {
@@ -2134,6 +2134,62 @@ fn main(_arg: u64) {
 
 /// Requests only the machine makes (node-to-node starts and moves): refused for anyone
 /// else, since they carry who a program runs as.
+/// How long a Linux program has to end by itself once asked (`linux::TERMINATE`), before
+/// it is ended: what a database needs to write out, not what a hung program would take.
+pub const STOP_GRACE_MS: u64 = 20_000;
+
+/// Ask the Linux programs among `pids` to stop (SIGTERM to each one's first process, by
+/// its linuxd) and wait until they have ended, at most `grace_ms`. A native program has
+/// no such request; whoever calls ends what is still running afterwards. Never called
+/// with the table held: the programs' ends are recorded by other threads meanwhile.
+pub fn ask_to_stop(pids: &[u64], grace_ms: u64) {
+    // (pid, the endpoint to ask, the kernel pid to name: 0 for an instance's one program.)
+    let asked: Vec<(u64, CapSlot, u64)> = {
+        let t = TABLE.lock();
+        t.procs
+            .iter()
+            .filter(|p| pids.contains(&p.pid) && p.state == procd::STATE_RUNNING)
+            .filter_map(|p| if p.linuxd != 0 { Some((p.pid, p.linuxd, 0)) } else if p.services.iter().any(|s| s == "linux") { Some((p.pid, LINUXD, p.kpid)) } else { None })
+            .collect()
+    };
+    let mut waiting: Vec<u64> = Vec::new();
+    for (pid, ep, kpid) in asked {
+        if let Ok(r) = ipc::Message::new(prism_abi::linux::TERMINATE).word(kpid).word(0).call(ep)
+            && r.label() == 0
+            && r.word(0) != 0
+        {
+            waiting.push(pid);
+        }
+    }
+    if waiting.is_empty() {
+        return;
+    }
+    let until = sys::uptime_ms() + grace_ms;
+    let nap = ipc::notification_create().ok();
+    loop {
+        let left = TABLE.lock().procs.iter().filter(|p| waiting.contains(&p.pid) && p.state == procd::STATE_RUNNING).count();
+        if left == 0 {
+            dprintln!("procd: {} Linux program(s) stopped when asked", waiting.len());
+            break;
+        }
+        if sys::uptime_ms() >= until {
+            dprintln!("procd: {left} of {} Linux program(s) did not stop in {} s when asked: ended", waiting.len(), grace_ms / 1000);
+            break;
+        }
+        // Asleep meanwhile (a timer, not a spin: the programs need the CPUs to finish).
+        match nap {
+            Some(ntf) => {
+                let _ = ipc::timer_set(ntf, 50, 1);
+                let _ = ipc::wait(ntf);
+            }
+            None => sys::yield_now(),
+        }
+    }
+    if let Some(ntf) = nap {
+        let _ = cap::delete(ntf);
+    }
+}
+
 /// The machine is restarting or turning off (`procd::SHUTDOWN`): nothing is started here.
 pub static SHUTTING_DOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -2142,6 +2198,8 @@ pub static SHUTTING_DOWN: core::sync::atomic::AtomicBool = core::sync::atomic::A
 fn shutdown() -> u64 {
     SHUTTING_DOWN.store(true, core::sync::atomic::Ordering::SeqCst);
     let pids: Vec<u64> = TABLE.lock().procs.iter().filter(|p| p.state == procd::STATE_RUNNING).map(|p| p.pid).collect();
+    // The Linux programs are asked first, all at once, and have their time together.
+    ask_to_stop(&pids, STOP_GRACE_MS);
     let mut ended = 0;
     for pid in pids {
         // (One of a workload's components takes the others with it: not counted twice.)
